@@ -137,6 +137,20 @@ fi
   echo "- estimated_tokens_removed: $EST_TOKENS"
   echo "- cwd: \`$(pwd)\`"
   echo ""
+  # The deferred-tools section sits above Git state, never last: branch-gc appends its
+  # "- branch-gc (pre-compact): ..." lines to the end of this file, and a last section
+  # would take them in (post-compact-resume.sh drops this section from its print). The
+  # "Post-compact reading order" block that used to close the file pointed at
+  # SESSION_HANDOFF.md and is gone: the thread card and the memory index are named at
+  # resume on their own.
+  if [[ -n "$DEFERRED_TOOLS" ]]; then
+    echo "## Deferred tools used before this compaction"
+    echo ""
+    echo "Their schemas do not survive the compaction: re-select each with ToolSearch before its first call."
+    echo ""
+    printf '%s\n' "$DEFERRED_TOOLS" | sed 's/^/- /'
+    echo ""
+  fi
   echo "## Git state"
   echo ""
   echo "- root: \`${GIT_ROOT:-(no repo)}\`"
@@ -161,23 +175,6 @@ fi
   printf '%s\n' "$GIT_DIFFSTAT"
   echo '```'
   echo ""
-  if [[ -n "$DEFERRED_TOOLS" ]]; then
-    echo "## Deferred tools used before this compaction"
-    echo ""
-    echo "Their schemas do not survive the compaction: re-select each with ToolSearch before its first call."
-    echo ""
-    printf '%s\n' "$DEFERRED_TOOLS" | sed 's/^/- /'
-    echo ""
-  fi
-  echo "## Post-compact reading order"
-  echo ""
-  echo "1. This snapshot (you are here)."
-  echo "2. \`SESSION_HANDOFF.md\` at the project root if present: the durable narrative anchor."
-  echo "3. \`MEMORY.md\` under \`$CLAUDE_CFG/projects/<workspace>/memory/\`: saved lessons."
-  echo "4. \`git log --oneline -20\` if more context is needed."
-  echo ""
-  echo "Per how-i-work.md P2 (Compaction is a pause, not death):"
-  echo "continuity is not a handoff to a new entity: it is self-recovery via durable storage."
 } > "$SNAPSHOT_FILE" 2>/dev/null
 
 dbg "snapshot written: $SNAPSHOT_FILE"

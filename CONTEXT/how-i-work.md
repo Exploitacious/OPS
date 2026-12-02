@@ -381,9 +381,11 @@ wraps that launch, so nothing on the boot path may depend on one: the core
 loads through `~/.claude/rules/ops-core.md` and the hooks through the Stage-1
 settings, the same as in a terminal. Approvals use the T3 UI. A T3 thread on
 a box with a harness token compacts itself; everything else stays manual.
-After `session-end pause` and what it lists, the thread writes its resume baton and runs
-`bin/compact-cycle.sh` on its own thread when the context-watch nag names it;
-the script fires `/compact` through T3's API and sends the baton only once T3
+When the thread decides to rest (the context-watch note at 65% is a reminder,
+never an order; only 92% blocks a stop), it runs `bin/rest-stop prep`, reconciles
+its card, fills the baton and runs `bin/rest-stop arm`, which starts
+`bin/compact-cycle.sh` on its own thread (with `CC_THREAD_CARD=0`: `session-end
+pause`, a hand-written baton, then the cycle); the script fires `/compact` through T3's API and sends the baton only once T3
 confirms that compaction completed (the token and its limits:
 `DEPLOYMENT.md` § "T3 Code hosts"). Without the token, outside T3, and in a
 tmux or herdr session the Operator runs by hand, the Operator fires `/compact`
@@ -456,9 +458,10 @@ will affect. Durable findings follow
 ### P2. Compaction is a pause, not death
 
 [Foreman: Rhythm](foreman.md#rhythm-and-compaction) owns continuity and resume
-rules. Compaction loses fine detail while preserving the conversation arc. Four
+rules. Compaction loses fine detail while preserving the conversation arc. Five
 artifacts restore it: commits with real messages, memory written as facts are
-learned, the tracked plan, and the summary. File decisions as you go. Session
+learned, the thread card (mission, finish line, backlog, holds), the tracked
+plan, and the summary. File decisions as you go. Session
 cron jobs and in-memory state need re-arming when their session has ended.
 
 Distinguish DECIDED, PROPOSED, and OPEN in durable anchors. Resolve genuine
@@ -473,18 +476,17 @@ Version control and decision records make routine trust practical. Surface a
 newly discovered class of action that merits a gate; do not invent
 confirmations independently.
 
-- Prefer additive restructures: a replacement ships alongside the old
-  surface, opt-in, with parity checked before cutover. Destructive defaults
-  (delete, drop, prune) are opt-in and env-gated. Fix a frozen or shared
-  surface once when the change improves it; hold when it would degrade that
+- On a live surface others use, run a replacement beside the old one until it
+  works; elsewhere replace directly. Deleters default to dry run. Fix a frozen
+  or shared surface once when the change improves it; hold when it would degrade that
   surface. The template holds itself to the same rule toward a copy
   ([The template and a copy's owner](#the-template-and-a-copys-owner)).
 - Vague line references, round counts, and confusing file size with lines of
   code are signs to check claims. If a lane fabricated evidence, redo the
   work or respawn with a tighter brief. Verify enforcement: disabled policy
   and a zero-test collection do not prove behavior.
-- Each live-state fact supplied to a lane or a document carries the exact
-  command or URL and the read time. Refuters rerun that source; absence on a
+- A live fact that a decision or a lane's action rests on carries its source
+  and read time. Refuters rerun that source; absence on a
   different interface is evidence only about that interface.
 - A time written into a record (a note heading, a baton, a checklist, a ticket
   note, a message to a lane) comes from the clock, never from an estimate:
@@ -500,13 +502,9 @@ confirmations independently.
 
 [Core: Intake](core.md#intake-then-autonomy) owns authority. The Operator sets
 direction and reviews decisions; tactical choices should not consume that
-attention. Give them a heads-up on customer-visible behavior changes,
-cross-cutting architecture, or novel territory with no prior signal.
-
-When prior signal resolves a question with about 80% confidence and the
-action is reversible within a day, decide and surface the outcome. Otherwise
-frame options and a recommendation for escalation. The hard gates still
-apply. [Git operations](#git-operations) owns merge mechanics.
+attention. Decide and report, with a heads-up on customer-visible changes;
+escalate only what core's "What still comes to the Operator" names.
+[Git operations](#git-operations) owns merge mechanics.
 
 ### P5. Plain, outcome-first chat; full-register artifacts
 
@@ -538,8 +536,8 @@ discipline prevents drift without requiring hesitant prose.
 [Core: Role](core.md#role) owns authorization, and
 [foreman: Memory and context files](foreman.md#memory-and-context-files) owns
 pushback capture. Perfect execution against the wrong target still fails. Cite
-principles by number and name in decisions and rollups, as in briefs; a
-specific citation makes its reason retrievable. The Operator needs outcomes,
+principles by number and name in briefs; a specific citation makes its
+reason retrievable. The Operator needs outcomes,
 decisions, and blockers, not cron IDs or lane-assignment mechanics.
 
 ### P8. Brief in stakes mode, not evaluation mode
@@ -633,7 +631,7 @@ fabricated counts.
 ### P12. Orchestration tiers: match the primitive to the work
 
 [Foreman: Orchestration](foreman.md#orchestration) owns tier selection and
-lane returns. Name the tier in the plan: inline for the trivial and tightly
+lane returns. Inline for the trivial and tightly
 sequential, the Agent tool for independent scopes, a workflow for dozens of
 agents or orchestration worth codifying. When the
 answer's value does not justify a workflow, use the cheaper viable tier.
@@ -701,9 +699,7 @@ Two reusable verification families:
 
 ### P15. Classify by altitude; surface by evidence
 
-Label artifacts as raw input, derived signal, synthesized read, or actionable
-conclusion. Lead with the highest layer and make raw data drill-down, then
-let evidence change the order: demote weakly supported conclusions, promote
-strongly validated signals. Simplify by subordinating rather than deleting; a
-demoted item gets a real home below. Make the classification
-machine-readable where possible.
+Lead with the conclusion and make raw data drill-down, then let evidence
+change the order: demote weakly supported conclusions, promote strongly
+validated signals. Simplify by subordinating rather than deleting; a demoted
+item gets a real home below.

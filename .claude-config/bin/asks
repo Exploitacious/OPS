@@ -480,6 +480,11 @@ def find_ref(docs, ref, thread_flag):
         pool = [d for d in docs if d["thread"] == want or d["thread"].startswith(want) or short_id(d["thread"]) == want]
     else:
         raise AsksError("an ask is named N or THREAD#N, not '%s'" % ref)
+    # An exact id wins over ids it merely prefixes: without this a short thread id could
+    # never be named once a longer id shared its first eight characters.
+    exact = [d for d in pool if d["thread"] == want]
+    if exact:
+        pool = exact
     if len(pool) > 1:
         raise AsksError("'%s' matches %d threads; use more of the thread id" % (ref, len(pool)))
     if not pool:

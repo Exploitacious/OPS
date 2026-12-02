@@ -245,6 +245,31 @@ class ShapeTests(unittest.TestCase):
                 + "Routine status. " * 30)
         self.assertIsNone(self.kind(text))
 
+    def test_a_run_of_bare_links_under_an_approval_heading_is_one_ask(self):
+        # A report with one ask ("approve the eight links") and the links listed
+        # under "Approval links (each expires ...)" was sent back as eight decisions, and the
+        # rewrite repeated the whole report. A name with only a link beside it is a tap, not a
+        # decision of its own: a run of them is one ask, however long.
+        links = "".join(f"- Tenant {n}: https://broker.example.invalid/approve/tok{n}\n" for n in "ABCDEFGH")
+        text = ("All three answers are applied.\n\n**One ask: the eight links below**\n"
+                "Each creates the same two groups on one tenant. I recommend yes.\n\n"
+                "**Approval links (each expires 8:59 AM ET)**\n" + links + "\n" + "Routine status. " * 20)
+        self.assertEqual(lint.analyze(text)["asks"], 1)
+        self.assertIsNone(self.kind(text))
+        # Markdown links and a second run under its own heading: one ask per run.
+        md = "".join(f"- [Tenant {n}](https://broker.example.invalid/approve/tok{n})\n" for n in "ABCDE")
+        two = ("**Approvals for tonight**\n" + md + "\n**Approvals for tomorrow**\n" + links + "\n" + "Routine. " * 40)
+        self.assertEqual(lint.analyze(two)["asks"], 2)
+        # A link beside words that ask is still a decision of its own, and so is a plain item.
+        worded = "".join(f"- Approve the delete on tenant {n}? https://broker.example.invalid/approve/tok{n}\n" for n in "ABCDE")
+        self.assertEqual(self.kind("**Approval links**\n" + worded + "\n" + "Routine. " * 40), "asks")
+        plain = "".join(f"- Move tenant {n} to the new plan\n" for n in "ABCDE")
+        self.assertEqual(self.kind("**Approvals**\n" + plain + "\n" + "Routine. " * 40), "asks")
+        # A plain item between two links ends the run: link, item, link is three asks.
+        mixed = ("**Approvals**\n- Tenant A: https://broker.example.invalid/approve/a\n- Move tenant B to the new plan\n"
+                 "- Tenant C: https://broker.example.invalid/approve/c\n" + "Routine. " * 50)
+        self.assertEqual(lint.analyze(mixed)["asks"], 3)
+
     def test_questions_in_prose_count_when_on_their_own_line(self):
         questions = "\n".join(f"Should we move job number {i} to the new box this week?" for i in range(1, 7))
         self.assertEqual(self.kind("A few questions.\n\n" + questions + "\n\n" + "Context. " * 40), "asks")

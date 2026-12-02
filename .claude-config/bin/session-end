@@ -1571,13 +1571,30 @@ def cmd_end(args, idn):
     return print_report(rep, args.json)
 
 
+def card_route(idn):
+    """The rest-stop path when a pause takes the thread card route, else None. The same test
+    hooks/context-watch.sh compact_route() uses: a Claude session in a T3 thread (a Codex
+    session is not Claude here, and the card is Claude-only), the card on (CC_THREAD_CARD
+    not 0), and rest-stop installed beside this script."""
+    if idn["provider"] != "claude" or not idn["t3_thread_id"]:
+        return None
+    if os.environ.get("CC_THREAD_CARD", "1") == "0":
+        return None
+    return sibling("rest-stop")
+
+
 def remainder(rep, mode, idn, tx, pool):
     out = rep.remainder
+    rs = card_route(idn) if mode == "pause" else None
     out.append("What only you can do now:")
     out.append("  - Save the lessons worth keeping: one fact per file in the memory pool%s. A thread with none saves none."
                % (" (%s)" % pool if pool else ""))
     out.append("  - Put knowledge where the next person will look, and fix any document this thread made untrue.")
-    out.append("  - Write the resume note at the top of the anchor or baton: %s." % ", ".join(RESUME_FIELDS))
+    if rs:
+        out.append("  - Keep the thread card current (mission, finish line, backlog, holds); `%s prep` writes the "
+                   "baton draft from it." % rs)
+    else:
+        out.append("  - Write the resume note at the top of the anchor or baton: %s." % ", ".join(RESUME_FIELDS))
     lint = [s for s in rep.steps if s["step"] == "lint" and s["status"] == "findings"]
     if lint:
         out.append("  - Lint reported %d FAIL line(s) above: fix the ones on files this thread changed, "
@@ -1599,7 +1616,12 @@ def remainder(rep, mode, idn, tx, pool):
             out.extend(rows or ["  (no entry modified or touched in this window)"])
         out.append("  Correct an entry this thread proved wrong, merge duplicates it touched, move a lesson that belongs in a repo's docs. session-end changed no entry.")
     tid = idn["t3_thread_id"]
-    if mode == "pause":
+    if mode == "pause" and rs:
+        out.append("Pause: run %s prep, do what it prints, then %s arm --confirm-arming \"...\" "
+                   "(it starts the compactor itself)" % (rs, rs))
+        out.append("  A question to the owner goes into the asks register first (%s add \"<one-line ask>\"); "
+                   "rest-stop arm refuses while a T3 question card is pending." % (sibling("asks") or "asks"))
+    elif mode == "pause":
         cc = sibling("compact-cycle.sh")
         if tid and cc:
             out.append("Pause: compact with %s --target %s" % (cc, tid))

@@ -23,6 +23,12 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 export CC_CYCLE_RUNDIR="$WORK/rundir"
 fails=0
+# The self-compact route text has two forms: the thread card route (rest-stop prep, then
+# rest-stop arm) by default, and the hand-written baton route with CC_THREAD_CARD=0. Every
+# case below that pins the hand-written route's details (thread id as --target, the baton
+# path, the resolve step) runs under the off switch, so that route stays proven for rollback;
+# the "thread card route" section unsets the switch per case and proves the default.
+export CC_THREAD_CARD=0
 
 # Hermetic lane-class (bin/lane-class). Answers LANE_STUB_CLASS (default foreman), logs one
 # line per call to LANE_STUB_LOG and keeps the stdin it was given in LANE_STUB_STDIN, so a
@@ -154,24 +160,18 @@ chk() { # $1=label $2=expected-substr-or-EMPTY $3=actual-output
   fi
 }
 
+yes_no() { # $1=label $2=condition-exit-status
+  if [ "$2" -eq 0 ]; then printf '  PASS  %s\n' "$1"; else printf '  FAIL  %s\n' "$1"; fails=$((fails + 1)); fi
+}
+
 echo "context-watch-selftest:"
 # stop-mode ladder
 chk "silent below the ladder (50%)"        EMPTY      "$(run stop 500000 a)"
-chk "NOTICE fires at 66%"                  '] NOTICE'  "$(run stop 660000 a)"
-chk "NOTICE growth-throttled (+40K<75K)"   EMPTY      "$(run stop 700000 a)"
-chk "NOTICE re-fires after +80K"           '] NOTICE'  "$(run stop 740000 a)"
-# escalation-override isolate: growth (+36K) is BELOW the new tier's own gap
-# (WARNING +40K), so only the tier-crossing clause can fire this: removing
-# `tier > last_tier` from the fire condition makes this case fail.
-chk "NOTICE at 74% (escalation setup)"     '] NOTICE'  "$(run stop 745000 a2)"
-chk "tier crossing beats throttle (+36K<40K)" 'WARNING' "$(run stop 781000 a2)"
-chk "fresh session jumps straight URGENT"  'URGENT'   "$(run stop 870000 b)"
-chk "URGENT growth-throttled (+5K<20K)"    EMPTY      "$(run stop 875000 b)"
 chk "CRITICAL fires at 92%"                'CRITICAL' "$(run stop 925000 b)"
 chk "CRITICAL fires on EVERY stop"         'CRITICAL' "$(run stop 925000 b)"
 chk "stop_hook_active loop guard"          EMPTY      "$(run stop 930000 b true)"
 # posttool mode
-chk "posttool silent below 86%"            EMPTY               "$(run posttool 700000 c)"
+chk "posttool silent below the ladder"     EMPTY               "$(run posttool 500000 c)"
 chk "posttool injects URGENT mid-turn"     'mid-turn] URGENT'  "$(run posttool 870000 c)"
 chk "posttool throttled (+2K<15K)"         EMPTY               "$(run posttool 872000 c)"
 chk "posttool CRITICAL mid-turn"           'mid-turn] CRITICAL' "$(run posttool 930000 c)"
@@ -181,25 +181,27 @@ chk "posttool emits additionalContext"     'additionalContext' "$(run posttool 9
 chk "posttool URGENT near tier top"        'mid-turn] URGENT'   "$(run posttool 919000 c3)"
 chk "posttool tier crossing beats throttle (+2K<8K)" 'mid-turn] CRITICAL' "$(run posttool 921000 c3)"
 # state-field integrity: posttool must write field 3 and preserve fields 1+2
-# byte-for-byte: asserted on the literal state file, not message output.
-chk "URGENT stop seeds state"              'URGENT'            "$(run stop 870000 s1)"
-chk "posttool injects on top of stop state" 'mid-turn] URGENT' "$(run posttool 885000 s1)"
-chk_state "posttool preserves stop fields exactly" s1 "870000 3 885000"
+# byte-for-byte, asserted on the literal state file, not message output. The stop side of the
+# state now exists only at CRITICAL, so that is where it is seeded.
+chk "CRITICAL stop seeds state"            'CRITICAL'          "$(run stop 930000 s1)"
+chk "posttool injects on top of stop state" 'mid-turn] CRITICAL' "$(run posttool 940000 s1)"
+chk_state "posttool preserves stop fields exactly" s1 "930000 4 940000"
 # kill switches + scaling + legacy
 chk "CC_CONTEXT_WATCH=0 silences all"      EMPTY "$(CC_CONTEXT_WATCH=0 run stop 990000 d)"
 chk "POSTTOOL=0 silences posttool only"    EMPTY "$(CC_CONTEXT_WATCH_POSTTOOL=0 run posttool 990000 d2)"
 chk "POSTTOOL=0 leaves stop alive"         'CRITICAL' "$(CC_CONTEXT_WATCH_POSTTOOL=0 run stop 990000 d3)"
-chk "200K window scales tiers (70%)"       '] NOTICE' "$(CC_CONTEXT_WINDOW=200000 run stop 140000 e)"
-chk "legacy CC_COMPACT_NAG_TOKENS honored" '] NOTICE' "$(CC_COMPACT_NAG_TOKENS=600000 run stop 610000 f)"
-chk "legacy RENAG throttles (+25K<30K)"    EMPTY      "$(CC_COMPACT_NAG_TOKENS=600000 CC_COMPACT_RENAG_TOKENS=30000 run stop 635000 f)"
-chk "legacy RENAG re-fires (+35K)"         '] NOTICE'  "$(CC_COMPACT_NAG_TOKENS=600000 CC_COMPACT_RENAG_TOKENS=30000 run stop 645000 f)"
+chk "200K window scales tiers (70%)"       'mid-turn] NOTICE' "$(CC_CONTEXT_WINDOW=200000 run posttool 140000 e)"
+chk "200K window scales the one block (93%)" 'CRITICAL' "$(CC_CONTEXT_WINDOW=200000 run stop 186000 e2)"
+chk "200K window: 70% stop is silent"      EMPTY      "$(CC_CONTEXT_WINDOW=200000 run stop 140000 e3)"
+chk "legacy CC_COMPACT_NAG_TOKENS honored" 'mid-turn] NOTICE' "$(CC_COMPACT_NAG_TOKENS=600000 run posttool 610000 f)"
+chk "legacy RENAG throttles (+25K<30K)"    EMPTY      "$(CC_COMPACT_NAG_TOKENS=600000 CC_COMPACT_RENAG_TOKENS=30000 run posttool 635000 f)"
+chk "legacy RENAG re-fires (+35K)"         'mid-turn] NOTICE'  "$(CC_COMPACT_NAG_TOKENS=600000 CC_COMPACT_RENAG_TOKENS=30000 run posttool 645000 f)"
 mkdir -p "$CC_CYCLE_RUNDIR"; echo "650000" > "$CC_CYCLE_RUNDIR/nag-g"
-chk "old single-int state upgrades quiet"  EMPTY      "$(run stop 700000 g)"
-chk "old state still re-fires on growth"   '] NOTICE'  "$(run stop 730000 g)"
+chk "old single-int state parses and posttool fires" 'mid-turn] NOTICE' "$(run posttool 700000 g)"
 # post-compact epoch reset: context SHRANK below the recorded high-water mark
 #: without the reset, NOTICE..URGENT stay suppressed for the whole session.
 echo "900000 3 900000" > "$CC_CYCLE_RUNDIR/nag-r1"
-chk "context drop resets nag epoch"        '] NOTICE'  "$(run stop 700000 r1)"
+chk "context drop resets nag epoch"        'mid-turn] NOTICE'  "$(run posttool 700000 r1)"
 
 # --- readout-mode helpers ---------------------------------------------------
 # chk() asserts the output IS valid JSON (every nag payload is). A readout is the
@@ -229,6 +231,39 @@ chk_no_block() { # $1=label $2=actual-output: a readout is never a block payload
     *) printf '  PASS  %s\n' "$1" ;;
   esac
 }
+
+# --- non-blocking notes at 65, 78 and 86% ----------------------------------------------------
+# A Stop block at every tier forced a full-context turn each time; the three lower tiers are
+# reminders and now speak through PostToolUse additionalContext only. RED PROOF: against the previous
+# hook the stop-silence cases and the chk_no_block cases below fail (it blocked at all four tiers).
+for pair in "660000 s65" "745000 s74" "790000 s79" "870000 s87" "919000 s91"; do
+  set -- $pair
+  chk "stop at $1 tokens is silent (only 92% blocks)" EMPTY "$(run stop "$1" "$2")"
+  chk_no_nag_state "stop at $1 tokens writes no nag state" "$2"
+done
+chk "posttool NOTICE note at 66%"          'mid-turn] NOTICE'  "$(run posttool 660000 n1)"
+chk "the NOTICE note rides additionalContext" 'additionalContext' "$(run posttool 660000 n1b)"
+chk_no_block "the NOTICE note is never a block payload" "$(run posttool 660000 n1c)"
+chk "NOTICE note throttled (+40K<75K)"     EMPTY               "$(run posttool 700000 n1)"
+chk "NOTICE note re-sent after +80K"       'mid-turn] NOTICE'  "$(run posttool 740000 n1)"
+# tier-crossing isolate: growth (+36K) is below WARNING's own +40K gap, so only the derived-tier
+# override can fire this note.
+chk "NOTICE note at 74% (crossing setup)"  'mid-turn] NOTICE'  "$(run posttool 745000 n2)"
+chk "WARNING note beats the throttle (+36K<40K)" 'mid-turn] WARNING' "$(run posttool 781000 n2)"
+chk_no_block "the WARNING note is never a block payload" "$(run posttool 781000 n2b)"
+chk "WARNING note throttled (+5K<40K)"     EMPTY               "$(run posttool 786000 n2)"
+chk "URGENT note beats the WARNING throttle (+5K)" 'mid-turn] URGENT' "$(run posttool 861000 n2)"
+chk_no_block "the URGENT note is never a block payload" "$(run posttool 870000 n3)"
+# A note names the route and asks for no stop and no new turn; it must not carry the stop text.
+case "$(run posttool 660000 n4)" in
+  *'Stop starting'*|*'Compact now'*|*'fires on every stop'*) printf '  FAIL  the NOTICE note must not carry the CRITICAL stop text\n'; fails=$((fails + 1)) ;;
+  *) printf '  PASS  the NOTICE note does not carry the CRITICAL stop text\n' ;;
+esac
+# The stop hook still hands the CRITICAL block a reason a person can act on.
+case "$(run stop 930000 n5)" in
+  *'"decision": "block"'*'Compact now'*) printf '  PASS  the one stop block is decision:block with the compact text\n' ;;
+  *) printf '  FAIL  the one stop block is decision:block with the compact text\n'; fails=$((fails + 1)) ;;
+esac
 
 # --- readout mode ----------------------------------------------------------
 # The readout branch lives before the ladder logic and must never block or write
@@ -364,6 +399,138 @@ touch -d '40 minutes ago' "$BATON"
 chk_self "interlock: a baton older than 30 minutes no longer silences" "$(route_t3 stop 930000 sc20 OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID")" "$TID"
 rm -f "$BATON"
 
+# --- thread card route ---------------------------------------------------------
+# By default the self-compact route names rest-stop: prep reconciles the card and writes a
+# DRAFT baton (baton-draft-<key>.txt), arm publishes resume-<key>.txt and starts the
+# compactor. Only the words change: the tiers, the throttles and the blocks are the same, and
+# a session with no usable token still gets the manual route. The draft must never count as an
+# armed baton, or a thread that ran prep and stopped would lose its stop backstop.
+route_card() { # like route_t3, but CC_THREAD_CARD is unset unless the case sets it
+  local mode="$1" tokens="$2" sid="$3"; shift 3
+  local tp="$WORK/rc-$sid.jsonl"
+  mk_boundary "$tp" "$tokens" none
+  printf '{"session_id":"%s","transcript_path":"%s","stop_hook_active":false}' "$sid" "$tp" \
+    | env -u TMUX -u T3CODE_THREAD_ID -u CLAUDE_CODE_SESSION_ID -u OPS_DIR -u CC_THREAD_CARD \
+        T3CODE_HOME=/tmp/t3x T3CODE_THREAD_ID="$TID" "$@" bash "$DIR/context-watch.sh" "$mode"
+}
+RS_ROOT="$(cd -P "$DIR/../.." && pwd)"
+RS="$RS_ROOT/.claude-config/bin/rest-stop"
+RS_ROUTE="run $RS prep, do what it prints, then $RS arm, then END YOUR TURN"
+chk "card: the default stop block names rest-stop prep then arm" "$RS_ROUTE" \
+  "$(route_card stop 930000 cr1 OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID")"
+chk_plain "card: the default posttool note names rest-stop" "$RS_ROUTE" \
+  "$(route_card posttool 880000 cr2 OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID")"
+chk_plain "card: the default readout names rest-stop" "$RS_ROUTE" \
+  "$(route_card readout 450000 cr3 OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID")"
+case "$(route_card stop 930000 cr4 OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID")" in
+  *compact-cycle*|*'write the resume baton'*) printf '  FAIL  card: the default route must not name compact-cycle.sh or a hand-written baton\n'; fails=$((fails + 1)) ;;
+  *) printf '  PASS  card: the default route names no compact-cycle.sh and no hand-written baton\n' ;;
+esac
+chk "card: CC_THREAD_CARD=1 is the same as unset" "$RS_ROUTE" \
+  "$(route_card stop 930000 cr5 OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID" CC_THREAD_CARD=1)"
+chk_self "card: CC_THREAD_CARD=0 prints the hand-written baton route" \
+  "$(route_card stop 930000 cr6 OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID" CC_THREAD_CARD=0)" "$TID"
+chk_manual "card: without a token the card route is not offered" "$(route_card stop 930000 cr7 T3_STUB_TID="$TID")"
+# rest-stop resolves its own thread ($T3CODE_THREAD_ID), so an unresolved lookup changes nothing.
+chk "card: an unresolved thread still gets the rest-stop route" "$RS_ROUTE" \
+  "$(route_card stop 930000 cr8 OPS_T3_TOKEN_FILE="$TOK" T3_STUB_RC=5)"
+chk_self "card: a session without a thread key gets the usable hand-written baton route" \
+  "$(route_card stop 930000 cr-no-key OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID" T3CODE_THREAD_ID= CARD_THREAD=)" "$TID"
+# The same tiers as the hand-written route: a stop below 92% is silent, and the notes from
+# 65% up carry the rest-stop route mid-turn.
+chk "card: a stop at 66% is silent (only 92% blocks)" EMPTY \
+  "$(route_card stop 660000 cr9 OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID")"
+chk "card: the NOTICE note at 66% carries the rest-stop route" "NOTICE: context ~660K/1000K (~66%). At a natural break, $RS_ROUTE." \
+  "$(route_card posttool 660000 cr9b OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID")"
+chk "card: the WARNING note at 80% carries the rest-stop route" "$RS_ROUTE" \
+  "$(route_card posttool 800000 cr10 OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID")"
+chk "card: posttool below the ladder is still silent" EMPTY \
+  "$(route_card posttool 640000 cr10b OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID")"
+# The interlock. A fresh draft never silences a stop block or a note; a fresh armed baton does.
+DRAFT="$CC_CYCLE_RUNDIR/baton-draft-$TID.txt"; mkdir -p "$CC_CYCLE_RUNDIR"; : > "$DRAFT"
+chk "card: a fresh draft baton does NOT silence the stop block" '"decision": "block"' \
+  "$(route_card stop 930000 cr11 OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID")"
+chk "card: a fresh draft baton does NOT silence the posttool note" 'CRITICAL' \
+  "$(route_card posttool 930000 cr12 OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID")"
+: > "$BATON"
+chk "card: a fresh armed resume baton still silences the stop block" EMPTY \
+  "$(route_card stop 930000 cr13 OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID")"
+chk "card: a fresh armed resume baton still silences the posttool note" EMPTY \
+  "$(route_card posttool 930000 cr14 OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID")"
+chk "card: a fresh armed baton silences the stop even before its session mapping is readable" EMPTY \
+  "$(route_card stop 930000 cr15 OPS_T3_TOKEN_FILE="$TOK" T3_STUB_RC=5)"
+ARM="$CC_CYCLE_RUNDIR/arm-$TID.json"
+python3 - "$ARM" "$BATON" "$TID" <<'PYARM'
+import hashlib, json, sys
+with open(sys.argv[2], "rb") as baton, open(sys.argv[1], "w") as arm:
+    json.dump({"thread": sys.argv[3], "baton_sha256": hashlib.sha256(baton.read()).hexdigest(),
+               "dispatch_started": True}, arm)
+PYARM
+chk "card: a recovery baton without a worker does not silence the 92% stop even within 120s" '"decision": "block"' \
+  "$(route_card stop 930000 cr16 OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID")"
+rm -f "$ARM"
+rm -f "$BATON" "$DRAFT"
+
+# The live compactor interlock (compact-cycle.sh LOCK LIVENESS). A fresh armed baton silences
+# the hook only while a compactor can act on it: its lock <key>.lock is LIVE (the owner pid still runs
+# with the recorded start time, or an owner-less lock is younger than the longest run, 1,500 s), or the
+# baton is under 120 s old (the startup window). A compactor killed with no traps leaves both behind; the
+# hook must then speak at its usual tiers, word for word as with no baton.
+LKD="$CC_CYCLE_RUNDIR/$TID.lock"
+start_of() { python3 -c 'import sys; s=open("/proc/%s/stat" % sys.argv[1]).read(); print(s[s.rindex(")")+1:].split()[19])' "$1"; }
+sleep 300 & LIVE_PID=$!
+LIVE_START="$(start_of "$LIVE_PID")"
+sleep 30 & DEAD_PID=$!; DEAD_START="$(start_of "$DEAD_PID")"; kill "$DEAD_PID" 2>/dev/null; wait "$DEAD_PID" 2>/dev/null
+lk_owner() { rm -rf "$LKD"; mkdir -p "$LKD"; [ -z "${1:-}" ] || printf '%s %s\n' "$1" "$2" > "$LKD/owner"; }
+baton_aged() { : > "$BATON"; touch -d "$1" "$BATON"; }
+lk_stop() { route_card stop 950000 "$1" OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID"; }
+lk_note() { route_card posttool 660000 "$1" OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID"; }
+NOBATON_STOP="$(lk_stop lkref1)"; NOBATON_NOTE="$(lk_note lkref2)"
+baton_aged '5 minutes ago'; lk_owner "$LIVE_PID" "$LIVE_START"
+chk "live lock: a fresh baton with a LIVE lock silences the 92% stop" EMPTY "$(lk_stop lk1)"
+chk "live lock: a fresh baton with a LIVE lock silences the 65% note" EMPTY "$(lk_note lk2)"
+rm -rf "$LKD"; baton_aged '30 seconds ago'
+chk "live lock: a 30 s old baton with no lock is silent (startup window)" EMPTY "$(lk_stop lk3)"
+chk "live lock: a 30 s old baton with no lock silences the 65% note" EMPTY "$(lk_note lk4)"
+lk_owner "$DEAD_PID" "$DEAD_START"
+chk "live lock: a recently killed worker stops silencing immediately" '"decision": "block"' "$(lk_stop lk-dead-now)"
+touch -d '1 minute ago' "$LKD"
+chk "live lock: a new arming over an older stale lock still has its startup window" EMPTY "$(lk_stop lk-new-arm)"
+rm -rf "$LKD"
+baton_aged '5 minutes ago'
+out="$(lk_stop lk5)"
+chk "live lock: a 5 min old baton with no lock lets the 92% stop speak" '"decision": "block"' "$out"
+[ "${out//lk5/lkref1}" = "$NOBATON_STOP" ]; yes_no "live lock: that stop is word for word the no-baton stop" $?
+out="$(lk_note lk6)"
+chk "live lock: a 5 min old baton with no lock lets the 65% note speak" "NOTICE: context ~660K/1000K (~66%)" "$out"
+[ "$out" = "$NOBATON_NOTE" ]; yes_no "live lock: that note is word for word the no-baton note" $?
+lk_owner "$DEAD_PID" "$DEAD_START"
+chk "live lock: a lock whose owner pid is gone does not silence the stop" '"decision": "block"' "$(lk_stop lk7)"
+chk "live lock: a lock whose owner pid is gone does not silence the note" 'NOTICE' "$(lk_note lk8)"
+lk_owner "$$" 1
+chk "live lock: a lock whose pid now has another start time does not silence the stop" '"decision": "block"' "$(lk_stop lk9)"
+lk_owner
+chk "live lock: a young lock with no owner file (an older worker) silences the stop" EMPTY "$(lk_stop lk10)"
+touch -d '26 minutes ago' "$LKD"
+chk "live lock: a lock with no owner file past the longest run does not silence" '"decision": "block"' "$(lk_stop lk11)"
+baton_aged '31 minutes ago'; lk_owner "$LIVE_PID" "$LIVE_START"
+chk "live lock: a 31 min old baton does not silence even with a LIVE lock (the outer bound)" '"decision": "block"' "$(lk_stop lk12)"
+rm -f "$BATON"
+# The no-baton path reads no lock and asks no lookup. The probe: the owner file is a FIFO, so any open of it
+# blocks until the 5 s cap. With no baton the hook returns at once, silent, with no lookup; the control (a
+# 5 min old baton, which does read the lock) is held by the FIFO, so the probe can see a read.
+lk_owner; rm -f "$LKD/owner"; mkfifo "$LKD/owner"
+: > "$T3_STUB_LOG"
+out="$(timeout 5 bash -c 'printf "%s" "$1" | env -u TMUX -u T3CODE_THREAD_ID -u CLAUDE_CODE_SESSION_ID -u OPS_DIR -u CC_THREAD_CARD T3CODE_HOME=/tmp/t3x OPS_T3_TOKEN_FILE='"$TOK"' T3_STUB_TID='"$TID"' bash "$2" posttool' _ \
+  "$(tp="$WORK/lkfifo.jsonl"; mk_transcript "$tp" 500000; printf '{"session_id":"lkf1","transcript_path":"%s"}' "$tp")" "$DIR/context-watch.sh")"; rc=$?
+[ "$rc" -eq 0 ] && [ -z "$out" ] && [ ! -s "$T3_STUB_LOG" ]; yes_no "live lock: the no-baton path opens no lock file and runs no lookup (rc $rc)" $?
+baton_aged '5 minutes ago'
+timeout 5 bash -c 'printf "%s" "$1" | env -u TMUX -u T3CODE_THREAD_ID -u CLAUDE_CODE_SESSION_ID -u OPS_DIR -u CC_THREAD_CARD T3CODE_HOME=/tmp/t3x OPS_T3_TOKEN_FILE='"$TOK"' T3_STUB_TID='"$TID"' bash "$2" stop' _ \
+  "$(tp="$WORK/lkfifo2.jsonl"; mk_transcript "$tp" 950000; printf '{"session_id":"lkf2","transcript_path":"%s"}' "$tp")" "$DIR/context-watch.sh" >/dev/null; rc=$?
+[ "$rc" -eq 124 ]; yes_no "live lock: control, a 5 min old baton does read the lock (the probe sees a read; rc $rc)" $?
+rm -rf "$LKD" "$BATON"
+kill "$LIVE_PID" 2>/dev/null; wait "$LIVE_PID" 2>/dev/null
+
 # --- sub-agent (lane) backstop ----------------------------------------------
 # A hook call carrying agent_id runs INSIDE a lane. The hook input's
 # transcript_path is the MAIN transcript even there, so the lane's own context
@@ -491,10 +658,13 @@ mk_transcript "$WORK/lp-nest/nest.jsonl" 999999
 mk_lane_usage "$WORK/lp-nest/nest/subagents/workflows/w1/agent-deep.jsonl" 800000 "$M1"
 chk "workflow lane under subagents/workflows/ wraps at 800K" 'lane] Wrap up' \
   "$(printf '{"session_id":"nest","transcript_path":"%s","agent_id":"deep"}' "$WORK/lp-nest/nest.jsonl" | env -u TMUX bash "$DIR/context-watch.sh" posttool)"
-# (11) The main-session ladder is untouched: a main posttool (NO agent_id) at
-# the lane's reminder and wrap weights stays silent.
+# (11) The main-session ladder is its own: a main posttool (NO agent_id) at the lane's
+# reminder weight (60%) is below the ladder and silent, and at the lane's wrap weight
+# (80%) it gets the main WARNING note, never the lane text.
 chk "main posttool at 600K (no agent_id) silent" EMPTY "$(run posttool 600000 mainy)"
-chk "main posttool at 800K (no agent_id) silent" EMPTY "$(run posttool 800000 mainz)"
+out="$(run posttool 800000 mainz)"
+chk "main posttool at 800K (no agent_id) gets the main WARNING note" 'mid-turn] WARNING' "$out"
+case "$out" in *'lane]'*) printf '  FAIL  main posttool at 800K must not carry the lane text\n'; fails=$((fails + 1)) ;; *) printf '  PASS  main posttool at 800K carries no lane text\n' ;; esac
 
 # --- T3 delegated lanes (lane-class) ------------------------------------------------
 # A T3 delegated lane is its own top-level claude process, so its hooks carry NO agent_id
@@ -503,9 +673,6 @@ chk "main posttool at 800K (no agent_id) silent" EMPTY "$(run posttool 800000 ma
 # calls a lane; PostToolUse gives it its wrap-up text. Silence needs positive evidence:
 # a missing, garbled, slow or foreman answer keeps a foreman's nag. Every case uses its
 # own session id (the lane-class answer is cached per session, and the throttle per session).
-yes_no() { # $1=label $2=condition-exit-status
-  if [ "$2" -eq 0 ]; then printf '  PASS  %s\n' "$1"; else printf '  FAIL  %s\n' "$1"; fails=$((fails + 1)); fi
-}
 count_is() { # $1=label $2=want $3=got
   if [ "$3" = "$2" ]; then printf '  PASS  %s\n' "$1"; else printf '  FAIL  %s (want %s, got %s)\n' "$1" "$2" "$3"; fails=$((fails + 1)); fi
 }
@@ -534,46 +701,45 @@ grep -q '"session_id":"large-response"' "$LANE_STUB_STDIN" && ! grep -q tool_res
 yes_no "lane-class receives only its three input fields, not the tool response" $?
 
 # (1) STOP, lane-class says lane: silent at every tier, and it must not use up the throttle.
-chk "stop: a t3-lane is not nagged at NOTICE" EMPTY "$(run_t3 stop 700000 ls1 none LANE_STUB_CLASS=t3-lane)"
 chk "stop: a t3-lane is not nagged at CRITICAL" EMPTY "$(run_t3 stop 950000 ls1 none LANE_STUB_CLASS=t3-lane)"
 chk_no_nag_state "stop: a silent lane writes no nag state" ls1
-chk "stop: an agent-lane answer is not nagged either" EMPTY "$(run_t3 stop 700000 ls2 none LANE_STUB_CLASS=agent-lane)"
+chk "stop: an agent-lane answer is not nagged either" EMPTY "$(run_t3 stop 950000 ls2 none LANE_STUB_CLASS=agent-lane)"
 grep -q '"session_id":"ls1"' "$LANE_STUB_STDIN" && grep -q '"transcript_path"' "$LANE_STUB_STDIN"
 yes_no "stop: lane-class receives the hook JSON on stdin" $?
-grep -q ' stop sid=ls1 ctx=700K lane-class' "$CC_CYCLE_RUNDIR/context-watch-silenced.log" 2>/dev/null
+grep -q ' stop sid=ls1 ctx=950K lane-class' "$CC_CYCLE_RUNDIR/context-watch-silenced.log" 2>/dev/null
 yes_no "stop: a silenced nag is logged with its reason" $?
 
 # (2) STOP, anything but a clean lane answer keeps the foreman's warnings.
-chk "stop: a foreman answer keeps its NOTICE" '] NOTICE' "$(run_t3 stop 700000 ls3 none)"
+chk "posttool: a foreman answer keeps its NOTICE note" 'mid-turn] NOTICE' "$(run_t3 posttool 700000 ls3p none)"
 chk "stop: a foreman answer keeps its CRITICAL" 'CRITICAL' "$(run_t3 stop 950000 ls3 none)"
-chk "stop: no lane-class installed keeps the NOTICE" '] NOTICE' "$(run_t3 stop 700000 ls4 none LANE_CLASS=$WORK/no-such-lane-class)"
-chk "stop: a garbled lane-class answer reads as foreman" '] NOTICE' "$(run_t3 stop 700000 ls9 none LANE_STUB_CLASS=banana)"
+chk "stop: no lane-class installed keeps the CRITICAL" 'CRITICAL' "$(run_t3 stop 950000 ls4 none LANE_CLASS=$WORK/no-such-lane-class)"
+chk "stop: a garbled lane-class answer reads as foreman" 'CRITICAL' "$(run_t3 stop 950000 ls9 none LANE_STUB_CLASS=banana)"
 ! grep -q ' stop sid=ls3 ' "$CC_CYCLE_RUNDIR/context-watch-silenced.log" 2>/dev/null
 yes_no "stop: a foreman is never logged as silenced" $?
 : > "$LANE_STUB_LOG"
 t0="$(date +%s)"
-chk "stop: a hung lane-class reads as foreman" '] NOTICE' "$(run_t3 stop 700000 ls10 none LANE_STUB_SLEEP=30 LANE_STUB_CLASS=t3-lane)"
+chk "stop: a hung lane-class reads as foreman" 'CRITICAL' "$(run_t3 stop 950000 ls10 none LANE_STUB_SLEEP=30 LANE_STUB_CLASS=t3-lane)"
 t1="$(date +%s)"
 # The stub forks a `sleep 30`: only a kill of the whole process group frees the hook at the
 # cap (killing the stub alone leaves the sleep holding the output pipe for 30 s).
 [ $((t1 - t0)) -le 8 ]; yes_no "stop: a hung lane-class (and its hung child) is cut off at 2 s ($((t1 - t0))s)" $?
-chk "stop: a failed ask is cached (the next call does not wait again)" 'WARNING' \
-  "$(run_t3 stop 790000 ls10 none LANE_STUB_SLEEP=30 LANE_STUB_CLASS=t3-lane)"
+chk "stop: a failed ask is cached (the next call does not wait again)" 'CRITICAL' \
+  "$(run_t3 stop 960000 ls10 none LANE_STUB_SLEEP=30 LANE_STUB_CLASS=t3-lane)"
 count_is "stop: a hung lane-class is asked once, not on every stop" 1 "$(lane_asks)"
 
 # (3) STOP, outside T3 nothing is asked and the nag is as before.
 : > "$LANE_STUB_LOG"
-chk "stop: outside T3 the manual route still nags" 'manual /compact is clear' "$(run stop 700000 ls11)"
+chk "stop: outside T3 the manual route still nags" 'manual /compact is clear' "$(run stop 950000 ls11)"
 count_is "stop: outside T3 lane-class is never asked" 0 "$(lane_asks)"
 chk "stop: below the ladder nothing is asked of lane-class" EMPTY "$(run_t3 stop 500000 ls12 none LANE_STUB_CLASS=t3-lane)"
 count_is "stop: below the ladder lane-class is not asked" 0 "$(lane_asks)"
 # asked once per session that would be nagged, then cached
 : > "$LANE_STUB_LOG"
-chk "stop: a foreman session is nagged at 66%" '] NOTICE' "$(run_t3 stop 660000 ls6 none)"
-chk "stop: and again at CRITICAL" 'CRITICAL' "$(run_t3 stop 950000 ls6 none)"
+chk "stop: a foreman session is blocked at CRITICAL" 'CRITICAL' "$(run_t3 stop 950000 ls6 none)"
+chk "stop: and again on the next stop" 'CRITICAL' "$(run_t3 stop 960000 ls6 none)"
 count_is "stop: the lane-class answer is cached per session (one ask for two nags)" 1 "$(lane_asks)"
 # the thread id alone is no lane evidence: T3CODE_THREAD_ID set, lane-class says foreman
-chk "stop: T3CODE_THREAD_ID alone does not silence a foreman" '] NOTICE' "$(run_t3 stop 700000 ls13 none T3CODE_THREAD_ID=thread:delegated-task:x)"
+chk "stop: T3CODE_THREAD_ID alone does not silence a foreman" 'CRITICAL' "$(run_t3 stop 950000 ls13 none T3CODE_THREAD_ID=thread:delegated-task:x)"
 
 # (4) POSTTOOL: a lane-class lane gets the lane text, not the foreman's compaction text.
 chk "posttool: a t3-lane reminds at 600K" 'lane] Reminder' "$(run_t3 posttool 600000 lp1 none LANE_STUB_CLASS=t3-lane)"
@@ -616,19 +782,19 @@ yes_no "readout: a silenced readout is logged" $?
 ROOT="$(cd -P "$DIR/../.." && pwd)"
 mkdir -p "$WORK/fake-root/.claude-config/bin"
 printf '#!/usr/bin/env bash\ncat >/dev/null\necho t3-lane\n' > "$WORK/fake-root/.claude-config/bin/lane-class"; chmod +x "$WORK/fake-root/.claude-config/bin/lane-class"
-tp="$WORK/e-root.jsonl"; mk_boundary "$tp" 700000 none
+tp="$WORK/e-root.jsonl"; mk_boundary "$tp" 950000 none
 out="$(printf '{"session_id":"rt1","transcript_path":"%s"}' "$tp" | env -u TMUX -u LANE_CLASS -u T3CODE_THREAD_ID T3CODE_HOME=/tmp/t3x OPS_DIR="$WORK/fake-root" bash "$DIR/context-watch.sh" stop)"
 chk "root: OPS_DIR names the checkout whose lane-class is asked" EMPTY "$out"
 out="$(printf '{"session_id":"rt2","transcript_path":"%s"}' "$tp" | env -u TMUX -u LANE_CLASS -u T3CODE_THREAD_ID T3CODE_HOME=/tmp/t3x OPS_DIR="$WORK/not-a-checkout" bash "$DIR/context-watch.sh" stop)"
 if [ -x "$ROOT/.claude-config/bin/lane-class" ]; then
-  chk "root: an OPS_DIR with no .claude-config falls back to the hook's own checkout (a real foreman)" '] NOTICE' "$out"
+  chk "root: an OPS_DIR with no .claude-config falls back to the hook's own checkout (a real foreman)" 'CRITICAL' "$out"
 else
   printf '  SKIP  root fallback (no lane-class beside this hook)\n'
 fi
 ln -s "$DIR" "$WORK/linked-hooks"
 out="$(printf '{"session_id":"rt3","transcript_path":"%s"}' "$tp" | env -u TMUX -u LANE_CLASS -u OPS_DIR -u T3CODE_THREAD_ID T3CODE_HOME=/tmp/t3x bash "$WORK/linked-hooks/context-watch.sh" stop)"
 if [ -x "$ROOT/.claude-config/bin/lane-class" ]; then
-  chk "root: a symlinked hooks dir resolves to the real checkout (a real foreman is nagged)" '] NOTICE' "$out"
+  chk "root: a symlinked hooks dir resolves to the real checkout (a real foreman is nagged)" 'CRITICAL' "$out"
 fi
 
 if [ "$fails" -eq 0 ]; then

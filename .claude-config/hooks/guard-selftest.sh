@@ -112,6 +112,39 @@ J
 GIT_GUARD=off probe "git-guard's exported hatch still allows a force-push (control)" 0 git-guard.sh <<'J'
 {"tool_name":"Bash","tool_input":{"command":"git push --force origin main"}}
 J
+# The thread card is the main thread's too: from a lane, rest-stop and every card
+# subcommand but the reads (show, messages, check, -h, --help) are blocked; the main
+# thread runs both freely, and text that only names them (discard, cards/) is not a run.
+probe "git-guard blocks rest-stop from a lane" 2 git-guard.sh <<'J'
+{"tool_name":"Bash","agent_id":"a1b2c3","tool_input":{"command":"~/OPS/.claude-config/bin/rest-stop arm --confirm-arming 'none open'"}}
+J
+probe "git-guard blocks rest-stop prep from a lane after another command" 2 git-guard.sh <<'J'
+{"tool_name":"Bash","agent_id":"a1b2c3","tool_input":{"command":"cd /tmp && rest-stop prep"}}
+J
+probe "git-guard blocks a card write from a lane" 2 git-guard.sh <<'J'
+{"tool_name":"Bash","agent_id":"a1b2c3","tool_input":{"command":"~/OPS/.claude-config/bin/card add 'next item'"}}
+J
+probe "git-guard blocks a bare card from a lane" 2 git-guard.sh <<'J'
+{"tool_name":"Bash","agent_id":"a1b2c3","tool_input":{"command":"card"}}
+J
+probe "git-guard blocks a card write behind python3 from a lane" 2 git-guard.sh <<'J'
+{"tool_name":"Bash","agent_id":"a1b2c3","tool_input":{"command":"python3 \"$HOME/OPS/.claude-config/bin/card\" close 1 done"}}
+J
+probe "git-guard allows card show, messages and check from a lane" 0 git-guard.sh <<'J'
+{"tool_name":"Bash","agent_id":"a1b2c3","tool_input":{"command":"card show --line; card messages --json | jq .more; ~/OPS/.claude-config/bin/card check --json"}}
+J
+probe "git-guard allows card --help from a lane" 0 git-guard.sh <<'J'
+{"tool_name":"Bash","agent_id":"a1b2c3","tool_input":{"command":"card --help"}}
+J
+probe "git-guard allows text that only names card or rest-stop from a lane" 0 git-guard.sh <<'J'
+{"tool_name":"Bash","agent_id":"a1b2c3","tool_input":{"command":"git checkout -- discard.txt; ls ~/.local/state/ops/cards/; grep -n rest-stop README.md"}}
+J
+probe "git-guard allows rest-stop and card writes from the main thread" 0 git-guard.sh <<'J'
+{"tool_name":"Bash","tool_input":{"command":"card add 'x' && rest-stop prep"}}
+J
+probe "git-guard blocks rest-stop from a lane behind the GIT_GUARD=off prefix" 2 git-guard.sh <<'J'
+{"tool_name":"Bash","agent_id":"a1b2c3","tool_input":{"command":"GIT_GUARD=off rest-stop prep"}}
+J
 probe "git-guard blocks an ending behind rtk" 2 git-guard.sh <<'J'
 {"tool_name":"Bash","agent_id":"a1b2c3","tool_input":{"command":"rtk session\u002dend close"}}
 J

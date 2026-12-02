@@ -215,6 +215,17 @@ class AsksTest(unittest.TestCase):
         self.assertEqual(self.run_asks("resolve", "not-a-ref").returncode, 2)
         self.assertIn("already resolved", self.ok("resolve", "1").stdout)
 
+    def test_a_thread_id_that_prefixes_another_resolves_by_its_exact_id(self):
+        # Seen live: thread "b3224d7b" and thread "b3224d7b-0924-..." both held asks, and
+        # neither "b3224d7b#1" nor "--thread b3224d7b 1" could name the short one.
+        self.ok("add", "short", thread="cccccccc")
+        self.ok("add", "long", thread="cccccccc-1111-2222-3333-444444444444")
+        self.ok("resolve", "cccccccc#1", "--note", "by ref")
+        self.assertEqual([i["text"] for i in self.listed("--all")], ["long"])
+        self.ok("add", "short again", thread="cccccccc")
+        self.ok("resolve", "2", "--thread", "cccccccc")
+        self.assertEqual([i["text"] for i in self.listed("--all")], ["long"])
+
     def test_resolved_asks_are_pruned_after_fourteen_days(self):
         self.ok("add", "old")
         self.ok("add", "kept")

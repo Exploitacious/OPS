@@ -343,7 +343,10 @@ hand from three skills run the same way every time. Python standard library only
   memory-digest hook passes), lints when the thread named a file under `.claude-config/` or
   `SKILLS/`, lists the thread's open asks (`asks list`), and prints what is left for the agent:
   lessons, documents, the five-field resume note, the memory entries touched in the thread's
-  window, and by mode the compact line (`compact-cycle.sh --target <thread>`), the baton path
+  window, and by mode the compact line (`compact-cycle.sh --target <thread>`; on a pause in a
+  Claude T3 thread with `rest-stop` beside it and `CC_THREAD_CARD` not 0, the `rest-stop prep`
+  then `rest-stop arm` route instead, with a line to keep the thread card current and to put a
+  question to the Operator in the `asks` register first), the baton path
   (`.claude-handoffs/key.sh` under `${OPS_DIR:-~/OPS}/.claude-handoffs/pending/`, where
   `hooks/handoff-check.sh` looks), or, for a close, the measured time as evidence
   (`active-minutes`), the scratch files, worktrees and named Docker objects the thread created
@@ -553,7 +556,11 @@ header says which event.
   a prompt too short or too long to be a request, and a lane (`agent_id` in the
   payload, or `bin/lane-class` answering `t3-lane` or `agent-lane`). A 3 s cap on
   the scorer; a failure is one line in `${OPS_STATE_DIR:-~/.local/state/ops}/memory-hint.log`,
-  never a message to the model. `MEMORY_HINT=0` turns it off.
+  never a message to the model. Each line is shown once per session: the lines already printed
+  to a session id are kept in `${OPS_STATE_DIR:-~/.local/state/ops}/memory-hint-seen/<session
+  id>` (files older than two days are pruned when a new session starts), so the same few
+  entries do not repeat on every prompt; a payload with no session id, or a state file that
+  cannot be written, prints every time. `MEMORY_HINT=0` turns it off.
 - `hooks/report-lint.sh` (Stop; the work is in `report-lint.py`): when a
   foreman's FINAL message asks the Operator to decide more than three things,
   carries a decision table, or names things only by ID in its asks, it blocks
@@ -563,7 +570,8 @@ header says which event.
   narration in the turn is never judged, and nothing in it reads for deferral. It
   never blocks a message under 400 characters, a stop that is already the
   rewrite (`stop_hook_active`), a lane, the same message twice, or anything it
-  cannot read. `REPORT_LINT=0` turns it off; `REPORT_LINT_MAX_ASKS` (default 3)
+  cannot read. A run of list items that are each a name with only a link beside it (a set of
+  approval links) counts as one ask, not one per link. `REPORT_LINT=0` turns it off; `REPORT_LINT_MAX_ASKS` (default 3)
   moves the threshold. Each judged Stop leaves one line of counts and a hash,
   never text, in `${OPS_STATE_DIR:-~/.local/state/ops}/report-lint.jsonl`.
   Tests: `hooks/report-lint-selftest.sh`, `hooks/report-lint-regression-test.py`.
@@ -726,7 +734,13 @@ an absent key or a 404 is the older protocol 1) and speaks both. Reads go over
 HTTP: `snapshot`, `shell`, `thread <id>`, `active-turn <id>`, `thread-for-session
 <session id>` (T3's `statev2.sqlite`, read-only; an ambiguous mapping is refused),
 `compact-status <id> <message id>` (pending, completed, failed, or
-nothing-to-compact) and `server-busy`. On protocol 2 the answers are translated to
+nothing-to-compact), `server-busy`, `thread-messages <id>` (the messages and page of
+`thread` without its run state, so it skips the whole-thread-list read that makes
+`thread` slow on a busy box) and `history <id> [--until <ISO time>] [--max-pages N]`
+(protocol 2 only: the older messages the bounded read leaves out, paged by cursor
+through `/api/orchestration/threads/<id>/history?cursor=<c>&view=conversation`, at
+most 40 pages by default, the cursor percent-encoded and checked before it goes into
+the path, GET only). On protocol 2 the answers are translated to
 the protocol-1 shape callers read, every V2 key kept beside it, and an HTML or
 non-JSON answer exits 6 instead of passing as data. Writes on protocol 2 are one
 `orchestration.dispatchCommand` over a WebSocket (`lib/t3_ws.py`): `send <id>
@@ -752,7 +766,11 @@ header is the full reference (`t3-api.sh --help`).
 
 `compact-cycle.sh --target <thread id> [--baton FILE | --resume TEXT |
 --no-resume]` spawns a detached worker and returns at once; the caller ends its
-turn. The worker waits for the thread to go idle (`--idle-timeout`, default 300
+turn. On a Claude T3 thread the caller is `rest-stop arm` (below), which checks the
+arming order first: no uncommitted work, no failing gate on the thread's files, and
+no question to the Operator asked only in prose (a question in the `asks` register
+does not stop an arm, because the reply the Operator received travels with the
+baton). The worker waits for the thread to go idle (`--idle-timeout`, default 300
 s; a busy thread is never sent `/compact`), sends `/compact`, and waits up to
 `--timeout` (900 s) for T3 to report THAT request's compaction completed (on
 protocol 2: the run of that message completed and carries a completed compaction
@@ -769,10 +787,72 @@ a top-level thread; a T3 delegated child thread (`thread:delegated-task:...`) is
 not in the shell's root threads, so the cycle stops with `ERR_TARGET`, and the
 context-watch hook never names the cycle to one.
 
-`hooks/context-watch.sh` names the cycle in its nags only when the session is a
-T3 thread on Linux and both scripts and a readable, non-empty token are present;
-while a fresh (under 30 min) baton for the thread exists it stays silent, since
-the agent ended its turn on purpose. A compact is proven only by T3's completion
+The armed cycle. When `rest-stop arm` started the worker, an `arm-<key>.json` in
+the run dir names this target and its `baton_sha256` matches the `--baton` file; any
+other record is logged as ignored and the worker behaves exactly as above. After the
+idle confirmation, the worker reads the thread to check for an owner message or
+another run requested or started after `validation_started_at` (`armed_at` for
+older records). It checks again on the API's final thread read, after preparing
+the trailer. If either check finds a change, the worker returns the baton to the
+draft path, preserving any newer draft, and exits 0 with result `superseded`.
+A matching record that cannot be used ends as `arm-invalid` (exit 5).
+
+The trailer at `trailer-<key>.txt` carries the last 1,500 characters of the
+arming turn's final reply and one line per open ask. An unreadable reply gets an
+unavailable line. The worker drops secret-shaped lines before cutting the reply
+to length.
+The resume message is the baton followed by the trailer, at most 6,000 characters,
+the trailer cut first with a marker. After a successful dispatch the record and the
+trailer are removed. When the worker knows T3 did not receive `/compact`, it puts
+the baton back at the draft path and removes the record. If the dispatch outcome is
+uncertain, it keeps the baton and the dispatch marker so another cycle cannot send
+`/compact` again for that arm.
+
+The lock records who holds it (LOCK LIVENESS in the script header). A worker
+killed with no traps (SIGKILL, the out-of-memory killer) runs no release rule and
+used to leave its lock, so every later `compact-cycle.sh` and `rest-stop arm` for the
+thread refused until someone removed it by hand. The worker now writes the owner (its
+pid and the start time from field 22 of `/proc/<pid>/stat`) in a staging directory
+and publishes it together with the lock in one no-replace rename; EXIT is the only
+trap that removes the lock. The lock is live while that pid still runs with that
+start time and is not a zombie. A lock with no owner file (a worker from before this
+change) is live until it is older than the longest run the defaults allow, 1,500 s.
+A stale lock is reclaimed, not obeyed: the next worker takes a `flock` on
+`<key>.lock.reclaim`, checks again, renames the stale directory aside and removes
+it, and logs one line naming the dead owner; of two workers reclaiming at once, one
+runs and the other exits 4. Before it reclaims, an unsent armed baton the dead worker
+left goes back to the draft path like a stand-down, once the 120 s start window ends
+and the arm record matches; when that baton was the new worker's own `--baton`, it
+ends `abandoned`, exit 5. The worker marks the arm record `dispatch_started` before
+calling T3 to dispatch `/compact`. If it dies during or after that call, the baton
+stays at the resume path for recovery and the replacement cycle ends
+`recovery-needed`, exit 5, without dispatching again (`baton-missing`, exit 5, when
+the baton is gone). `compact-cycle.sh --target <thread id> --tidy` prints the lock
+state and does the same put-back without taking a worker lock or calling T3; it
+shares the reclaim lock so it cannot move a baton as a worker starts. Both
+`rest-stop prep` and `arm` run it first. `kill <pid>` on a worker leaves no stale
+lock; `kill -9` does, and the next worker reclaims it. The two numbers (1,500 s and
+120 s) live in both `compact-cycle.sh` and `context-watch.sh`; change them together.
+
+`hooks/context-watch.sh` is a reminder ladder, not a stop sign. At 65% (NOTICE),
+78% (WARNING) and 86% (URGENT) of `CC_CONTEXT_WINDOW` it adds a note to the
+agent's context right after a tool call (PostToolUse `additionalContext`, re-sent
+after about +75K, +40K and +15K more tokens), which never blocks and costs no
+extra turn; a stop at those levels simply stops. Only at 92% (CRITICAL) does it
+block a stop, on every stop, because a later compact can lose the synthesis the
+compactor needs room for. A Stop hook has no passive channel (its
+`additionalContext` also forces a turn), so the notes ride PostToolUse and the
+per-prompt readout. `CC_CONTEXT_WATCH_POSTTOOL=0` silences the notes and
+`CC_CONTEXT_WATCH=0` the whole hook. It names a self-compact route only when the
+session is a T3 thread on Linux and both scripts and a readable, non-empty token
+are present. It offers `rest-stop prep` and `rest-stop arm` when the thread key
+and tool are available. The cycle's own route is available with `CC_THREAD_CARD=0`
+or without a key in the environment. An armed baton (`resume-<key>.txt`) for the thread silences
+it only while a compactor can act on it: the baton must be under 30 minutes old,
+and either its lock is live or the worker is still inside the 120 s start window (a
+dead worker's newer lock or a matching dispatch marker ends that window at once).
+The hook leaves the files in place, and the no-baton path reads no lock and asks no
+lookup. The draft `rest-stop prep` writes never silences it. A compact is proven only by T3's completion
 record for that request; a completed chat reply proves nothing. Tests: `tests/t3-api-test.sh`,
 `tests/t3-api-v2-safety-test.py` and `tests/compact-cycle-t3-test.sh`, all against
 loopback stubs and the recorded frames in `tests/fixtures/t3-v2/`; each starts
@@ -788,6 +868,143 @@ goes into the resume note first. A Claude Code terminal takes `/compact
 a default summary drops:
 
 > Be sure to preserve: (1) any difficulties or problems that came up, and how they were handled or resolved; (2) any possibilities, options, or approaches that were raised, tried, or set aside, and why; (3) anything that was asked for, decided, agreed, ruled out, or established as a preference, constraint, or boundary, stated exactly; (4) exactly where things stand now; (5) anything still open, unresolved, promised, or expected to happen next; (6) specific details that would be hard to reconstruct: names, numbers, dates, exact wording, links or references, kept exactly. Weight the two voices differently: keep what the user said, asked for, shared, or established carefully and close to their own words; your own explanations and reasoning can be condensed much further.
+
+## `card`: the thread card
+
+One small record per main T3 thread, kept current while the thread works and
+printed back after every compaction. It carries what neither the compaction summary
+nor the baton reliably keeps: the mission and finish line, the whole to-do list, how
+things are done in this thread, and who set each hold.
+
+- Store: `${OPS_STATE_DIR:-~/.local/state/ops}/cards/<key>.json`, file 0600 in a
+  0700 directory, outside git. The key is the T3 thread id (`$CARD_THREAD` in tests,
+  else `$T3CODE_THREAD_ID`; no cwd or session fallback), in the file-name form
+  `compact-cycle.sh` uses. No key: every command exits 5. Every write is locked
+  (fcntl on a sibling `.lock`), atomic (temp file, fsync, rename), stamped from the
+  tool's clock, and refused when the text matches a secret shape (the patterns of
+  `secrets-scan.sh`, mirrored).
+- Main thread only. A write exits 7 when `lane-class --self` names a lane; an
+  in-process helper (a hook payload with `agent_id`) shares its main thread's thread
+  id, so `hooks/git-guard.sh` blocks its `card` writes and every `rest-stop` there.
+  The reads `show`, `messages` and `check` stay open to a lane.
+- The owner's words. Owner messages come from T3's own record
+  (`lib/thread_messages.py`, through `t3-api.sh thread-messages <id>` and, for older
+  messages, `t3-api.sh history <id>`): role `user`, `createdBy` `user`,
+  `creationSource` `web` or `mobile`. `server` (a harness send) and `mcp` (another
+  agent) never count; any other origin is shown flagged `origin_unknown` and refused
+  as a quote source unless `--unverified`. Each command pages back only as far as it
+  needs (at most 40 pages); what paging could not reach is a `history_gap` with its
+  reason, never a guess. Quote comments (`[Assistant quote](t3-citation://...)`
+  links) are shown readably, and a quote check matches only the Operator's own words,
+  never the assistant text they quoted. Test seams: `CARD_T3_FIXTURE`,
+  `CARD_T3_HISTORY_FIXTURE`, `CARD_T3_API`, `CARD_NOW`, `CARD_ASKS`.
+- Limits: mission and finish line 400 characters each (their quoted words 600);
+  backlog line 160; how-to 15 entries of 200; holds 12; plan 12 of 200.
+
+```
+card init [--json]                    create if absent; seed the mission from the first owner message
+card show [--resume|--line|--full] [--json]   no flag is --full
+card mission TEXT --words QUOTE --source MESSAGE_ID|first [--unverified]
+card done-when TEXT --words QUOTE --source MESSAGE_ID|first [--unverified]
+card add TEXT [--state next|flight|waiting|parked] [--waiting-on WHO] [--side --opened-by WHO]
+card set ID next|flight|parked        card set ID waiting WHO
+card close ID done [--note T] | declined --by WHO [--note T] | handed --to WHERE [--note T]
+card milestone TEXT                   a dated line in the closed log
+card how add TEXT | card how rm N
+card hold add TEXT --by WHO --words QUOTE --source REF --lifts CONDITION [--unverified]
+card hold lift ID --words QUOTE [--source REF]
+card plan add TEXT | card plan rm N
+card messages [--unreviewed] [--limit 12] [--chars 600] [--json]
+card reviewed --through MESSAGE_ID [--nothing-changes]
+card check [--json]                   ok, unreviewed, unreviewed_known, history_gap, problems, notes, counts, path
+card seen-compaction                  called by the hook
+```
+
+A quote must occur in the cited owner message, or the write is refused unless
+`--unverified`, which stores and prints it flagged. A hold needs who set it, their
+words, a source and what lifts it; the agent's own sequencing goes under `plan`,
+which the resume print labels "Your own earlier plan, not a hold". `close` and
+`milestone` print the next open item, nothing else: no compaction hint, because when
+to compact stays the agent's call. `reviewed` without `--nothing-changes` is refused
+unless the card changed substantively after that message. `check` exits 0 either
+way; its `ok` is false when something blocks an arm (no card, an unreadable card, a
+failed T3 read, unreviewed messages), and `problems` and `notes` say what.
+`messages --json` is `{messages, more, history_gap}`, plus `history_error` only when
+there is a gap. Exit codes: 0 ok, 1 the card file is unreadable or corrupt (never
+replaced: `init` refuses over it), 2 usage or a limit, 5 no key or no card, 6 secret
+shape, 7 lane, 8 T3 read failed.
+
+`hooks/thread-card.sh` is registered first in the Stage-1 `resume|compact`
+SessionStart group (30 second timeout) and acts on source `compact` only. It prints
+at most 8,000 characters: the card path, a staleness line (compactions and owner
+messages since the last substantive change), mission, finish line, holds (who, when,
+words, what lifts each, age), the plan, the open backlog, how-to, open asks from
+`asks list --thread <id>`, and "If the only next step is a wait, take the next
+unblocked item." Anything cut is counted. No card: one line naming `card init`. A
+queued `resume-<key>.txt`: one line with its path. A lane's compaction prints
+nothing (a payload with `agent_id`, or `lane-class` naming a lane); OPS has no
+PreCompact lane marker, so an in-process lane's compaction whose payload carries no
+`agent_id` is not told apart, the same limit `post-compact-resume.sh` has.
+
+Off switch: `CC_THREAD_CARD=0` (one name, beside the other `CC_` compaction knobs
+such as `CC_CYCLE_RUNDIR`) silences the hook and puts `rest-stop`, `session-end
+pause` and the context-watch route back on the hand-written baton; card files stay
+readable and editable. Tests: `tests/card-test.py` and
+`../hooks/thread-card-selftest.sh`.
+
+## `rest-stop`: the two-step rest stop
+
+Replaces the hand-written baton routine, which was skipped two times in three when
+measured. Main thread of a Claude T3 thread only: a lane gets exit 7. When to stop
+is the agent's call; nothing here nudges it, and the context hook only reminds
+(its ladder is described under `compact-cycle.sh` above).
+
+`rest-stop prep` creates the card if absent, runs `card check`, prints the owner's
+messages since the review cursor under "Does any of these change the mission, the
+finish line, the list or a hold?", writes the draft baton
+`~/.claude-compact-cycle/baton-draft-<key>.txt` (header
+`# baton draft <UTC> thread <id>`; MISSION and CARD filled from the card, NOW, EXPECT
+and IN FLIGHT left as `<fill>`), and prints `card show --line` for the reply to the
+Operator. It never touches `resume-<key>.txt`.
+
+`rest-stop arm --confirm-arming "TEXT" [--allow-long] [--allow-dirty]` refuses, exit
+3, one line per reason and nothing armed, when `--confirm-arming` is missing; a
+live compactor holds this thread's lock (a stale lock, left by a compactor that died
+without its traps, is one note line and does not refuse: the new worker reclaims
+it); the draft is missing, names another
+thread, has no tool-stamped header, or the header is over 30 minutes old (editing
+the file does not refresh it); NOW or EXPECT is still `<fill>` (an unfilled IN
+FLIGHT is only a warning); the body is over 4,000 characters without `--allow-long`
+(a warning over 2,500); `card check` reports unreviewed owner messages or `ok` false;
+the current git worktree has uncommitted changes (listed); or a T3 question card is
+pending for the thread (when the thread can be read). `--allow-dirty` is for a
+shared checkout (such as `~/OPS`) whose uncommitted files are another session's: they
+are listed as a warning and stored in the arm record (`allow_dirty`, `dirty`). An open
+ask in the `asks` register does not refuse; its id goes into the arm record.
+`--confirm-arming` is required: the agent's one line that no question is open outside
+the register and no gate is failing on this thread's files, stored in the arm
+record. On success it writes `arm-<key>.json` (thread, `armed_at`,
+`validation_started_at`, `armed_turn`, `baton_sha256`, `asks_open`,
+`confirm_arming`), renames the draft to `resume-<key>.txt`, and starts
+`compact-cycle.sh --backend t3 --target <thread id> --baton <path>`. Once the worker
+holds the lock and confirms the arm record, `arm` prints its status line and `END
+YOUR TURN NOW`. If startup fails, `arm` puts the baton back on the draft path and
+removes the record (exit 4). Exit codes: 0 ok, 2 usage, 3 arm refused, 4 the worker
+did not start, 5 no thread key, 7 lane. Test seams: `REST_STOP_CARD`,
+`REST_STOP_COMPACT_CYCLE`, `T3_API`, `CC_CYCLE_RUNDIR`, `OPS_STATE_DIR`,
+`OPS_LANE_CLASS`, `REST_STOP_NOW`.
+
+Both `prep` and `arm` first run `compact-cycle.sh --tidy`. Once the start window
+ends, an unsent baton with a matching arm record and no live compactor goes back to
+the draft path, beside any newer draft; the command removes its arm record and prints
+where it went. If dispatch may already have started, the baton stays at the resume
+path for recovery. Once an armed baton is sent, the set-aside `.prev` draft is
+removed.
+
+The baton has five fields: MISSION, NOW, EXPECT, IN FLIGHT, CARD. Holds and how-to
+live on the card, not in the baton. `CC_THREAD_CARD=0` makes `rest-stop` print the
+hand-written route instead and exit 0. Tests: `tests/rest-stop-test.py` (listed in
+`OPS_SANDBOX_SUITES`, so it always runs network-off).
 
 ## `wf-resume`: lanes of a workflow that never returned
 

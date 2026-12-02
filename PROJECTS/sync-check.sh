@@ -85,11 +85,37 @@ echo
 # Discover repos at any depth under PROJECTS_ROOT. A repo is any directory
 # whose immediate child is a `.git` entry (dir for normal repos, file for
 # worktrees/submodule pointers). -prune stops find from descending into .git.
-mapfile -t REPOS < <(
+mapfile -t FOUND < <(
   find "$PROJECTS_ROOT" -mindepth 2 \( -name .git \) \
        \( -type d -o -type f \) -prune -printf '%h\n' \
     | sort
 )
+
+# Leave linked worktrees alone; only main checkouts are synced. A linked
+# worktree is a lane's or session's private branch, and running rebase on it
+# rewrote its commit ids every day: that breaks branch-gc's reflog-coverage
+# proof (merged worktrees never got cleaned up), refreshes file mtimes and
+# committer dates so activity checks see landed work as live, and changes a
+# branch the owner did not ask to move (2026-11-23: 7 rebased, 12 started and
+# aborted). The test is git's own: in a linked worktree --git-dir is
+# <main>/.git/worktrees/<name> while --git-common-dir is <main>/.git. A
+# submodule's gitfile also points elsewhere, but its git-dir equals its common
+# dir, so submodules are still handled as before. A failed rev-parse (a
+# broken gitfile) falls through to the normal loop, which reports it.
+REPOS=()
+sum_worktrees=0
+for dir in "${FOUND[@]}"; do
+  gitdirs=$(git -C "$dir" rev-parse --path-format=absolute --git-dir --git-common-dir 2>/dev/null) || gitdirs=""
+  if [[ -n "$gitdirs" ]]; then
+    gd="${gitdirs%%$'\n'*}"
+    cd_="${gitdirs##*$'\n'}"
+    if [[ "$gd" != "$cd_" ]]; then
+      sum_worktrees=$((sum_worktrees + 1))
+      continue
+    fi
+  fi
+  REPOS+=("$dir")
+done
 
 for dir in "${REPOS[@]}"; do
   # Display name = path relative to PROJECTS_ROOT (e.g. "ExampleOrg/sample-app").
@@ -309,6 +335,9 @@ if [[ ${#sum_stashes[@]} -gt 0 ]]; then
 fi
 print_section "Needs your attention" "$C_RED"    "${sum_attn[@]}"
 print_section "Skipped"              "$C_GRAY"   "${sum_skipped[@]}"
+if [[ $sum_worktrees -gt 0 ]]; then
+  printf "  %sLinked worktrees left alone (%d): sync-check only syncs main checkouts%s\n" "$C_GRAY" "$sum_worktrees" "$C_RESET"
+fi
 
 echo
 status "Done." "$C_GRAY"

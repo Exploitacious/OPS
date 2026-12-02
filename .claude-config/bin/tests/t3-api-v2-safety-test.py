@@ -46,12 +46,14 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -431,6 +433,217 @@ class WaiterTests(unittest.TestCase):
         out, err = self.run_waiter("printf 'idle||old\\n'", dispatch_code=11)
         self.assertIn("result=11", out)
         self.assertEqual(err.count("dispatch at"), 3)
+
+
+# ---- paged history (t3-api.sh history) ------------------------------------------------------
+
+HT = "mcp:launch:hist%2Ftest"          # a ':' and a literal '%' sequence, as child ids carry
+CHILD = "mcp:subagent:child-1"
+
+
+def h_item(kind, at, tid=HT, mid=None, by="user", source="web", text="t"):
+    item = {"type": kind, "id": "turn-item:" + at, "threadId": tid, "startedAt": at, "runId": "run-" + at}
+    if kind == "user_message":
+        item.update(messageId=mid, createdBy=by, creationSource=source, text=text)
+    return {"item": item, "position": 0, "sourceItemId": item["id"], "sourceThreadId": tid, "visibility": "local"}
+
+
+def h_page(items, more, cursor=None):
+    return {"snapshotSequence": 7, "items": items, "nextCursor": cursor, "hasMoreHistory": more, "subagents": []}
+
+
+# Two pages, newest first as the server returns them; each page is oldest first inside.
+PAGE_NEW = h_page([h_item("user_message", "2026-12-01T10:00:00Z", mid="m3", text="third"),
+                   h_item("assistant_message", "2026-12-01T10:01:00Z"),
+                   h_item("user_message", "2026-12-01T10:02:00Z", tid=CHILD, mid="child-m", text="child"),
+                   h_item("user_message", "2026-12-01T10:03:00Z", mid="m4", by="agent", source="server")],
+                  True, "second#cursor+")
+PAGE_OLD = h_page([h_item("checkpoint", "2026-12-01T08:00:00Z"),
+                   h_item("user_message", "2026-12-01T08:30:00Z", mid="m1", text="first"),
+                   h_item("user_message", "2026-12-01T09:00:00Z", mid="m2", source="mcp"),
+                   h_item("user_message", "2026-12-01T10:00:00Z", mid="m3", text="third")], False)
+
+
+class HistoryPureTests(unittest.TestCase):
+    def test_two_pages_merge_oldest_first_without_duplicates(self):
+        out = api.history_messages([PAGE_NEW, PAGE_OLD], HT, "start")
+        self.assertEqual([m["id"] for m in out["messages"]], ["m1", "m2", "m3", "m4"])
+        self.assertEqual(out["messages"][0], {"id": "m1", "role": "user", "text": "first",
+                                              "createdAt": "2026-12-01T08:30:00Z", "createdBy": "user",
+                                              "creationSource": "web", "runId": "run-2026-12-01T08:30:00Z"})
+        self.assertEqual((out["reachedStart"], out["pages"], out["stopped"], out["earliestAt"]),
+                         (True, 2, "start", "2026-12-01T08:00:00Z"))
+        # Every origin is kept; the owner rule is the caller's.
+        self.assertEqual([(m["createdBy"], m["creationSource"]) for m in out["messages"]][1:],
+                         [("user", "mcp"), ("user", "web"), ("agent", "server")])
+
+    def test_an_item_of_another_thread_is_ignored(self):
+        out = api.history_messages([PAGE_NEW], HT, "max-pages")
+        self.assertNotIn("child-m", [m["id"] for m in out["messages"]])
+        self.assertEqual(out["otherThreadItems"], 1)
+        older_child = h_page([h_item("assistant_message", "2026-11-01T00:00:00Z", tid=CHILD),
+                              h_item("user_message", "2026-12-01T10:00:00Z", mid="m3")], True, "c")
+        out = api.history_messages([older_child], HT, "until")
+        self.assertEqual(out["earliestAt"], "2026-12-01T10:00:00Z", "a child's time must not move the start read")
+        self.assertEqual(api.history_step(older_child, HT, api._until("2026-11-15T00:00:00Z"), "page"),
+                         ("more", "c"), "a child's old item must not stop an --until read early")
+
+    def test_until_stops_only_short_of_the_start(self):
+        until = api._until("2026-12-01T10:00:30Z")
+        self.assertEqual(api.history_step(PAGE_NEW, HT, until, "page"), ("until", None))
+        self.assertEqual(api.history_step(PAGE_NEW, HT, api._until("2026-12-01T09:00:00Z"), "page"),
+                         ("more", "second#cursor+"))
+        self.assertEqual(api.history_step(PAGE_OLD, HT, until, "page"), ("start", None))
+        self.assertFalse(api.history_messages([PAGE_NEW], HT, "until")["reachedStart"])
+        self.assertFalse(api.history_messages([PAGE_NEW], HT, "max-pages")["reachedStart"])
+        with self.assertRaises(ValueError):
+            api._until("yesterday")
+
+    def test_unreadable_pages_fail_loud(self):
+        cases = {"detached": dict(PAGE_NEW, detached=True), "more without a cursor": dict(PAGE_NEW, nextCursor=None),
+                 "hasMoreHistory not a bool": dict(PAGE_NEW, hasMoreHistory="yes"),
+                 "items not a list": dict(PAGE_NEW, items={})}
+        for name, page in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(api.ShapeError):
+                    api.history_step(page, HT, None, "page")
+        bad = h_page([h_item("user_message", "2026-12-01T10:00:00Z", mid="")], False)
+        with self.assertRaises(api.ShapeError):
+            api.history_messages([bad], HT, "start")
+
+
+class HistoryCLITests(unittest.TestCase):
+    """The real `t3-api.sh history` against a loopback stub. PATH shims record the argv of
+    every curl and python3 it starts, so the token can be shown absent from all of them."""
+    TOKEN = "fixture-history-bearer-0123456789abcdef"
+    C0 = "v1+seq/9=a&b c%2F?x"
+
+    def run_history(self, *args, proto=2, bounded_more=True, command=("history", HT)):
+        pages = {self.C0: PAGE_NEW, "second#cursor+": PAGE_OLD}
+        bounded_msgs = [{"id": "b1", "role": "user", "text": "latest", "createdAt": "2026-12-01T11:00:00Z",
+                         "createdBy": "user", "creationSource": "web", "runId": "run-b1"}]
+        bounded = {"projection": {"thread": {"id": HT}, "messages": bounded_msgs}, "hasMoreHistory": bounded_more,
+                   "historyCursor": self.C0 if bounded_more else None, "snapshotSequence": 7}
+        seen = []
+        qid = "/api/orchestration/threads/" + urllib.parse.quote(HT, safe="")
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append({"path": self.path, "auth": self.headers.get("Authorization") == "Bearer " + HistoryCLITests.TOKEN,
+                             "proto": self.headers.get("x-t3-orchestration-protocol")})
+                path, _, query = self.path.partition("?")
+                q = urllib.parse.parse_qs(query, keep_blank_values=True)
+                if path == "/.well-known/t3/environment":
+                    status, body = 200, {"orchestrationProtocolVersion": proto}
+                elif path == qid + "/bounded":
+                    status, body = 200, bounded
+                elif path == qid + "/history" and q.get("cursor", [""])[0] in pages:
+                    status, body = 200, pages[q["cursor"][0]]
+                else:
+                    status, body = 404, {"error": "not found"}
+                encoded = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, *_args):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    token_file = Path(td) / "token"
+                    token_file.write_text(self.TOKEN)
+                    shims, arglog = Path(td) / "bin", Path(td) / "argv.log"
+                    shims.mkdir()
+                    for name in ("curl", "python3"):
+                        real = shutil.which(name)
+                        (shims / name).write_text("#!/bin/sh\n{ printf '%s' '" + name + "'; for a in \"$@\"; do "
+                                                  "printf ' %s' \"$a\"; done; printf '\\n'; } >> '" + str(arglog) +
+                                                  "'\nexec '" + real + "' \"$@\"\n")
+                        (shims / name).chmod(0o755)
+                    env = dict(os.environ, OPS_T3_BASE=f"http://127.0.0.1:{server.server_port}",
+                               OPS_T3_TOKEN_FILE=str(token_file), T3CODE_HOME=td, OPS_STATE_DIR=td,
+                               OPS_T3_HTTP_TIMEOUT="5", PATH=str(shims) + os.pathsep + os.environ["PATH"])
+                    result = subprocess.run(["bash", str(HERE.parent / "t3-api.sh"), *command, *args], env=env,
+                                            capture_output=True, text=True, timeout=30)
+                    argv = arglog.read_text() if arglog.exists() else ""
+            finally:
+                server.shutdown()
+                worker.join(timeout=5)
+        return result, seen, argv
+
+    def assert_no_token(self, result, argv):
+        self.assertIn("curl", argv, "the shim saw no curl: the argv proof proves nothing")
+        self.assertNotIn(self.TOKEN, argv)
+        self.assertNotIn(self.TOKEN[:12], argv)
+        self.assertNotIn(self.TOKEN, result.stdout + result.stderr)
+
+    def test_pages_are_followed_with_the_cursor_url_encoded(self):
+        result, seen, argv = self.run_history()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual([m["id"] for m in out["messages"]], ["m1", "m2", "m3", "m4"])
+        self.assertEqual((out["pages"], out["stopped"], out["reachedStart"], out["otherThreadItems"]),
+                         (2, "start", True, 1))
+        hist = [r for r in seen if "/history?" in r["path"]]
+        self.assertEqual(len(hist), 2)
+        first_query = hist[0]["path"].split("?", 1)[1]
+        self.assertEqual(first_query, "cursor=" + urllib.parse.quote(self.C0, safe="") + "&view=conversation")
+        self.assertEqual(urllib.parse.parse_qs(hist[1]["path"].split("?", 1)[1])["cursor"], ["second#cursor+"])
+        api_reads = [r for r in seen if r["path"].startswith("/api/")]
+        self.assertTrue(all(r["auth"] and r["proto"] == "2" for r in api_reads), api_reads)
+        self.assertTrue(all(r["auth"] for r in seen))
+        self.assert_no_token(result, argv)
+
+    def test_until_stops_early_short_of_the_start(self):
+        result, seen, argv = self.run_history("--until", "2026-12-01T10:00:30Z")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual((out["pages"], out["stopped"], out["reachedStart"]), (1, "until", False))
+        self.assertEqual([m["id"] for m in out["messages"]], ["m3", "m4"])
+        self.assertEqual(len([r for r in seen if "/history?" in r["path"]]), 1)
+        self.assert_no_token(result, argv)
+
+    def test_the_page_cap_stops_and_says_so(self):
+        result, seen, _ = self.run_history("--max-pages", "1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual((out["pages"], out["stopped"], out["reachedStart"]), (1, "max-pages", False))
+
+    def test_a_thread_bounded_already_holds_needs_no_page(self):
+        result, seen, _ = self.run_history(bounded_more=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual((out["pages"], out["stopped"], out["reachedStart"], out["messages"]),
+                         (0, "no-history", True, []))
+        self.assertFalse([r for r in seen if "/history" in r["path"]])
+
+    def test_thread_messages_reads_bounded_alone(self):
+        result, seen, argv = self.run_history(command=("thread-messages", HT))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(out["thread"]["id"], HT)
+        self.assertEqual([(m["id"], m["turnId"]) for m in out["thread"]["messages"]], [("b1", "run-b1")])
+        self.assertEqual((out["page"]["hasMoreHistory"], out["page"]["historyCursor"]), (True, self.C0))
+        paths = [r["path"].split("?")[0] for r in seen]
+        self.assertFalse([p for p in paths if p.endswith("/shell")], "thread-messages must not read the shell")
+        self.assertEqual(len([p for p in paths if p.endswith("/bounded")]), 1)
+        self.assert_no_token(result, argv)
+        self.assertEqual(self.run_history(command=("thread-messages", "no-such-thread"))[0].returncode, 5)
+
+    def test_v1_refuses_and_bad_arguments_are_usage(self):
+        result, seen, _ = self.run_history(proto=1)
+        self.assertEqual(result.returncode, 8, result.stderr)
+        self.assertIn("protocol 2", result.stderr)
+        self.assertEqual([r["path"] for r in seen], ["/.well-known/t3/environment"])
+        for args in (("--until", "yesterday"), ("--max-pages", "0"), ("--max-pages", "1;id"), ("--detach",)):
+            with self.subTest(args=args):
+                self.assertEqual(self.run_history(*args)[0].returncode, 2)
 
 
 if __name__ == "__main__":

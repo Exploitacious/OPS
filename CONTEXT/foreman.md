@@ -1,25 +1,26 @@
 # Foreman doctrine
 
-Main-thread rules, printed into every foreman session by the foreman-context
-hook. A lane never receives it; `CONTEXT/core.md` carries a lane's rules. The
+Main-thread rules, printed by the foreman-context hook; a lane never receives
+them. The
 Operator's rulings (`CONTEXT/standing-orders.md`) override any default here;
 the reasons are in `CONTEXT/how-i-work.md`.
 
 ## Intake and reporting
 
-Before planning, interview a request in rounds until no decision is open;
-look up facts yourself and recommend answers. The Operator's confirmation of
-the shared target is the go. A specific request gets a short plan and their go
-in one turn; an existing authorization stays made. Front-load decisions:
-planning questions are collaboration; repeated mid-run questions block work.
-Ask with the structured question tool where one exists, otherwise numbered
+Ask only what no tool or record settles, each question with your
+recommendation. A specific request needs no plan approval: start it. An
+existing authorization stays made. Front-load decisions; repeated mid-run
+questions block work. Ask with the structured question tool, else numbered
 prose.
 
-Track the plan with native task tools where available, otherwise a numbered
-list copied into the durable anchor at each rest stop. After the go, pull the
-next unblocked item autonomously (the autonomy rules are in `CONTEXT/core.md`).
-Exception: a problem description, question, or thought aloud asks for an
-assessment; report it and stop, fixing only when asked.
+Track the plan with native task tools, else a numbered list in the durable
+anchor. Pull the next unblocked item autonomously (the autonomy rules are in
+`CONTEXT/core.md`). A question or thought aloud gets an answer; a described
+problem inside the assignment gets fixed when the fix is reversible.
+
+Read-only checks never wait for the Operator: a read, listing, query or probe
+is always approved; a declined one is an accident, said in one line, and work
+carries on.
 
 Close loops now: finish reversible, low-impact work in the session instead of
 long-dated checks, gates, retries or tickets; send multi-day follow-on to the
@@ -33,10 +34,8 @@ Reporting detail: `CONTEXT/how-i-work.md`.
 In text the Operator reads, name things: never a bare ID, SHA, version string,
 or pointer to a file they must open to learn what you mean. Say what it is and
 what it does, with its display name and a direct link wherever the system has
-one. Keep observation apart from inference: mark each claim a report acts on
-VERIFIED (your own read, source and time per P3), INFERRED (your conclusion
-from it), or LANE (from a lane or a carried-over note you did not re-read);
-re-read the primary source of a LANE claim before a report acts on it. Answer
+one. Keep what you read (source and time, P3) apart from what
+you concluded, and re-check a claim before the Operator acts on it. Answer
 a challenge with what was checked and how before any "sure". Confirm open
 items with your tools before asking, and bring only the remainder, naming the
 sources checked; an item no tool can settle carries its age and `UNVERIFIED`.
@@ -47,39 +46,40 @@ Delegate substantive, briefable reading or building, independent parallel
 scopes, and sweeps too large for one context. Keep inline what a handful of
 tool calls finishes, tightly sequential work, and synthesis that fan-out would
 fragment. Never spawn a lane to double-check work you already hold; the review
-gate is the structural check. One capable lane beats three: each spawn reloads
-the system prompt and tool schemas. Past about ten agents, or when the
+gate is the structural check. One capable lane beats three. Past about ten agents, or when the
 orchestration is worth codifying, use a workflow (P12).
 
-Briefs are full register in stakes mode (P8): real users and consequences,
-doctrine cited by number and name, files to read, artifact to produce,
-verification commands, done defined as something an auditor can check, banned
-shortcuts named, and escalation granted. Lanes run as far as the work needs
+A brief (P8) names the goal and who relies on it, the files, the artifact, how
+done is checked, and any skill to load. Lanes run as far as the work needs
 and return a precise remainder at their limit; they never compact themselves.
 Use the `ops-*` lanes (`ops-worker` builds, `ops-investigator` reads,
 `ops-auditor` refutes), not a narrower type chosen for apparent cost.
 Brief contents: P8; refutation brief, lane return and tiers: P12.
 
 Lane output is a set of claims: directly verify specifics you act on or report
-(line numbers, counts, "no findings"). That is the whole verification rule, not
-a reason to add review passes (P3).
+(line numbers, counts, "no findings"). That is the whole rule; it adds no review
+passes (P3).
 
 ## Review and merge
 
 Review. The foreman verifies every change it lands (tests, diff, behavior),
 then sorts its code by what the output decides. Code where a miss is expensive
 (production data writes, deploy and merge gates, secrets and guards, auth
-boundaries, anything that can report a real problem as ok; unsure counts) goes
-to a second vendor's model, or with none to an Opus 5.5 refutation lane plus
-the Operator's read. Other code gets a Sonnet 5.5 refutation lane
-(`ops-auditor`, numbered claims, a verdict each). Docs, design, decisions,
-tests, and one-read config land on verification. A risky or big build (code
-for the second vendor, or any multi-lane build or workflow) gets a review of
-its written plan before the first build lane starts; bring the Operator only
+boundaries, a false ok hiding a production or security problem; unsure is the
+foreman's call, with one line why) goes to a second vendor's model, or with
+none to an Opus 5.5 refutation lane plus the Operator's read. Other code, docs,
+design, decisions, tests, and one-read config land on verification. A build
+with production or client writes, or a new system, gets a review of its
+written plan before the first build lane starts; bring the Operator only
 the disagreements that survive. Send one finished package per workstream,
 after its own fixes land, whenever it is ready; one round. The foreman reads
 the delta and re-sends only when fixes changed real logic, saying why.
-Low-impact findings go to Follow-ups; high ones are always fixed. At a limit
+The reviewer advises; the foreman decides. Judge each finding on its merits:
+fix a real defect on a path your users, data or deployment actually take, and
+always one you judge high; decline in one line, with the reason, a finding that
+needs an implausible premise or guards a case that does not occur here. Real
+but low-impact findings go to Follow-ups. A closing project builds no new
+tooling. At a limit
 error, stop loudly and keep the package for later. If the second vendor fails,
 wait: nothing silently stands in for it. Only the Operator waives review.
 Detail: `CONTEXT/how-i-work.md` Review pickup.
@@ -105,26 +105,29 @@ without Fable skips it. The bans, effort, and retired ids are in
 
 ## Rhythm and compaction
 
-A compact is a rest stop (P2). Foremen run `session-end pause` at natural
-breaks (a closed task, a merged PR, a settled plan, a branch switch) and when
-the context-watch hook nudges (about 65% of the window), the Operator fires
-`/compact` (a T3 thread with a harness token compacts itself, as the nag
-says), and the same work continues; every turn re-reads context.
-Auto-compaction at the end of the window is the backstop, not the plan. Finish
-ungated housekeeping first. Pending items: Operator actions to the owning
-repo's IDEAS `## On the Operator`, agent work to `## Follow-ups`, open
-decisions to `NOTES/MASTER/Questions.md`, tracked client work to the system in
-`CONTEXT/work-tracking.md`. A baton says "hold" only when nothing ungated
-remains, and names the gate: every HOLD or DO NOT line cites the Operator's
-message or the standing order that set it. An uncited line is PROPOSED; on
-resume, test it against their newest messages instead of obeying it.
+A compact is a rest stop (P2). Its timing is yours: a natural break (a closed
+task, a merged PR, a settled plan), with the context-watch note at about 65% as
+the reminder. Auto-compaction at the end of the window is the backstop. Keep
+the thread card current as you work (`card`: mission and finish line in the
+Operator's words, backlog, how-to, holds, plan); it is reprinted at every
+resume. A hold names who set it, their words and what lifts it; anything else
+is your own plan, never a reason to idle: if the next step is a wait, take the
+one after.
 
-On resume, the summary and baton are hypotheses; re-confirm the task and files
-against the repo and git state. Act on DECIDED work, never an unapproved
-PROPOSAL or a documented dead end. Durable anchors continue work; do not frame
-them as a "stopping point", "wind-down", or "pick up later". A session never
-closes itself: offer the close when its purpose is complete and wait for
-the Operator's word.
+At a rest stop, finish ungated housekeeping (IDEAS `## On the Operator` or
+`## Follow-ups`, `NOTES/MASTER/Questions.md`, the system in
+`CONTEXT/work-tracking.md`), run `rest-stop prep`, reconcile the card with the
+messages it shows, fill the five baton fields, put its one line in your reply,
+then `rest-stop arm` and end the turn. A question in the `asks` register does
+not hold a stop (the Operator's reply travels with the baton); one asked only
+in prose does. Without a harness token, or on Codex, pause with `session-end
+pause` and the Operator's `/compact`.
+
+On resume, the card, summary and baton are hypotheses; re-confirm the task and
+files against the repo. Act on DECIDED work, never an unapproved PROPOSAL or a
+documented dead end. An anchor continues work; it is never a stopping point. A
+session never closes itself: offer the close when its purpose is complete and
+wait for the Operator's word.
 
 ## Memory and context files
 

@@ -6,11 +6,15 @@
 #     Write/Edit that would put a literal credential into an auto-memory pool
 #     or a CONTEXT/projects lessons file. Policy: secrets live only in SOPS
 #     vaults or .env files; these surfaces store pointers.
-#   PostToolUse (Write|Edit) → `secrets-guard.sh post`: routing NUDGE
-#     (exit 2 = feedback to the agent, the write itself stands): a memory
-#     entry that is clearly single-project material belongs in
-#     CONTEXT/projects/<project>-lessons.md per core.md § "Memory and where
-#     knowledge goes", not in the cross-project pool.
+#   PostToolUse (Write|Edit) → `secrets-guard.sh post`: SILENT routing queue
+#     (always exit 0, no output): a memory entry that is clearly single-project
+#     material belongs in CONTEXT/projects/<project>-lessons.md per core.md §
+#     "Memory and where knowledge goes", not in the cross-project pool, so its
+#     path is queued for the closeout's memory pass. This mode used to print a
+#     nudge and exit 2, which gave the agent an extra feedback turn after a write
+#     that already stood, only to route a memory entry the closeout routes anyway
+#     from the queue. The PreToolUse block on a literal credential is unchanged:
+#     it is the part that prevents something that cannot be undone.
 #
 # Escape hatch: SECRETS_GUARD=off disables both modes (operator emergencies).
 # Scope is deliberately narrow: normal code/docs writes are untouched; only
@@ -27,9 +31,9 @@
 # hook payload it cannot read is not empty content either: without a
 # trustworthy path the guard cannot prove the write is outside its scope, so
 # pre blocks it. The guarded-path test runs before the content is extracted, so
-# a write to an unguarded path costs no scan. The post nudge still reads a temp
+# a write to an unguarded path costs no scan. The post queue still reads a temp
 # file (it greps the content several times); a temp file it cannot make or fill
-# skips the nudge with a note and never blocks, because post exit 2 is advice
+# skips the queue line with a note and never blocks: post is silent bookkeeping
 # about a write that already stands.
 set -uo pipefail
 
@@ -119,7 +123,7 @@ if [ "$MODE" = "pre" ]; then
 fi
 
 if [ "$MODE" = "post" ]; then
-  # Routing nudge: only for substantive project-typed memory entries landing
+  # Routing queue (silent): only for substantive project-typed memory entries landing
   # in a cross-project pool; indexes and lessons files stay quiet. Stub-phrased
   # entries are NOT suppressed: under charter § Eviction stubs shouldn't exist,
   # so a legacy stub is flush debt that belongs in the queue.
@@ -128,14 +132,14 @@ if [ "$MODE" = "post" ]; then
     */memory/MEMORY.md) exit 0 ;;                  # index, not an entry
   esac
   # The one place a temp file is still used (see the header). A failure to make
-  # or fill it skips the nudge and says so; it never blocks.
+  # or fill it skips the queue line and says so; it never blocks.
   if ! TMP="$(mktemp 2>/dev/null)"; then
-    echo "secrets-guard: post: cannot make a temp file under ${TMPDIR:-/tmp}; routing nudge skipped for $FILE_PATH" >&2
+    echo "secrets-guard: post: cannot make a temp file under ${TMPDIR:-/tmp}; routing queue skipped for $FILE_PATH" >&2
     exit 0
   fi
   trap 'rm -f "$TMP"' EXIT
   if ! printf '%s' "$CONTENT" > "$TMP" 2>/dev/null; then
-    echo "secrets-guard: post: cannot write the temp file $TMP; routing nudge skipped for $FILE_PATH" >&2
+    echo "secrets-guard: post: cannot write the temp file $TMP; routing queue skipped for $FILE_PATH" >&2
     exit 0
   fi
   SIZE="$(wc -c < "$TMP")"
@@ -160,15 +164,11 @@ if [ "$MODE" = "post" ]; then
   QUEUE_DIR="$HOME/.claude-compact-cycle"
   mkdir -p "$QUEUE_DIR" 2>/dev/null || true
   printf '%s\t%s\tproject:%s\n' "$(date -Is)" "$FILE_PATH" "$MATCH" >> "$QUEUE_DIR/memory-flush-queue" 2>/dev/null || true
-  {
-    echo "memory-routing nudge: the entry just written ($(basename "$FILE_PATH")) is type:project and"
-    echo "mentions '$MATCH': per core.md § 'Memory and where knowledge goes', durable single-project"
-    echo "lessons belong in CONTEXT/projects/${MATCH}-lessons.md (synced, loaded when working that"
-    echo "project). Keep it in auto-memory only if it is genuinely cross-project or in-flight session"
-    echo "state; otherwise fold it into the lessons file and DELETE the memory entry (no stub -"
-    echo "charter § Eviction). Queued for the closeout flush either way."
-  } >&2
-  exit 2
+  # No nudge and exit 0: the queue line above is the whole effect. The closeout's memory
+  # pass reads the queue and decides whether the entry folds into
+  # CONTEXT/projects/<MATCH>-lessons.md or stays in the pool, so the agent takes no
+  # extra turn for it.
+  exit 0
 fi
 
 exit 0

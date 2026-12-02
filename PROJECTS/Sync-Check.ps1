@@ -89,11 +89,25 @@ $summary = @{
 # Main loop -- recursive discovery
 # ---------------------------------------------------------------
 # PROJECTS uses a cluster layout: PROJECTS/<org>/<repo>/.
-# Walk every directory; treat any dir containing a .git/ as a repo
+# Walk every directory; treat any dir containing a .git (dir or file) as a repo
 # (matches sync-check.sh's `find -name .git -prune` semantics).
 # -mindepth 2-equivalent: skip cluster dirs themselves (they're not repos).
+# Linked worktrees are left alone, same rule as sync-check.sh: only main
+# checkouts are synced. Rebasing a lane's worktree rewrote its commit ids daily
+# (it broke branch-gc's reflog-coverage proof and kept landed worktrees looking
+# active). A worktree has --git-dir <main>/.git/worktrees/<name> but
+# --git-common-dir <main>/.git; a submodule's two are equal, so it still syncs.
+$script:WorktreesSkipped = 0
+function Test-LinkedWorktree {
+    param([string]$Dir)
+    $gitDirs = @(& git -C $Dir rev-parse --path-format=absolute --git-dir --git-common-dir 2>$null)
+    if ($LASTEXITCODE -ne 0 -or $gitDirs.Count -lt 2) { return $false }
+    return ($gitDirs[0] -ne $gitDirs[1])
+}
 Get-ChildItem -Path $ProjectsRoot -Directory -Recurse -Force -ErrorAction SilentlyContinue | Where-Object {
-    Test-Path (Join-Path $_.FullName ".git")
+    if (-not (Test-Path (Join-Path $_.FullName ".git"))) { return $false }
+    if (Test-LinkedWorktree $_.FullName) { $script:WorktreesSkipped++; return $false }
+    return $true
 } | ForEach-Object {
     $dir = $_.FullName
     # Use relative path as display name so cluster-layout repos are unambiguous.
@@ -332,6 +346,9 @@ if ($summary.NeedsAttn.Count -gt 0) {
 if ($summary.Skipped.Count -gt 0) {
     Write-Status "  Skipped ($($summary.Skipped.Count)):" "DarkGray"
     $summary.Skipped | ForEach-Object { Write-Host "    - $_" -ForegroundColor DarkGray }
+}
+if ($script:WorktreesSkipped -gt 0) {
+    Write-Host "  Linked worktrees left alone ($($script:WorktreesSkipped)): Sync-Check only syncs main checkouts" -ForegroundColor DarkGray
 }
 
 Write-Host ""

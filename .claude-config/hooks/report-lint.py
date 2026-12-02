@@ -27,7 +27,9 @@ number with its title beside it is fine.
           accepts: a false block costs one rewrite. Items under a "Decided", "Handling",
           "Done", "FYI" or similar heading are the one-line-each bucket the ask card allows
           and never count. A heading that tells the agent to ask someone else ("Ask every
-          seller:", "Questions for the seller") is not a list of asks for the Operator.
+          seller:", "Questions for the seller") is not a list of asks for the Operator. A run of
+          list items that are each a name with only a link beside it (eight approval links) is
+          one ask, not one per link.
   table   a markdown decision table: three or more rows under a header that has a
           Decision, Recommendation, Your call, Approve or Question column.
   ids     three or more distinct IDs that stand alone (a commit SHA, #123, a tracker ID
@@ -140,8 +142,16 @@ def ticket_pattern():
 # ---------------------------------------------------------------- the message
 
 
+# Where a link stood. A control character no message carries, so no other rule can match it.
+LINK = "\x1f"
+# A list item that is a short name with nothing but a link beside it ("Tenant A: <link>",
+# "[Tenant A](<link>)"): a tap, not a decision of its own. Words that ask ("Approve the delete on
+# tenant A? <link>") make it a decision again, which the caller checks with ASK_MARK.
+LINK_ONLY = re.compile(r"^[\[(*_`\s]*[^\x1f?]{0,70}?[\])*_`:\s-]*\x1f[\s.)\]]*$")
+
+
 def clean(text):
-    return URL.sub(" ", FENCE.sub(" ", text))
+    return URL.sub(" " + LINK + " ", FENCE.sub(" ", text))
 
 
 def ask_heading_kind(label):
@@ -227,8 +237,17 @@ def analyze(text):
     lines = clean(text).split("\n")
     kind = None
     asks, pending = [], None
-    for line in lines:
+    # True while the items just read are a run of bare links under an ask heading. The run is
+    # ONE ask however long it is (eight approval links listed under "Approval links (each
+    # expires ...)" once went back as eight decisions, and the rewrite repeated the whole
+    # report). Any other line ends the run.
+    link_run = False
+    for raw in lines:
+        in_run, link_run = link_run, False
+        link_only = bool(LINK_ONLY.match(ITEM.match(raw).group("body"))) if ITEM.match(raw) else False
+        line = raw.replace(LINK, " ")
         if not line.strip():
+            link_run = in_run  # a blank line between two links does not end the run
             continue
         heading = HEADING.match(line)
         item = ITEM.match(line)
@@ -254,6 +273,11 @@ def analyze(text):
             pending = None
             if SUB_LABEL.match(body) or kind == "bucket":
                 continue
+            if kind == "ask" and link_only and not ASK_MARK.search(body) and not OPTION.match(body):
+                link_run = True
+                if not in_run:
+                    asks.append([body])
+                continue
             if kind == "ask" or OPTION.match(body) or ASK_MARK.search(body):
                 pending = [body]
                 asks.append(pending)
@@ -266,7 +290,7 @@ def analyze(text):
         pending = None
         if stripped.endswith("?") and len(stripped) > 25 and kind != "bucket":
             asks.append([stripped])
-    tables = decision_tables(lines)
+    tables = decision_tables([l.replace(LINK, " ") for l in lines])
     return {"asks": len(asks), "tables": tables, "ids": bare_ids(asks)}
 
 

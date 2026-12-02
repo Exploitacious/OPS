@@ -30,6 +30,16 @@
 # lists this one in OPS_SANDBOX_SUITES. Run it by hand the same way:
 #   .claude-config/bin/sandbox-run --no-bind --no-net --ro-bind "$PWD" -- bash .claude-config/bin/tests/compact-cycle-t3-test.sh
 #
+# rest-stop: section 9 runs the cycle with an arm record from rest-stop arm: the
+# stand-down when the owner typed or another run started after the arming, the trailer (the armed turn's
+# final reply and the open asks) written before /compact and sent after the baton body, the 6,000 character
+# cap, an unreadable reply, a secret-shaped line, an ignored or damaged record, a failed thread read and a
+# refused resume. Sections 1 to 8 have no arm record and pin that the plain cycle is unchanged.
+#
+# LOCK LIVENESS: section 10 pins the owner file, that only a LIVE lock is obeyed, that a STALE
+# one (owner gone, pid reused, an owner-less lock past the longest run) is reclaimed once even when two
+# workers race for it, that an armed baton a killed worker left is put back and never sent, and --tidy.
+#
 # Exit 0 = all pass. Any failure exits 1 and prints the offending case.
 . "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/../sandbox-guard.sh" && sandbox_guard || exit 97
 set -uo pipefail
@@ -81,6 +91,17 @@ trap cleanup EXIT
 
 TOKENF="$TMP/token"; printf '%s' "SENTINEL_T3_TOKEN_cc" > "$TOKENF"; chmod 600 "$TOKENF"
 TARGET_THREAD="11111111-1111-1111-1111-111111111111"
+
+# Publish a minimal arm for the loopback tests. The stub has already seen the
+# thread's earlier conversation by the arming time.
+write_arm() {
+  python3 - "$TARGET_THREAD" "$1" "$2" <<'PYARM'
+import hashlib, json, sys
+with open(sys.argv[2], "rb") as baton, open(sys.argv[3], "w") as arm:
+    json.dump({"thread": sys.argv[1], "baton_sha256": hashlib.sha256(baton.read()).hexdigest(),
+               "armed_at": "2026-12-02T15:00:00Z", "dispatch_started": False}, arm)
+PYARM
+}
 
 # --- stub HTTP server ----------------------------------------------------------
 # Initially busy, then idle. A normal turn re-arms the busy window; a bare compact
@@ -136,7 +157,11 @@ class H(http.server.BaseHTTPRequestHandler):
                     activities.append({"kind": "provider.turn.start.failed", "tone": "error", "payload": {"requestId": mid, "detail": "compact failed"}})
                 else:
                     activities.append({"kind": "context-compaction", "payload": {"state": "compacted", "requestId": mid}})
-            self._send({"page": {}, "snapshotSequence": 1, "thread": {"id": TARGET, "activities": activities}})
+            messages = []
+            if MODE == "late-owner" and os.path.isfile(os.environ["STUB_ARM_TRAILER"]):
+                messages.append({"id": "late-message", "role": "user", "createdAt": "2026-12-02T15:00:01Z"})
+            self._send({"page": {}, "snapshotSequence": 1,
+                        "thread": {"id": TARGET, "activities": activities, "messages": messages, "latestTurn": None}})
         else:
             self._send({"error": "not found"}, 404)
     def do_POST(self):
@@ -643,6 +668,14 @@ def current():
         s = fix(s)
         if MODE == "archived-race":
             s["bounded"]["projection"]["thread"]["archivedAt"] = "2026-10-17T19:40:00.000Z"
+        if MODE in ("late-owner", "late-run") and os.path.isfile(os.environ["STUB_ARM_TRAILER"]):
+            projection = s["bounded"]["projection"]
+            if MODE == "late-owner":
+                projection["messages"].append({"id": "late-message", "role": "user",
+                                               "creationSource": "web", "createdAt": "2026-12-02T15:00:01Z"})
+            else:
+                projection["runs"].append({"id": "late-run", "status": "queued",
+                                           "requestedAt": "2026-12-02T15:00:01Z"})
         return s["entry"], s["bounded"]
     base = fix(S["compact-empty" if MODE.startswith("empty") else "compact-ok"], mid)
     if MODE == "nocomp":
@@ -779,8 +812,12 @@ v2_case() {  # <mode> <extra worker args...>: runs the real worker once; sets V2
   local mode="$1"; shift
   local rd="$TMP/v2case/$mode.$RANDOM" wslog="$TMP/v2case/$mode.ws.$RANDOM"
   mkdir -p "$rd" "$TMP/v2case"
-  v2_start "$mode" "$wslog" || exit 1
   V2_BATON="$rd/baton.txt"; printf '%s\n' "V2_RESUME_BATON_TEXT" > "$V2_BATON"
+  if [[ "$mode" == late-* || "$mode" = armed-ok ]]; then
+    V2_BATON="$rd/resume-$TARGET_THREAD.txt"; printf '%s\n' "V2_RESUME_BATON_TEXT" > "$V2_BATON"
+    write_arm "$V2_BATON" "$rd/arm-$TARGET_THREAD.json"
+  fi
+  STUB_ARM_TRAILER="$rd/trailer-$TARGET_THREAD.txt" v2_start "$mode" "$wslog" || exit 1
   CC_CYCLE_RUNDIR="$rd" T3_POLL=0.05 T3_CONFIRM=2 timeout 120 "$SCRIPT" --worker --target "${V2_TARGET:-$TARGET_THREAD}" \
     --grace 0 --idle-timeout 30 --timeout "${V2_TIMEOUT:-30}" --baton "$V2_BATON" "$@" >/dev/null 2>&1; V2_RC=$?
   v2_stop
@@ -1062,6 +1099,589 @@ assert ws[1]["dispatchMode"] == {"type": "queue_after_active"} and "deliveryInte
 assert ws[1]["threadId"] == sys.argv[2], ws[1]
 PY
 [ $? -eq 0 ] && pass || faild "c8b busy after compaction: the resume must be a queue_after_active message.dispatch on the target thread"
+
+# =============================================================================
+# 9. ARMED BY REST-STOP. With an arm-<key>.json whose baton_sha256 matches
+#    the baton, the worker reads the thread once after the idle confirmation and before /compact. It
+#    stands down (no /compact, no resume, baton back at baton-draft-<key>.txt, result superseded,
+#    exit 0) when the owner typed after armed_at or another run started after it; otherwise it writes
+#    trailer-<key>.txt from the armed turn's final reply and the asks register, sends baton body plus
+#    trailer capped at 6,000 characters, and removes the record and the trailer after the dispatch.
+#    The fake t3-api.sh of section 6 serves everything but `thread`, which a wrapper adds; the asks
+#    register is the real bin/asks on a temp OPS_STATE_DIR. Sections 1 to 8 run with no arm record
+#    and pin that the plain cycle is unchanged.
+# =============================================================================
+cat > "$TMP/fake-arm.sh" <<'EOF9'
+#!/usr/bin/env bash
+# section 9 wrapper: `thread` prints FAKE_THREAD_JSON (or fails with FAKE_THREAD_RC); `compact` keeps a
+# copy of the trailer as it was when /compact went out; `send` keeps each message whole, one file each;
+# FAKE_ARM_BUSY=1 makes every snapshot read running (a thread that never goes idle).
+case "${1:-}" in
+  snapshot)
+    if [ "${FAKE_ARM_BUSY:-0}" = 1 ]; then
+      printf 'snapshot \n' >> "$FAKE_LOG"
+      printf '{"threads":[{"id":"%s","session":{"status":"running","activeTurnId":"turn-busy-9","lastError":null}}]}\n' "$FAKE_THREAD"; exit 0
+    fi ;;
+  thread)
+    printf 'thread %s\n' "${2:-}" >> "$FAKE_LOG"
+    if [ -n "${FAKE_THREAD_RC:-}" ]; then echo "fake: thread failing with $FAKE_THREAD_RC" >&2; exit "$FAKE_THREAD_RC"; fi
+    cat "$FAKE_THREAD_JSON"; exit 0 ;;
+  compact)
+    if [ -f "${FAKE_ARM_RECORD:-}" ]; then cp "$FAKE_ARM_RECORD" "$FAKE_DIR/record-at-compact"; fi
+    if [ -f "$FAKE_TRAILER" ]; then cp "$FAKE_TRAILER" "$FAKE_DIR/trailer-at-compact"; else : > "$FAKE_DIR/no-trailer-at-compact"; fi ;;
+  send)
+    if [ "${FAKE_RC_send:-0}" = 0 ]; then n=$(ls "$FAKE_DIR" | grep -c '^msg\.'); printf '%s' "$3" > "$FAKE_DIR/msg.$n"; fi ;;
+esac
+exec "$FAKE_REAL" "$@"
+EOF9
+chmod +x "$TMP/fake-arm.sh"
+ASKS_BIN="$HERE/../asks"
+ARM_RUN="run:thread:$TARGET_THREAD:ordinal:7"
+
+# arm_setup <case>: a run dir with the armed baton, its arm record and the thread JSON for <case>.
+# Sets AR (run dir), AB (baton), AD (draft path), AA (arm record), AT (trailer path).
+arm_setup() {
+  AR="$TMP/arm/$1"; mkdir -p "$AR/fake" "$AR/state"; : > "$AR/fake/fake.log"; : > "$AR/fake/sends.log"
+  AB="$AR/resume-$TARGET_THREAD.txt" AD="$AR/baton-draft-$TARGET_THREAD.txt"
+  AA="$AR/arm-$TARGET_THREAD.json" AT="$AR/trailer-$TARGET_THREAD.txt"
+  python3 - "$1" "$AR" "$TARGET_THREAD" "$ARM_RUN" <<'PY'
+import hashlib, json, os, sys
+case, rd, tid, run = sys.argv[1:5]
+A = "2026-12-02T15:00:00.000Z"
+body = "MISSION    ship the rest stop  [on mission]\nNOW        NOW_SENTINEL\nEXPECT     EXPECT_SENTINEL\nIN FLIGHT  nothing\nCARD       /x/card.json"
+if case == "cap":
+    body += "\n" + "b" * 4500
+if case == "hugebaton":
+    body += "\n" + "B" * 7000
+baton = "# baton draft 2026-12-02T14:59:00.000Z thread %s\n%s\n" % (tid, body)
+with open(os.path.join(rd, "resume-%s.txt" % tid), "w") as fh:
+    fh.write(baton)
+sha = hashlib.sha256(baton.encode()).hexdigest()
+rec = {"thread": tid, "armed_at": A, "armed_turn": run, "baton_sha256": sha, "asks_open": ["aaaa#9"],
+       "dispatch_started": False, "confirm_arming": "none open"}
+if case == "stale":
+    rec["baton_sha256"] = "0" * 64
+if case == "damaged":
+    rec["armed_at"] = "not-a-time"
+if case == "noturn":
+    rec["armed_turn"] = None
+if case == "tidy-legacy":
+    del rec["dispatch_started"]
+with open(os.path.join(rd, "arm-%s.json" % tid), "w") as fh:
+    json.dump(rec, fh)
+def msg(mid, role, src, at, text, run_id=run, **kw):
+    m = {"id": mid, "role": role, "createdBy": "user" if role == "user" else "agent", "creationSource": src,
+         "runId": run_id, "turnId": run_id, "createdAt": at, "updatedAt": at, "streaming": False, "text": text}
+    m.update(kw)
+    return m
+old = "run:thread:%s:ordinal:6" % tid
+final = "HEAD_OF_REPLY " + "r" * 1800 + "\nFINAL_REPLY_TEXT"
+if case == "secret":
+    final = "kept line one\ntoken ghp_" + "a" * 36 + "\nkept line three"
+if case == "secret-cut":
+    final = "token ghp_" + "SyntheticCredentialTail" + "a" * 36 + "\nkept line three " + "r" * 1424
+    final = final.ljust(1510, "r")
+if case == "cap":
+    final = "c" * 1500
+msgs = [msg("u0", "user", "web", "2026-12-02T14:00:00.000Z", "older ask", old),
+        msg("a0", "assistant", "provider", "2026-12-02T14:01:00.000Z", "OLD_TURN_TEXT", old),
+        msg("u1", "user", "web", "2026-12-02T14:40:00.000Z", "build it"),
+        msg("a1", "assistant", "provider", "2026-12-02T14:59:00.000Z", "INTERMEDIATE_TEXT"),
+        msg("a2", "assistant", "provider", "2026-12-02T15:00:05.000Z", final,
+            streaming=(case == "streaming"))]
+if case == "noreply":
+    msgs = msgs[:3]
+runs = [{"id": old, "status": "completed", "requestedAt": "2026-12-02T14:00:00.000Z", "startedAt": "2026-12-02T14:00:00.000Z"},
+        {"id": run, "status": "completed", "requestedAt": "2026-12-02T14:40:00.000Z", "startedAt": "2026-12-02T14:40:01.000Z"}]
+if case in ("owner", "occupied"):
+    msgs.append(msg("u2", "user", "web", "2026-12-02T15:01:00.000Z", "wait, one more thing"))
+if case == "owner-unknown":
+    m = msg("u2", "user", None, "2026-12-02T15:01:00.000Z", "typed somewhere new")
+    del m["creationSource"]
+    msgs.append(m)
+if case == "mcp":
+    msgs.append(msg("u2", "user", "mcp", "2026-12-02T15:01:00.000Z", "another agent", "run:thread:%s:ordinal:8" % tid))
+    runs.append({"id": "run:thread:%s:ordinal:8" % tid, "status": "running", "requestedAt": "2026-12-02T15:01:00.000Z", "startedAt": None})
+if case == "newrun":
+    msgs.append(msg("w1", "user", "server", "2026-12-02T15:02:00.000Z", "wake: lane finished", "run:thread:%s:ordinal:8" % tid))
+    runs.append({"id": "run:thread:%s:ordinal:8" % tid, "status": "completed", "requestedAt": "2026-12-02T15:02:00.000Z", "startedAt": "2026-12-02T15:02:01.000Z"})
+if case == "servermsg":
+    msgs.append(msg("s1", "user", "server", "2026-12-02T15:01:00.000Z", "harness note in the armed run"))
+doc = {"thread": {"id": tid, "session": {"status": "ready", "activeTurnId": None}, "latestTurn": {"turnId": run, "state": "completed"},
+                  "messages": msgs, "runs": runs}, "page": {"hasMoreHistory": False}}
+with open(os.path.join(rd, "thread.json"), "w") as fh:
+    json.dump(doc, fh)
+PY
+  if [ "$1" = occupied ]; then printf 'NEWER DRAFT\n' > "$AD"; fi
+  ASKS_THREAD="$TARGET_THREAD" OPS_STATE_DIR="$AR/state" "$ASKS_BIN" add "ASK_TITLE_SENTINEL ship on Friday?" >/dev/null 2>&1
+}
+# arm_run [VAR=value ...]: one worker run on the current case. Sets AR_RC, AR_LOG, AR_STATUS,
+# AR_COMPACTS (compact requests the fake saw), AR_MSGS (resume messages kept whole).
+arm_run() {
+  env FAKE_LOG="$AR/fake/fake.log" FAKE_DIR="$AR/fake" FAKE_SENDS="$AR/fake/sends.log" FAKE_THREAD="$TARGET_THREAD" \
+    FAKE_REAL="$FAKE" FAKE_THREAD_JSON="$AR/thread.json" FAKE_TRAILER="$AT" FAKE_ARM_RECORD="$AA" OPS_STATE_DIR="$AR/state" "$@" \
+    T3_API="$TMP/fake-arm.sh" T3_POLL=0.02 T3_CONFIRM=2 CC_CYCLE_RUNDIR="$AR" \
+    timeout 60 "$SCRIPT" --worker --target "$TARGET_THREAD" --grace 0 --idle-timeout "${ARM_IDLE:-20}" --timeout 30 --baton "$AB" >/dev/null 2>&1
+  AR_RC=$?
+  AR_LOG="$(cat "$AR/$TARGET_THREAD"-*.log 2>/dev/null)"
+  AR_STATUS="$(sed -n 's/.*result=\([^ ]*\).*/\1/p' "$AR/$TARGET_THREAD.status" 2>/dev/null | tail -1)"
+  AR_COMPACTS="$(grep -c '^compact ' "$AR/fake/fake.log")"
+  AR_MSGS="$(ls "$AR/fake" | grep -c '^msg\.')"
+}
+
+# 9a. Armed, nothing intervened: the trailer is on disk before /compact, the resume is the baton body (header
+#     dropped) plus that trailer, the reply is the LAST assistant message of the armed turn (its tail), and the
+#     record and the trailer are gone after the dispatch.
+arm_setup ok; ARM_BATON_ORIG="$(cat "$AB")"; printf 'an earlier draft\n' > "$AD.prev"; arm_run
+[ "$AR_RC" -eq 0 ] && [ "$AR_STATUS" = ok ] && pass || faild "c9a armed cycle should end ok (exit 0), got $AR_RC '$AR_STATUS'" "$AR_LOG"
+[ "$AR_COMPACTS" -eq 1 ] && [ "$AR_MSGS" -eq 1 ] && pass || faild "c9a one /compact and one resume, got $AR_COMPACTS and $AR_MSGS" "$AR_LOG"
+[ -f "$AR/fake/trailer-at-compact" ] && pass || faild "c9a the trailer must be written before /compact is sent" "$AR_LOG"
+python3 - "$AR/fake/msg.0" "$AR/fake/trailer-at-compact" <<'PY'
+import sys
+msg = open(sys.argv[1]).read(); tr = open(sys.argv[2]).read().strip("\n")
+bad = []
+body = "MISSION    ship the rest stop  [on mission]\nNOW        NOW_SENTINEL\nEXPECT     EXPECT_SENTINEL\nIN FLIGHT  nothing\nCARD       /x/card.json"
+if msg != body + "\n\n" + tr: bad.append("the resume is not baton body + blank line + trailer: %r" % msg[:300])
+if not tr.startswith("LAST REPLY TO THE OWNER (delivered 2026-12-02T15:00:05.000Z)\n[earlier text cut] "): bad.append("reply header or cut marker wrong: %r" % tr[:120])
+if "FINAL_REPLY_TEXT" not in tr: bad.append("the final reply is missing")
+for absent in ("INTERMEDIATE_TEXT", "OLD_TURN_TEXT", "HEAD_OF_REPLY", "# baton draft"):
+    if absent in msg: bad.append("%s must not be in the resume" % absent)
+reply = tr.split("\n\nOPEN ASKS")[0].split("\n", 1)[1]
+if len(reply) > 1500 + len("[earlier text cut] "): bad.append("the reply tail is %d characters" % len(reply))
+if "\n\nOPEN ASKS\n" not in tr or "#1  ASK_TITLE_SENTINEL ship on Friday?" not in tr: bad.append("open asks missing: %r" % tr[-200:])
+if bad:
+    sys.stderr.write("\n".join(bad) + "\n"); sys.exit(1)
+PY
+[ $? -eq 0 ] && pass || faild "c9a the resume must be the baton body plus the trailer (see above)"
+[ ! -f "$AA" ] && [ ! -f "$AT" ] && pass || faild "c9a the arm record and the trailer must be removed after the dispatch"
+[ ! -f "$AB" ] && compgen -G "$AB.sent-*" >/dev/null && pass || faild "c9a the baton keeps its .sent-<ts> rename"
+[ ! -e "$AD.prev" ] && pass || faild "c9a the draft an earlier prep set aside (.prev) must be removed once the baton is sent"
+grep -q "armed by rest-stop: armed_at=2026-12-02T15:00:00.000Z armed_turn=$ARM_RUN" <<< "$AR_LOG" && pass || faild "c9a the log must say the cycle was armed" "$AR_LOG"
+
+# 9b. Stand down: the owner typed after armed_at (web; and a message with no creationSource, read as the
+#     owner's), or another run started after it (a harness wake, or an agent through MCP). No /compact, no
+#     resume, the baton back at the draft path byte for byte, the record gone, result superseded, exit 0.
+for c in owner owner-unknown newrun mcp; do
+  arm_setup "$c"; ARM_BATON_ORIG="$(cat "$AB")"; arm_run
+  who="c9b $c"
+  [ "$AR_RC" -eq 0 ] && [ "$AR_STATUS" = superseded ] && pass || faild "$who: must stand down with superseded and exit 0, got $AR_RC '$AR_STATUS'" "$AR_LOG"
+  [ "$AR_COMPACTS" -eq 0 ] && [ "$AR_MSGS" -eq 0 ] && [ ! -s "$AR/fake/sends.log" ] && pass || faild "$who: nothing may be sent (compacts $AR_COMPACTS, resumes $AR_MSGS)" "$AR_LOG"
+  [ ! -f "$AB" ] && [ -f "$AD" ] && [ "$(cat "$AD")" = "$ARM_BATON_ORIG" ] && pass || faild "$who: the baton must be back at the draft path, unchanged" "$AR_LOG"
+  [ ! -f "$AA" ] && [ ! -f "$AT" ] && pass || faild "$who: the arm record must be removed and no trailer left" "$AR_LOG"
+  case "$c" in
+    owner|owner-unknown) grep -q "SUPERSEDED: the owner typed after the arming: message u2" <<< "$AR_LOG" && pass || faild "$who: the log must name the owner's message" "$AR_LOG" ;;
+    *) grep -q "SUPERSEDED: another run started after the arming: run:thread:$TARGET_THREAD:ordinal:8" <<< "$AR_LOG" && pass || faild "$who: the log must name the other run" "$AR_LOG" ;;
+  esac
+done
+# A newer draft at the draft path is never overwritten: the stood-down baton lands beside it.
+arm_setup occupied; ARM_BATON_ORIG="$(cat "$AB")"; arm_run
+[ "$AR_STATUS" = superseded ] && [ "$(cat "$AD")" = "NEWER DRAFT" ] && compgen -G "$AD.superseded-*" >/dev/null \
+  && [ "$(cat "$AD".superseded-*)" = "$ARM_BATON_ORIG" ] && pass || faild "c9b a newer draft must survive and the baton land beside it" "$AR_LOG"
+# A harness message (creationSource server) in the armed run, with no new run, is not the owner: the cycle goes on.
+arm_setup servermsg; arm_run
+[ "$AR_RC" -eq 0 ] && [ "$AR_STATUS" = ok ] && [ "$AR_COMPACTS" -eq 1 ] && pass || faild "c9b a server message with no new run must not stand the cycle down, got $AR_RC '$AR_STATUS'" "$AR_LOG"
+
+# 9c. The reply cannot be read: no assistant message of the armed turn, a record with no turn, a final message
+#     still streaming. The trailer is the one "unavailable (<reason>)" line, nothing later is substituted, and the
+#     cycle still completes and sends the baton with it.
+for c in noreply noturn streaming; do
+  arm_setup "$c"; arm_run
+  who="c9c $c"
+  [ "$AR_RC" -eq 0 ] && [ "$AR_STATUS" = ok ] && [ "$AR_MSGS" -eq 1 ] && pass || faild "$who: the cycle must complete and resume once, got $AR_RC '$AR_STATUS' $AR_MSGS" "$AR_LOG"
+  case "$c" in
+    noreply)   want="LAST REPLY TO THE OWNER: unavailable (no assistant message of turn $ARM_RUN in the thread read)" ;;
+    noturn)    want="LAST REPLY TO THE OWNER: unavailable (the arm record names no turn)" ;;
+    streaming) want="LAST REPLY TO THE OWNER: unavailable (the final message of turn $ARM_RUN was still streaming)" ;;
+  esac
+  grep -qxF "$want" "$AR/fake/msg.0" && pass || faild "$who: the resume must carry '$want'" "$(cat "$AR/fake/msg.0")"
+  grep -q "INTERMEDIATE_TEXT\|OLD_TURN_TEXT\|FINAL_REPLY_TEXT" "$AR/fake/msg.0" && faild "$who: no other message may stand in for the reply" "$(cat "$AR/fake/msg.0")" || pass
+done
+
+# 9d. Secret-shaped text: the flagged line is dropped with a note, the other lines stay.
+arm_setup secret; arm_run
+grep -q "kept line one" "$AR/fake/msg.0" && grep -q "kept line three" "$AR/fake/msg.0" && ! grep -q "ghp_" "$AR/fake/msg.0" \
+  && grep -q "^\[1 line dropped as secret-shaped: github-token\]$" "$AR/fake/msg.0" && pass || faild "c9d a secret-shaped line must be dropped with a note" "$(cat "$AR/fake/msg.0")"
+
+# The first thread read sees neither change. T3's next /bounded read, while
+# preparing the actual compact dispatch, sees the message or a newly queued run.
+v2_case armed-ok
+v2_check "c9d armed-ok" 0 ok "native compaction verified"
+[ "$(grep -c '"kind": "ws"' "$V2_WSLOG")" -eq 2 ] \
+  && pass || faild "c9d armed-ok must dispatch one compact and one resume" "$V2_LOG_TXT"
+for c in late-owner late-run; do
+  v2_case "$c"
+  v2_check "c9d $c" 0 superseded "SUPERSEDED:"
+  v2_ws_is "c9d $c" ""
+  [ ! -f "$V2_BATON" ] && [ -f "${V2_BATON%/*}/baton-draft-$TARGET_THREAD.txt" ] \
+    && pass || faild "c9d $c must put the superseded baton back" "$V2_LOG_TXT"
+done
+
+# A V1 thread with no creationSource is also checked just before its POST.
+arm_setup v1-late-owner; DISP_LATE="$AR/dispatch.jsonl"
+STUB_MODE=late-owner STUB_ARM_TRAILER="$AT" start_stub "$DISP_LATE" || exit 1
+CC_CYCLE_RUNDIR="$AR" run_worker --baton "$AB"; rc=$?
+stop_stub
+[ "$rc" -eq 0 ] && [ "$(CC_CYCLE_RUNDIR="$AR" status_result)" = superseded ] \
+  && [ ! -s "$DISP_LATE" ] && [ ! -f "$AB" ] && [ -f "$AD" ] \
+  && pass || faild "c9d V1 must stand down after a late Operator message" "$(cat "$AR"/*.log)"
+
+arm_setup secret-cut; arm_run
+grep -q "kept line three" "$AR/fake/msg.0" && ! grep -q "SyntheticCredentialTail" "$AR/fake/msg.0" \
+  && grep -q "dropped as secret-shaped: github-token" "$AR/fake/msg.0" \
+  && pass || faild "c9d the scanner must see the whole line crossing the reply-tail boundary"
+
+# 9e. The 6,000 character cap: the trailer is cut first, with a marker; a baton over the cap is cut too.
+arm_setup cap; arm_run
+python3 - "$AR/fake/msg.0" <<'PY'
+import sys
+m = open(sys.argv[1]).read()
+assert len(m) <= 6000, len(m)
+assert m.endswith("\n[trailer cut: the resume is capped at 6,000 characters]"), m[-120:]
+assert ("b" * 4500) in m and "EXPECT_SENTINEL" in m, "the baton body must survive whole"
+assert "LAST REPLY TO THE OWNER (delivered" in m
+PY
+[ $? -eq 0 ] && pass || faild "c9e the trailer must be cut first, under 6,000 characters, with a marker"
+arm_setup hugebaton; arm_run
+python3 - "$AR/fake/msg.0" <<'PY'
+import sys
+m = open(sys.argv[1]).read()
+assert len(m) <= 6000, len(m)
+assert m.endswith("\n[trailer dropped and baton cut: the resume is capped at 6,000 characters]"), m[-120:]
+assert "LAST REPLY" not in m
+PY
+[ $? -eq 0 ] && [ "$AR_STATUS" = ok ] && pass || faild "c9e a baton over the cap must be cut and still sent (status '$AR_STATUS')"
+
+# 9f. A record that does not match (another baton's sha256) is ignored: the plain cycle runs and sends the baton
+#     file exactly as it is, header line included, as it always did.
+arm_setup stale; ARM_BATON_ORIG="$(cat "$AB")"; arm_run
+[ "$AR_RC" -eq 0 ] && [ "$AR_STATUS" = ok ] && [ "$(cat "$AR/fake/msg.0")" = "$ARM_BATON_ORIG" ] && ! grep -q '^thread ' "$AR/fake/fake.log" \
+  && pass || faild "c9f a stale record must leave the plain cycle untouched (no thread read, baton sent as is)" "$AR_LOG"
+grep -q "arm record $AA ignored: its baton_sha256 does not match" <<< "$AR_LOG" && pass || faild "c9f the log must say the record was ignored" "$AR_LOG"
+[ ! -f "$AR/fake/trailer-at-compact" ] && pass || faild "c9f no trailer may be written for an ignored record"
+
+# 9g. A record that matches but cannot be used (armed_at does not parse): nothing sent, baton back at the draft
+#     path, result arm-invalid, exit 5.
+arm_setup damaged; ARM_BATON_ORIG="$(cat "$AB")"; arm_run
+[ "$AR_RC" -eq 5 ] && [ "$AR_STATUS" = arm-invalid ] && [ "$AR_COMPACTS" -eq 0 ] && [ "$AR_MSGS" -eq 0 ] && [ "$(cat "$AD")" = "$ARM_BATON_ORIG" ] \
+  && pass || faild "c9g a damaged record must send nothing and put the baton back (rc=$AR_RC status=$AR_STATUS)" "$AR_LOG"
+
+# 9h. The thread read fails: the reads-before-anything-is-sent table applies (4 -> ERR_T3API exit 6 after three
+#     tries, 5 -> ERR_TARGET exit 3) and nothing is sent. The cycle ended before /compact, so the armed baton is
+#     released (9j): back at the draft path, the record gone, the result and exit code those of the failure.
+for code in 4 5; do
+  arm_setup "readfail$code"; ARM_BATON_ORIG="$(cat "$AB")"; arm_run FAKE_THREAD_RC="$code"
+  want_rc=6; want_err=ERR_T3API; want_st=t3-api-error; [ "$code" -eq 5 ] && { want_rc=3; want_err=ERR_TARGET; want_st=gone; }
+  [ "$AR_RC" -eq "$want_rc" ] && [ "$AR_STATUS" = "$want_st" ] && grep -q "$want_err: reading thread $TARGET_THREAD for the arm check.*t3-api.sh exit $code" <<< "$AR_LOG" \
+    && pass || faild "c9h thread read exit $code must be $want_err (exit $want_rc, $want_st), got $AR_RC '$AR_STATUS'" "$AR_LOG"
+  [ "$AR_COMPACTS" -eq 0 ] && [ "$AR_MSGS" -eq 0 ] && [ ! -f "$AB" ] && [ "$(cat "$AD")" = "$ARM_BATON_ORIG" ] && [ ! -f "$AA" ] && [ ! -f "$AT" ] \
+    && pass || faild "c9h thread read exit $code: nothing sent, the baton back at the draft path, no record" "$AR_LOG"
+  grep -q "armed baton released: the cycle ended before /compact was accepted; the baton is back at $AD and nothing is armed" <<< "$AR_LOG" \
+    && pass || faild "c9h thread read exit $code: the log must say the baton was released" "$AR_LOG"
+done
+[ "$(grep -c '^thread ' "$TMP/arm/readfail4/fake/fake.log")" -eq 3 ] && pass || faild "c9h a transport failure on the thread read is tried exactly three times"
+
+# 9i. The resume is refused after a verified compaction: no second /compact, the baton, the record and the
+#     trailer are all kept (the header's rule: no failure sends anything again).
+arm_setup sendfail; arm_run FAKE_RC_send=11
+[ "$AR_RC" -eq 5 ] && [ "$AR_COMPACTS" -eq 1 ] && [ "$AR_MSGS" -eq 0 ] && [ -f "$AB" ] && [ -f "$AA" ] && [ -f "$AT" ] \
+  && grep -q "ERR_DISPATCH: resume dispatch failed: t3-api.sh exit 11" <<< "$AR_LOG" \
+  && pass || faild "c9i a refused resume must keep the baton, record and trailer and send no second /compact (rc=$AR_RC compacts=$AR_COMPACTS)" "$AR_LOG"
+
+arm_setup lost-compact-receipt; arm_run FAKE_RC_compact=4
+[ "$AR_RC" -eq 5 ] && [ "$AR_COMPACTS" -eq 1 ] && [ -f "$AB" ] && [ -f "$AA" ] \
+  && grep -q '"dispatch_started": true' "$AA" \
+  && pass || faild "c9i a lost /compact receipt must keep the recovery baton and its dispatch marker" "$AR_LOG"
+arm_run
+[ "$AR_RC" -eq 5 ] && [ "$AR_STATUS" = recovery-needed ] && [ "$AR_COMPACTS" -eq 1 ] && [ -f "$AB" ] \
+  && pass || faild "c9i a retry of an arm with a lost receipt must not send /compact again" "$AR_LOG"
+
+# 9j. AN ARMED CYCLE THAT ENDS BEFORE /compact WAS ACCEPTED RELEASES ITS BATON. A resume-<key>.txt
+#     under 30 minutes old silences context-watch.sh's notes and 92% stop, so a cycle that will never compact
+#     must not leave one. Never idle (ERR_BUSY returns before the gate) and a refused /compact: the baton goes
+#     back to the draft path (beside a newer draft, never over it), no record or trailer is left, and the result
+#     and exit code equal the same failure with no arm record, whose baton stays where it was (the plain cycle).
+#     After /compact was accepted, a failure keeps the baton at the resume path (the thread may be compacted).
+# arm_unarmed_twin <case> [VAR=value ...]: the same failure with the arm record removed. Sets UN_RC, UN_STATUS, UN_KEPT.
+arm_unarmed_twin() {
+  local c="$1"; shift
+  arm_setup "$c"; rm -f "$AA"; arm_run "$@"
+  UN_RC="$AR_RC"; UN_STATUS="$AR_STATUS"; UN_KEPT=0; [ -f "$AB" ] && [ ! -e "$AD" ] && UN_KEPT=1
+}
+for c in busy refuse-compact; do
+  case "$c" in
+    busy)           set -- FAKE_ARM_BUSY=1; ARM_IDLE=1; want_rc=5; want_st=busy; want_err="ERR_BUSY: target still active after 1s" ;;
+    refuse-compact) set -- FAKE_RC_compact=11; ARM_IDLE=20; want_rc=5; want_st=compact-error; want_err="ERR_DISPATCH: native /compact request failed: t3-api.sh exit 11" ;;
+  esac
+  who="c9j $c"
+  arm_unarmed_twin "$c-plain" "$@"
+  [ "$UN_RC" -eq "$want_rc" ] && [ "$UN_STATUS" = "$want_st" ] && [ "$UN_KEPT" -eq 1 ] \
+    && pass || faild "$who: the unarmed twin must end $want_st (exit $want_rc) with its baton untouched, got $UN_RC '$UN_STATUS' kept=$UN_KEPT" "$AR_LOG"
+  arm_setup "$c"; ARM_BATON_ORIG="$(cat "$AB")"; arm_run "$@"
+  [ "$AR_RC" -eq "$UN_RC" ] && [ "$AR_STATUS" = "$UN_STATUS" ] && grep -q "$want_err" <<< "$AR_LOG" \
+    && pass || faild "$who: armed, the result and exit code must equal the unarmed case ($UN_RC '$UN_STATUS'), got $AR_RC '$AR_STATUS'" "$AR_LOG"
+  [ ! -f "$AB" ] && [ -f "$AD" ] && [ "$(cat "$AD")" = "$ARM_BATON_ORIG" ] && pass || faild "$who: no resume file may be left and the baton must be back at the draft path" "$AR_LOG"
+  [ ! -f "$AA" ] && [ ! -f "$AT" ] && pass || faild "$who: no arm record or trailer may be left" "$AR_LOG"
+  [ "$AR_MSGS" -eq 0 ] && pass || faild "$who: no resume may be sent" "$AR_LOG"
+  grep -q "armed baton released: the cycle ended before /compact was accepted; the baton is back at $AD and nothing is armed" <<< "$AR_LOG" \
+    && pass || faild "$who: the log must say the baton was released" "$AR_LOG"
+done
+ARM_IDLE=20; set --
+# A newer draft at the draft path survives: the released baton lands beside it as .superseded-<ts>.
+arm_setup busy-occupied; printf 'NEWER DRAFT\n' > "$AD"; ARM_BATON_ORIG="$(cat "$AB")"; ARM_IDLE=1; arm_run FAKE_ARM_BUSY=1; ARM_IDLE=20
+[ "$AR_STATUS" = busy ] && [ ! -f "$AB" ] && [ "$(cat "$AD")" = "NEWER DRAFT" ] && compgen -G "$AD.superseded-*" >/dev/null \
+  && [ "$(cat "$AD".superseded-*)" = "$ARM_BATON_ORIG" ] && [ ! -f "$AA" ] \
+  && pass || faild "c9j a released baton must land beside a newer draft, never over it (status '$AR_STATUS')" "$AR_LOG"
+# After /compact was accepted: a failed verification keeps the armed baton (and its record) at the resume path.
+arm_setup status-fail; ARM_BATON_ORIG="$(cat "$AB")"; arm_run FAKE_RC_compact_status=11
+[ "$AR_RC" -eq 5 ] && [ "$AR_STATUS" = compact-error ] && [ "$AR_COMPACTS" -eq 1 ] && [ "$AR_MSGS" -eq 0 ] \
+  && [ -f "$AB" ] && [ "$(cat "$AB")" = "$ARM_BATON_ORIG" ] && [ ! -e "$AD" ] && [ -f "$AA" ] \
+  && pass || faild "c9j a failure after /compact was accepted must keep the baton at the resume path (rc=$AR_RC status=$AR_STATUS)" "$AR_LOG"
+grep -q '"dispatch_started": true' "$AR/fake/record-at-compact" \
+  && pass || faild "c9j the worker must mark the arm before calling T3, in case it dies before getting the answer" "$AR_LOG"
+grep -q "armed baton released" <<< "$AR_LOG" && faild "c9j nothing may be released after /compact was accepted" "$AR_LOG" || pass
+
+# =============================================================================
+# 10. LOCK LIVENESS (compact-cycle.sh header). A worker killed with no traps (SIGKILL, the
+#     out-of-memory killer) leaves its lock directory and its armed baton. The lock now records its holder
+#     (pid and /proc start time) and only a LIVE lock is obeyed: a STALE one is reclaimed with one log line,
+#     two workers reclaiming at once leave one cycle, and an armed baton the dead worker left is put back,
+#     never sent. Every case runs in its own run dir with the fake t3-api.sh; the only processes signalled
+#     are this test's own children, by recorded pid.
+# =============================================================================
+# start_of <pid>: field 22 of /proc/<pid>/stat, split after the last ')'.
+start_of() { python3 -c 'import sys; s=open("/proc/%s/stat" % sys.argv[1]).read(); print(s[s.rindex(")")+1:].split()[19])' "$1"; }
+# dead_owner <lockdir>: a lock whose owner file names a child of this test that has since exited.
+dead_owner() {
+  local dp dst
+  sleep 30 & dp=$!; dst="$(start_of "$dp")"; kill "$dp" 2>/dev/null; wait "$dp" 2>/dev/null
+  mkdir -p "$1"; printf '%s %s\n' "$dp" "$dst" > "$1/owner"; DEAD_PID="$dp"
+}
+# lk_run <case-dir> [VAR=value ...] [-- worker args]: a worker on a plain baton in its own run dir, inline.
+lk_setup() {
+  LR="$TMP/lock/$1"; mkdir -p "$LR/fake"; : > "$LR/fake/fake.log"; : > "$LR/fake/sends.log"
+  LB="$LR/resume-$TARGET_THREAD.txt"; LK="$LR/$TARGET_THREAD.lock"; printf 'LOCK_CASE_BATON\n' > "$LB"
+}
+lk_env() { echo FAKE_LOG="$LR/fake/fake.log" FAKE_DIR="$LR/fake" FAKE_SENDS="$LR/fake/sends.log" FAKE_THREAD="$TARGET_THREAD" \
+  FAKE_REAL="$FAKE" FAKE_THREAD_JSON="$LR/none.json" FAKE_TRAILER="$LR/none" T3_API="$TMP/fake-arm.sh" T3_POLL=0.02 T3_CONFIRM=2 CC_CYCLE_RUNDIR="$LR"; }
+lk_run() {
+  # shellcheck disable=SC2046
+  env $(lk_env) "$@" timeout 60 "$SCRIPT" --worker --target "$TARGET_THREAD" --grace 0 --idle-timeout 20 --timeout 30 --baton "$LB" >/dev/null 2>&1
+  LK_RC=$?
+  LK_LOG="$(cat "$LR/$TARGET_THREAD"-*.log 2>/dev/null)"
+  LK_STATUS="$(sed -n 's/.*result=\([^ ]*\).*/\1/p' "$LR/$TARGET_THREAD.status" 2>/dev/null | tail -1)"
+  LK_COMPACTS="$(grep -c '^compact ' "$LR/fake/fake.log")"
+}
+
+# 10a. The worker writes $LOCK/owner, "<its pid> <its start time>", and finish removes the lock. A second
+#      worker and the spawner both refuse the LIVE lock (exit 4) and touch nothing.
+lk_setup owner
+# shellcheck disable=SC2046
+env $(lk_env) FAKE_ARM_BUSY=1 "$SCRIPT" --worker --target "$TARGET_THREAD" --grace 0 --idle-timeout 4 --timeout 30 --baton "$LB" >/dev/null 2>&1 &
+W1=$!
+for i in $(seq 1 100); do [ -s "$LK/owner" ] && break; sleep 0.05; done
+OWN="$(cat "$LK/owner" 2>/dev/null)"
+[ "$OWN" = "$W1 $(start_of "$W1")" ] && pass || faild "c10a the owner file must hold the worker's pid and start time" "owner='$OWN' worker=$W1"
+[ -z "$(ls -A "$LK" | grep -v '^owner$')" ] && pass || faild "c10a the lock holds only the owner file (the temp file was renamed)" "$(ls -A "$LK")"
+# shellcheck disable=SC2046
+env $(lk_env) timeout 30 "$SCRIPT" --worker --target "$TARGET_THREAD" --grace 0 --idle-timeout 2 --timeout 5 --baton "$LB" >/dev/null 2>&1; RC=$?
+[ "$RC" -eq 4 ] && pass || faild "c10a a second worker against a LIVE lock must exit 4, got $RC"
+grep -q "ERR_LOCK: lock held, exiting (held by pid $W1)" "$LR/$TARGET_THREAD"-*.log && pass || faild "c10a the second worker's log must name the live holder" "$(cat "$LR/$TARGET_THREAD"-*.log)"
+# shellcheck disable=SC2046
+SPOUT="$(env $(lk_env) "$SCRIPT" --target "$TARGET_THREAD" --grace 0 --baton "$LB" 2>&1)"; RC=$?
+[ "$RC" -eq 4 ] && grep -q "ERR_LOCK: a compactor for '$TARGET_THREAD' is already running" <<< "$SPOUT" && pass || faild "c10a the spawner must refuse a LIVE lock with exit 4, got $RC" "$SPOUT"
+[ "$(cat "$LK/owner" 2>/dev/null)" = "$OWN" ] && pass || faild "c10a a refused worker must not touch the holder's lock"
+wait "$W1"; RC=$?
+[ "$RC" -eq 5 ] && [ ! -e "$LK" ] && pass || faild "c10a the holder ends busy (exit 5) and finish removes the lock and its owner file, got $RC" "$(ls -A "$LR")"
+[ -f "$LB" ] && [ "$(grep -c '^compact ' "$LR/fake/fake.log")" -eq 0 ] && pass || faild "c10a nothing was compacted and the plain baton stays"
+
+# 10b. STALE locks are reclaimed and the cycle runs: the owner process is gone; the pid now belongs to another
+#      process (this shell, with a start time that is not its own); an owner-less lock past the longest run.
+#      A young owner-less lock (a worker from before owner files) is still obeyed.
+for c in gone reused oldlegacy; do
+  lk_setup "stale-$c"
+  case "$c" in
+    gone)      dead_owner "$LK"; want="a stale lock from pid $DEAD_PID (its owner, pid $DEAD_PID, is gone) was reclaimed" ;;
+    reused)    mkdir -p "$LK"; printf '%s 1\n' "$$" > "$LK/owner"; want="a stale lock from pid $$ (pid $$ now belongs to another process" ;;
+    oldlegacy) mkdir -p "$LK"; touch -d '30 minutes ago' "$LK"; want="a stale lock from a worker with no owner file (no owner file, 18" ;;
+  esac
+  lk_run
+  [ "$LK_RC" -eq 0 ] && [ "$LK_STATUS" = ok ] && [ "$LK_COMPACTS" -eq 1 ] && pass || faild "c10b $c: a stale lock must be reclaimed and the cycle run, got $LK_RC '$LK_STATUS' compacts=$LK_COMPACTS" "$LK_LOG"
+  grep -qF "stale lock reclaimed: $want" <<< "$LK_LOG" && pass || faild "c10b $c: the log must say the stale lock was reclaimed" "$LK_LOG"
+  [ "$(grep -c 'stale lock reclaimed' <<< "$LK_LOG")" -eq 1 ] && pass || faild "c10b $c: exactly one reclaim line" "$LK_LOG"
+  [ ! -e "$LK" ] && [ -z "$(ls "$LR" | grep '\.stale-')" ] && pass || faild "c10b $c: no lock and no renamed-aside directory may be left" "$(ls -A "$LR")"
+done
+lk_setup younglegacy; mkdir -p "$LK"; lk_run
+[ "$LK_RC" -eq 4 ] && [ "$LK_COMPACTS" -eq 0 ] && [ -d "$LK" ] && [ -f "$LB" ] && pass || faild "c10b a young lock with no owner file must still be obeyed (exit 4), got $LK_RC" "$LK_LOG"
+grep -q "ERR_LOCK: lock held, exiting (no owner file, " <<< "$LK_LOG" && pass || faild "c10b the refusal must say the lock has no owner file" "$LK_LOG"
+# The spawner says a stale lock is left and starts the worker, which reclaims it.
+lk_setup spawner; dead_owner "$LK"
+# shellcheck disable=SC2046
+SPOUT="$(env $(lk_env) "$SCRIPT" --target "$TARGET_THREAD" --grace 0 --idle-timeout 20 --timeout 15 --baton "$LB" 2>&1)"; RC=$?
+[ "$RC" -eq 0 ] && grep -q "note: a stale lock is left at $LK (its owner, pid $DEAD_PID, is gone); the worker reclaims it" <<< "$SPOUT" \
+  && grep -q "OK compactor spawned" <<< "$SPOUT" && pass || faild "c10b the spawner must start a worker over a stale lock, with a note" "$SPOUT"
+for i in $(seq 1 200); do [ -f "$LR/$TARGET_THREAD.status" ] && [ ! -e "$LK" ] && break; sleep 0.05; done
+grep -q "result=ok" "$LR/$TARGET_THREAD.status" 2>/dev/null && pass || faild "c10b the spawned worker must reclaim the stale lock and end ok" "$(cat "$LR/$TARGET_THREAD"-*.log)"
+
+# 10c. Two workers race for one stale lock: exactly one cycle runs (one /compact, one resume), the other
+#      exits 4 (ERR_LOCK), and no lock is left. --grace 2 keeps the winner holding the lock while the loser
+#      looks. Three rounds.
+for r in 1 2 3; do
+  lk_setup "race$r"; dead_owner "$LK"
+  # shellcheck disable=SC2046
+  env $(lk_env) "$SCRIPT" --worker --target "$TARGET_THREAD" --grace 2 --idle-timeout 20 --timeout 30 --baton "$LB" >/dev/null 2>&1 & RA=$!
+  # shellcheck disable=SC2046
+  env $(lk_env) "$SCRIPT" --worker --target "$TARGET_THREAD" --grace 2 --idle-timeout 20 --timeout 30 --baton "$LB" >/dev/null 2>&1 & RB=$!
+  wait "$RA"; A=$?; wait "$RB"; B=$?
+  N="$(grep -c '^compact ' "$LR/fake/fake.log")"; S="$(grep -c . "$LR/fake/sends.log")"
+  RECL="$(cat "$LR/$TARGET_THREAD"-*.log | grep -c 'stale lock reclaimed')"
+  { [ "$A" -eq 0 ] && [ "$B" -eq 4 ]; } || { [ "$A" -eq 4 ] && [ "$B" -eq 0 ]; } && [ "$N" -eq 1 ] && [ "$S" -eq 1 ] && [ "$RECL" -eq 1 ] && [ ! -e "$LK" ] \
+    && pass || faild "c10c round $r: two workers on a stale lock must leave exactly one cycle (exits $A and $B, compacts $N, sends $S, reclaims $RECL)" "$(cat "$LR/$TARGET_THREAD"-*.log)"
+done
+
+# 10d. A stale lock left with an armed baton (the forced-kill case): the record matches, the baton is past the
+#      120 s start window. The reclaiming worker puts it back at the draft path (beside a newer draft, never
+#      over it), removes the record, sends nothing, and ends abandoned (exit 5). A baton inside the start window
+#      is a fresh arming (rest-stop arm has just published it): the cycle runs it.
+arm_setup lk-abandoned; ARM_BATON_ORIG="$(cat "$AB")"; touch -d '5 minutes ago' "$AB"; dead_owner "$AR/$TARGET_THREAD.lock"; arm_run
+[ "$AR_RC" -eq 5 ] && [ "$AR_STATUS" = abandoned ] && [ "$AR_COMPACTS" -eq 0 ] && [ "$AR_MSGS" -eq 0 ] && pass || faild "c10d an abandoned armed baton must not be sent (exit 5, abandoned), got $AR_RC '$AR_STATUS'" "$AR_LOG"
+[ ! -f "$AB" ] && [ "$(cat "$AD")" = "$ARM_BATON_ORIG" ] && [ ! -f "$AA" ] && [ ! -f "$AT" ] && [ ! -e "$AR/$TARGET_THREAD.lock" ] \
+  && pass || faild "c10d the baton must be back at the draft path, the record gone, no lock left" "$(ls -A "$AR")"
+grep -q "abandoned armed baton put back at $AD: its compactor is gone (its owner, pid $DEAD_PID, is gone)" <<< "$AR_LOG" \
+  && grep -q "stale lock reclaimed: a stale lock from pid $DEAD_PID" <<< "$AR_LOG" && grep -q "ERR_ABANDONED: the armed baton $AB" <<< "$AR_LOG" \
+  && pass || faild "c10d the log must say the baton went back and the lock was reclaimed" "$AR_LOG"
+arm_setup lk-abandoned-occupied; ARM_BATON_ORIG="$(cat "$AB")"; printf 'NEWER DRAFT\n' > "$AD"; touch -d '5 minutes ago' "$AB"; dead_owner "$AR/$TARGET_THREAD.lock"; arm_run
+[ "$AR_STATUS" = abandoned ] && [ "$(cat "$AD")" = "NEWER DRAFT" ] && compgen -G "$AD.superseded-*" >/dev/null && [ "$(cat "$AD".superseded-*)" = "$ARM_BATON_ORIG" ] \
+  && pass || faild "c10d an abandoned baton must land beside a newer draft, never over it (status '$AR_STATUS')" "$AR_LOG"
+arm_setup lk-fresh-arm; dead_owner "$AR/$TARGET_THREAD.lock"; touch -d '30 seconds ago' "$AR/$TARGET_THREAD.lock"; arm_run
+[ "$AR_RC" -eq 0 ] && [ "$AR_STATUS" = ok ] && [ "$AR_COMPACTS" -eq 1 ] && [ "$AR_MSGS" -eq 1 ] && grep -q "stale lock reclaimed" <<< "$AR_LOG" \
+  && ! grep -q "abandoned armed baton" <<< "$AR_LOG" && pass || faild "c10d a fresh armed baton over a stale lock must run its cycle, got $AR_RC '$AR_STATUS'" "$AR_LOG"
+
+# 10e. --tidy: file work only. It reports the lock, and with no LIVE lock it puts an abandoned armed baton back;
+#      with a LIVE lock, inside the start window, or with a record that does not match, it moves nothing.
+tidy() { CC_CYCLE_RUNDIR="$AR" T3_API="$TMP/no-such-t3-api" "$SCRIPT" --target "$TARGET_THREAD" --tidy 2>&1; }
+arm_setup tidy-none; touch -d '5 minutes ago' "$AB"; OUT="$(tidy)"; RC=$?
+[ "$RC" -eq 0 ] && [ "$OUT" = "lock none no lock"$'\n'"returned $AD" ] && [ ! -f "$AB" ] && [ ! -f "$AA" ] && [ -f "$AD" ] \
+  && pass || faild "c10e --tidy with no lock must put an abandoned armed baton back" "rc=$RC $OUT"
+arm_setup tidy-stale; touch -d '5 minutes ago' "$AB"; dead_owner "$AR/$TARGET_THREAD.lock"; OUT="$(tidy)"
+[ "$OUT" = "lock stale its owner, pid $DEAD_PID, is gone"$'\n'"returned $AD" ] && [ ! -f "$AB" ] && [ -d "$AR/$TARGET_THREAD.lock" ] \
+  && pass || faild "c10e --tidy with a stale lock must put the baton back and leave the lock for the worker" "$OUT"
+arm_setup tidy-live; touch -d '5 minutes ago' "$AB"; mkdir "$AR/$TARGET_THREAD.lock"; printf '%s %s\n' "$$" "$(start_of $$)" > "$AR/$TARGET_THREAD.lock/owner"; OUT="$(tidy)"
+[ "$OUT" = "lock live held by pid $$" ] && [ -f "$AB" ] && [ -f "$AA" ] && pass || faild "c10e --tidy must move nothing under a LIVE lock" "$OUT"
+arm_setup tidy-young; OUT="$(tidy)"
+[ "$OUT" = "lock none no lock" ] && [ -f "$AB" ] && [ -f "$AA" ] && pass || faild "c10e --tidy must move nothing inside the start window" "$OUT"
+arm_setup tidy-young-dead; touch -d '30 seconds ago' "$AB"; printf 'prepared trailer\n' > "$AT"
+dead_owner "$AR/$TARGET_THREAD.lock"; OUT="$(tidy)"
+[ "$OUT" = "lock stale its owner, pid $DEAD_PID, is gone"$'\n'"returned $AD" ] && [ ! -f "$AB" ] && [ -f "$AD" ] \
+  && pass || faild "c10e a known-dead worker that took the lock after publication has no start window" "$OUT"
+arm_setup stale; touch -d '5 minutes ago' "$AB"; OUT="$(tidy)"
+[ "$OUT" = "lock none no lock" ] && [ -f "$AB" ] && pass || faild "c10e --tidy must move nothing when the record does not match the baton" "$OUT"
+
+# A verification failure after dispatch leaves the baton for card resume. Neither prep's
+# tidy nor a later worker with a stale lock may treat this as an unsent arming.
+AR="$TMP/arm/status-fail"; AB="$AR/resume-$TARGET_THREAD.txt"; AD="$AR/baton-draft-$TARGET_THREAD.txt"
+AA="$AR/arm-$TARGET_THREAD.json"; AT="$AR/trailer-$TARGET_THREAD.txt"
+touch -d '5 minutes ago' "$AB"
+OUT="$(tidy)"
+[ "$OUT" = "lock none no lock" ] && [ -f "$AB" ] && [ -f "$AA" ] && [ -f "$AT" ] && [ ! -e "$AD" ] \
+  && pass || faild "c10e tidy after a failed verification must preserve the recovery baton and trailer" "$OUT"
+dead_owner "$AR/$TARGET_THREAD.lock"; arm_run
+[ "$AR_RC" -eq 5 ] && [ "$AR_STATUS" = recovery-needed ] && [ "$AR_COMPACTS" -eq 1 ] && [ "$AR_MSGS" -eq 0 ] && [ -f "$AB" ] \
+  && pass || faild "c10e the replacement must preserve the recovery baton without sending a second /compact" "$AR_LOG"
+arm_setup tidy-legacy; touch -d '5 minutes ago' "$AB"; printf 'legacy trailer\n' > "$AT"; OUT="$(tidy)"
+[ "$OUT" = "lock none no lock" ] && [ -f "$AB" ] && [ -f "$AA" ] && [ -f "$AT" ] \
+  && pass || faild "c10e a trailer from before dispatch markers must preserve the recovery baton" "$OUT"
+
+# After a TERM, schedule a replacement lock at the earliest possible instant:
+# the first worker's rm has succeeded, but the first worker has not exited.
+lk_setup term-replacement
+mkdir "$LR/stubs"
+cat > "$LR/stubs/rm" <<'EOF10'
+#!/usr/bin/env bash
+if [ "$#" -eq 2 ] && [ "$2" = "$TERM_LOCK" ] && [ ! -e "$TERM_LOCK.replaced" ]; then
+  /bin/rm "$@" || exit
+  mkdir "$TERM_LOCK" || exit
+  printf '%s\n' "$TERM_NEXT_OWNER" > "$TERM_LOCK/owner"
+  : > "$TERM_LOCK.replaced"
+  exit
+fi
+exec /bin/rm "$@"
+EOF10
+chmod +x "$LR/stubs/rm"
+# shellcheck disable=SC2046
+env $(lk_env) PATH="$LR/stubs:$PATH" TERM_LOCK="$LK" TERM_NEXT_OWNER="$$ $(start_of "$$")" FAKE_ARM_BUSY=1 \
+  "$SCRIPT" --worker --target "$TARGET_THREAD" --grace 0 --idle-timeout 20 --baton "$LB" >/dev/null 2>&1 & W1=$!
+for i in $(seq 1 100); do grep -qs 'worker start' "$LR/$TARGET_THREAD"-*.log && break; sleep 0.03; done
+kill "$W1" 2>/dev/null; wait "$W1"; RC=$?
+[ "$RC" -eq 1 ] && [ -e "$LK.replaced" ] && [ -f "$LK/owner" ] \
+  && pass || faild "c10f a worker exiting after TERM must leave a replacement's lock in place (exit $RC)"
+
+# Stop the process while it is reading its start time, before it can publish
+# an owner. A new worker must see no lock, rather than an ownerless legacy lock.
+lk_setup kill-before-owner
+mkdir "$LR/stubs"
+cat > "$LR/stubs/cat" <<'EOF11'
+#!/usr/bin/env bash
+if [[ "${1:-}" == /proc/*/stat ]]; then
+  : > "$OWNER_PROBE"
+  for ((i = 0; i < 100; i++)); do
+    [ -e "$OWNER_PROBE.done" ] && break
+    sleep 0.03
+  done
+fi
+exec /bin/cat "$@"
+EOF11
+chmod +x "$LR/stubs/cat"
+# shellcheck disable=SC2046
+env $(lk_env) PATH="$LR/stubs:$PATH" OWNER_PROBE="$LR/reading-owner" \
+  "$SCRIPT" --worker --target "$TARGET_THREAD" --grace 20 --baton "$LB" >/dev/null 2>&1 & W1=$!
+for i in $(seq 1 100); do [ -e "$LR/reading-owner" ] && break; sleep 0.03; done
+kill -KILL "$W1" 2>/dev/null; wait "$W1" 2>/dev/null
+: > "$LR/reading-owner.done"
+OUT="$(CC_CYCLE_RUNDIR="$LR" "$SCRIPT" --target "$TARGET_THREAD" --tidy)"
+[ -e "$LR/reading-owner" ] && [ "$OUT" = 'lock none no lock' ] \
+  && pass || faild "c10g a worker killed before publishing its owner must leave no live lock" "$OUT"
+
+# Tidy has read the lock and is about to check the old baton. Start a worker
+# for that baton while tidy owns the short file lock.
+arm_setup tidy-crossing; touch -d '5 minutes ago' "$AB"
+mkdir "$AR/stubs"
+REAL_PYTHON="$(command -v python3)"; REAL_FLOCK="$(command -v flock)"
+export REAL_PYTHON REAL_FLOCK
+cat > "$AR/stubs/python3" <<'EOF12'
+#!/usr/bin/env bash
+# Find the operation itself so interpreter flags or the library path can change.
+for arg in "$@"; do
+  [ "$arg" = check ] || continue
+  : > "$TIDY_PAUSE"
+  for ((i = 0; i < 200; i++)); do
+    [ -e "$TIDY_PAUSE.done" ] && break
+    sleep 0.025
+  done
+  break
+done
+exec "$REAL_PYTHON" "$@"
+EOF12
+cat > "$AR/stubs/flock" <<'EOF13'
+#!/usr/bin/env bash
+: > "$FLOCK_ATTEMPT"
+exec "$REAL_FLOCK" "$@"
+EOF13
+chmod +x "$AR/stubs/python3" "$AR/stubs/flock"
+PATH="$AR/stubs:$PATH" FLOCK_ATTEMPT="$AR/tidy-flock" TIDY_PAUSE="$AR/tidy-paused" tidy >"$AR/tidy-out" &
+TP=$!
+for i in $(seq 1 100); do [ -f "$AR/tidy-paused" ] && break; sleep 0.025; done
+rm -f "$AR/stubs/python3"
+(
+  arm_run PATH="$AR/stubs:$PATH" FLOCK_ATTEMPT="$AR/worker-flock"
+  printf '%s %s %s %s\n' "$AR_RC" "$AR_STATUS" "$AR_COMPACTS" "$AR_MSGS"
+) >"$AR/worker-out" & WP=$!
+for i in $(seq 1 100); do [ -f "$AR/worker-flock" ] && break; sleep 0.025; done
+[ -f "$AR/worker-flock" ] && [ ! -e "$AR/$TARGET_THREAD.lock" ] && [ -f "$AB" ] \
+  && pass || faild "c10h a worker must wait until tidy finishes before taking the worker lock"
+: > "$AR/tidy-paused.done"
+wait "$TP"; wait "$WP"
+grep -qF "returned $AD" "$AR/tidy-out" && [ "$(cat "$AR/worker-out")" = '5 baton-missing 0 0' ] \
+  && pass || faild "c10h a worker whose baton was returned must stop before dispatch" "$(cat "$AR/tidy-out" "$AR/worker-out")"
 
 echo "compact-cycle-t3-test: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

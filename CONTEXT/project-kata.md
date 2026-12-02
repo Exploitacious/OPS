@@ -9,8 +9,7 @@
 > The core fits on one page. If you remember six rules, one directory
 > layout, and the scaffolding checklist, you have it.
 >
-> **This file is mandatory reading for any task that creates,
-> scaffolds, organizes, or modifies a project or repository.**
+> Read this file when scaffolding a repo or reorganizing its docs.
 > Operator-specific overlays live at the bottom (`BOOTSTRAP.md` fills
 > them in); everything above the overlays is portable and applies to
 > any repo.
@@ -219,17 +218,10 @@ discipline can fix later.
 
 ### The init flow
 
-When creating a new project, ask before scaffolding. Use structured
-multiple-choice questions, not open-ended ones:
-
-1. **Initialize a git repo?** `Yes (recommended)` / `No`
-2. **Project type?** `Work` / `Personal` (drives license + copyright defaults; see overlays)
-3. **Public or private?** `Public` / `Private`
-4. **License?** (Work, or Personal+Public) `MIT (default)` / `Apache 2.0` / `None`
-   - Personal + Private: skip license entirely.
-
-Don't scaffold past these questions. If any answer is unclear, ask
-before creating files.
+When creating a new project, scaffold with defaults: a git repo, the
+project type (`Work` or `Personal`) from its `PROJECTS/` cluster, private, and
+the license from the overlays (Personal and private: no license). Ask only
+before making a repo public.
 
 ### Required files at the root
 
@@ -337,7 +329,7 @@ the title:
 > and verify `.gitignore` is working before every commit.
 ```
 
-**`LICENSE`** file based on the user's choice. Copyright line
+**`LICENSE`** file per the overlays' defaults. Copyright line
 depends on project type; see overlays.
 
 **`.env.example`** if the project uses environment variables:
@@ -498,25 +490,6 @@ The kata is a default, not a law. Break it when:
 
 When you break the rules, document why in the spec. A documented
 exception is fine; a silent one is drift.
-
----
-
-## A six-line check
-
-Before merging a PR that touches docs, ask:
-
-1. Did anything change at the documented surface? If yes, did the
-   doc change in the same PR?
-2. Is the file growing past its soft cap? If yes, can it be split?
-3. Did I add a fact that already exists in another doc? If yes,
-   delete one and link the other.
-4. Did I add a new file at the root? If yes, why?
-5. Did I add a new file in `docs/` without indexing it in
-   `docs/README.md`?
-6. Does the new doc have an opening "what this is" and a closing
-   "see also"?
-
-If all six answers are no/yes-as-appropriate, ship.
 
 ---
 
