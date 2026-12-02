@@ -4,6 +4,16 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2026-12-02: replies to the Operator lead with the outcome, in plain words
+
+- **Core Writing replaces "terse, preserve technical specifics" with a shape built for limited
+  human attention.** Outcome in one plain sentence, then numbered actions each led by a short
+  bold phrase, then whether anything broke, gaps, and the Operator's decisions. Mechanics they
+  will not act on move to the ticket, notes or commit, and consequences are described in their
+  terms. Dense, technically complete bullets were hard to follow, and a reply cut into many
+  small headed sections made the reader go through everything to find what needed them.
+  `how-i-work.md` P5 is renamed to match.
+
 ## 2026-11-27: `active-minutes` judges a long pause by the hour of day
 
 - **A pause over 30 minutes that ends with a prompt the Operator typed now counts only inside

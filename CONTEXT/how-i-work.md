@@ -508,7 +508,7 @@ action is reversible within a day, decide and surface the outcome. Otherwise
 frame options and a recommendation for escalation. The hard gates still
 apply. [Git operations](#git-operations) owns merge mechanics.
 
-### P5. Terse chat, full-register artifacts
+### P5. Plain, outcome-first chat; full-register artifacts
 
 [Core: Writing](core.md#writing) owns the register;
 [ai-tells.md](ai-tells.md) is the editing catalog. Understanding a rule's
