@@ -11,7 +11,7 @@
 #   - the compaction itself is never held up: the hook returns 0 at once
 # It also pins the snapshot's "Deferred tools used before this compaction"
 # section: the deferred tools called since the previous compaction, most recent
-# first, listed before the reading order so post-compact-resume.sh can tell the
+# first, listed above Git state so post-compact-resume.sh can tell the
 # resumed session which tools to re-select, and no section at all when there is
 # nothing to name or the transcript cannot be read.
 # branch-gc is a stub that records its arguments; HOME, CLAUDE_CONFIG_DIR and
@@ -127,8 +127,11 @@ got="$(listed "$snap" | tr '\n' ' ')"
   && ok "deferred tools: the calls since the previous boundary, most recent first, a repeat once, plain and sidechain tools left out" \
   || bad "deferred tools: listed '$got'"
 grep -q "re-select each with ToolSearch" "$snap" && ok "deferred tools: the section tells the resumed session to re-select" || bad "deferred tools: no instruction in the section"
-[ "$(grep -n "^$SECTION" "$snap" | cut -d: -f1)" -lt "$(grep -n '^## Post-compact reading order' "$snap" | cut -d: -f1)" ] \
-  && ok "deferred tools: the section sits before the reading order, so a later appended line never lands inside it" || bad "deferred tools: section order"
+[ "$(grep -n "^$SECTION" "$snap" | cut -d: -f1)" -lt "$(grep -n '^## Git state' "$snap" | cut -d: -f1)" ] \
+  && ok "deferred tools: the section sits above Git state, never last, so a later appended line never lands inside it" || bad "deferred tools: section order"
+printf '%s\n' '- branch-gc (pre-compact): pruned 2 branches' >> "$snap"
+[ "$(listed "$snap" | tr '\n' ' ')" = "$got" ] \
+  && ok "deferred tools: a branch-gc line appended to the snapshot does not join the list" || bad "deferred tools: appended line joined the list '$(listed "$snap" | tr '\n' ' ')'"
 
 { tool_line mcp__a__one; tool_line mcp__b__two; } > "$T/no-boundary.jsonl"
 snap="$(deferred_run no-boundary path)"
@@ -139,6 +142,8 @@ snap="$(deferred_run no-boundary path)"
 snap="$(deferred_run plain-tools path)"
 ! grep -q "^$SECTION" "$snap" && grep -q '^## Git state' "$snap" \
   && ok "deferred tools: only plain tools called, so no section and the snapshot is as before" || bad "deferred tools: section written for plain tools"
+! grep -q 'Post-compact reading order' "$snap" && ! grep -q 'SESSION_HANDOFF.md' "$snap" \
+  && ok "snapshot: the stale reading order and its SESSION_HANDOFF.md pointer are no longer written" || bad "snapshot: reading order still written"
 
 rm -f "$T/missing.jsonl"
 snap="$(deferred_run missing path)"

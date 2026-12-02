@@ -23,11 +23,18 @@ writes anything; every database open is mode=ro with PRAGMA query_only=1. Run it
   target-check <bounded.json> <id>            exit 10 if the thread is archived or deleted
   stop-target <shell.json> <id>               "<run id or empty>|<why>" (exit 5 if absent)
   compact-status <bounded.json> <id> <mid>    pending | completed | failed | nothing-to-compact
+  compact-arm-check <file> <id> <arm> <1|2>  why an armed dispatch must stand down, if any
   operator-check <bounded.json> <id> <stamp>  "operator|..." | "harness|..." | "unseen|...":
                                               who wrote the user messages after <stamp>
   command <kind> <id> [arg] [--attempt N]     print one dispatchCommand payload (build_command)
   server-busy <shell.json> <bounded-dir>      the server-wide verdict as JSON (server_busy)
   server-busy-plan <shell.json>               the thread ids whose /bounded server-busy needs
+  bounded-messages <bounded.json> <id>        {thread: {id, messages}, page} from /bounded alone
+  history-step <file> <id> <until> <bounded|page>
+                                              "start", "until" or "more <percent-encoded cursor>"
+                                              for /bounded or one /history page (history_step)
+  history-messages <dir> <id> <n> <stopped>   the `history` JSON from <dir>/page-1..n.json
+                                              (history_messages)
 
 Exit codes match t3-api.sh: 0 ok, 2 usage, 4 local read error, 5 not found, 6 bad answer
 (not JSON, HTML, or not the shape this client expects), 8 unsupported protocol, 10 refused
@@ -844,6 +851,83 @@ def compact_evidence(bounded, thread_id, message_id):
     raise ShapeError("run {} has status {!r}, which this client does not know".format(run.get("id"), status))
 
 
+def _compact_label(value):
+    return " ".join(str(value).split())[:80]
+
+
+def _compact_runs(t):
+    runs = t.get("runs")
+    projected = [r for r in runs if isinstance(r, dict)] if isinstance(runs, list) else []
+    # V2 reads the shell after /bounded. Its latest turn can include a new run
+    # that the bounded run list missed. On V1 this is the only run available.
+    lt = t.get("latestTurn")
+    if isinstance(lt, dict):
+        projected.append({"id": lt.get("turnId"), "status": lt.get("state"),
+                          "requestedAt": lt.get("requestedAt"), "startedAt": lt.get("startedAt")})
+        return projected
+    if isinstance(runs, list) or (lt is None and "latestTurn" in t):
+        return projected
+    raise ShapeError("the thread answer has neither runs nor latestTurn")
+
+
+def compact_superseded(t, msgs, at, turn):
+    """The reason an armed compaction is superseded, or None."""
+    harness_sources = ("server", "mcp")
+    for m in msgs:
+        if m.get("role") != "user" or m.get("creationSource") in harness_sources:
+            continue
+        mid = _compact_label(m.get("id"))
+        ok, created = parse_ts(m.get("createdAt"))
+        if not ok or created is None:
+            return f"user message {mid} has an unreadable createdAt, read as the owner's (the safe side)"
+        if created > at:
+            return (f"the owner typed after the arming: message {mid} "
+                    f"(creationSource {m.get('creationSource')}, {m.get('createdAt')})")
+    for r in _compact_runs(t):
+        rid = r.get("id")
+        if turn and rid == turn:
+            continue
+        for key in ("startedAt", "requestedAt"):
+            ok, when = parse_ts(r.get(key))
+            if not ok:
+                return f"run {_compact_label(rid)} has an unreadable {key}, read as a new run (the safe side)"
+            if when is not None and when > at:
+                return (f"another run started after the arming: {_compact_label(rid)} "
+                        f"(status {r.get('status')}, {key} {r.get(key)})")
+    return None
+
+
+def compact_arm_guard(answer, thread_id, arm, protocol):
+    """Recheck the arm on the last read before the dispatch, after trailer preparation."""
+    if protocol == "2":
+        thread = _projection(answer, thread_id)
+    else:
+        thread = answer.get("thread")
+        if not isinstance(thread, dict) or thread.get("id") != thread_id:
+            raise ShapeError("the thread answer does not identify the armed thread")
+    messages = thread.get("messages")
+    if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+        raise ShapeError("the thread answer has no list of message objects")
+    if arm.get("thread") != thread_id:
+        raise ShapeError("the arm record is for another thread")
+    ok, at = parse_ts(arm.get("validation_started_at", arm.get("armed_at")))
+    if not ok or at is None:
+        raise ShapeError("arm validation time does not parse")
+    why = compact_superseded(thread, messages, at, arm.get("armed_turn"))
+    if why:
+        return why
+    if protocol == "2":
+        if any(r.get("status") in ACTIVITY_RUN_STATUSES for r in _compact_runs(thread)):
+            return "the thread has an active run"
+    else:
+        session = thread.get("session") or {}
+        if session.get("activeTurnId") not in (None, "", "null"):
+            return "the thread has an active run"
+        if thread.get("hasPendingUserInput"):
+            return "the thread has a pending question card"
+    return None
+
+
 def operator_check(bounded, thread_id, baseline):
     """(who, detail) for the user messages created after baseline. Pure.
 
@@ -1030,6 +1114,153 @@ def server_busy(shell, bounded_by_id, now):
             "boundedReads": reads, "heldQueuesChecked": True, "orchestrationProtocolVersion": 2}
 
 
+# ---- paged history (t3-api.sh history) ----------------------------------------------------
+#
+# GET /api/orchestration/threads/<id>/history?cursor=<c>&view=conversation (T3 0.1.0 to
+# nightly; `cursor` and `view` only, `detach` is newer than 0.1.6). Read live 2026-12-02 on
+# T3 0.1.14 nightly: keys snapshotSequence, items, nextCursor, hasMoreHistory, subagents;
+# each item is {item, position, sourceItemId, sourceThreadId, visibility}. /bounded and the
+# pages are disjoint and contiguous (no user message of a page was in /bounded on two
+# threads, 0 duplicates across 101 pages of the longest thread), each page is oldest first,
+# and each next page is older than the last. A user_message item carries messageId (the
+# id space of the bounded read's messages[].id; the item's own id is a turn-item id), text,
+# createdBy, creationSource, startedAt and runId. Every item seen on 101 pages was the
+# thread's own (visibility local); a page item whose item.threadId is another thread (a
+# child's, should the server embed one) is ignored, never taken as this thread's.
+
+def bounded_messages(bounded, thread_id):
+    """The messages part of `thread` from /bounded alone: {thread: {id, messages}, page}. Pure.
+
+    WHY: `thread` lays the shell over /bounded for run state, and the shell is the whole
+    thread list (29 MB and 8 to 9 s on a busy host on 2026-12-02), so a reader that needs only
+    the messages under a few seconds' cap cannot afford it."""
+    projection = _projection(bounded, thread_id)
+    messages = projection.get("messages")
+    if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+        raise ShapeError("the bounded projection messages is not a list of objects")
+    out = []
+    for m in messages:
+        d = dict(m)
+        d.setdefault("turnId", m.get("runId"))
+        out.append(d)
+    return {
+        "thread": {"id": thread_id, "messages": out},
+        "page": {k: bounded.get(k) for k in ("hasMoreHistory", "historyCursor", "payloadBudgetExceeded",
+                                             "latestLocalTurnOrdinal")},
+        "snapshotSequence": bounded.get("snapshotSequence"),
+        "orchestrationProtocolVersion": 2,
+        "t3ApiCompat": "thread-messages-from-v2-bounded",
+    }
+
+
+
+
+def _item_time(item):
+    """The aware datetime an item happened (startedAt, else createdAt, else updatedAt), or None."""
+    for key in ("startedAt", "createdAt", "updatedAt"):
+        ok, dt = parse_ts(item.get(key))
+        if ok and dt is not None:
+            return dt
+    return None
+
+
+def _until(value):
+    if value in (None, ""):
+        return None
+    ok, dt = parse_ts(value)
+    if not ok or dt is None:
+        raise ValueError(f"--until must be an ISO time with a zone (for example 2026-12-02T10:00:00Z), got {value!r}")
+    return dt
+
+
+def _page_items(page, thread_id):
+    """(this thread's items, count of other threads' items) of one history page. Raises ShapeError."""
+    if not isinstance(page, dict):
+        raise ShapeError("the history page is not a JSON object")
+    items = page.get("items")
+    if not isinstance(items, list):
+        raise ShapeError("the history page has no items list")
+    own, other = [], 0
+    for wrapper in items:
+        if not isinstance(wrapper, dict) or not isinstance(wrapper.get("item"), dict):
+            raise ShapeError("a history page item is not an {item, ...} object")
+        item = wrapper["item"]
+        if item.get("threadId") != thread_id:
+            other += 1
+            continue
+        own.append(item)
+    return own, other
+
+
+def history_step(answer, thread_id, until, kind):
+    """("more", cursor) to read the next page, or ("start", None) / ("until", None) to stop. Pure.
+
+    kind "bounded" reads the /bounded answer (its historyCursor); kind "page" reads one
+    /history page (its nextCursor) and stops at "until" once this thread's oldest item on
+    the page is at or before UNTIL (a datetime or None). A page the server cut away from
+    its cursor (detached) would leave a hole, so it is refused, never stepped over."""
+    if kind == "bounded":
+        _projection(answer, thread_id)
+        more, cursor = answer.get("hasMoreHistory"), answer.get("historyCursor")
+    elif kind == "page":
+        own, _ = _page_items(answer, thread_id)
+        if answer.get("detached") is True:
+            raise ShapeError("the history page is detached from its cursor (rows between them are missing)")
+        more, cursor = answer.get("hasMoreHistory"), answer.get("nextCursor")
+    else:
+        raise ValueError("history-step kind must be bounded or page")
+    if not isinstance(more, bool):
+        raise ShapeError("the %s answer has no boolean hasMoreHistory" % ("bounded" if kind == "bounded" else "history page"))
+    if not more:
+        return "start", None   # checked before UNTIL: a page that reaches the start says so
+    if kind == "page" and until is not None:
+        times = [t for t in (_item_time(i) for i in own) if t is not None]
+        if times and min(times) <= until:
+            return "until", None
+    if not isinstance(cursor, str) or not cursor.strip():
+        raise ShapeError("the server says more history exists but gave no cursor")
+    return "more", cursor
+
+
+def history_messages(pages, thread_id, stopped):
+    """The `t3-api.sh history` output from the pages read, newest page first. Pure.
+
+    messages: every user_message item of THREAD_ID, unfiltered by origin (the owner rule is
+    the caller's), oldest first, one per messageId. earliestAt: the time of this thread's
+    oldest item of any type read, or None. reachedStart: the read got to the thread's start."""
+    if stopped not in ("start", "until", "max-pages", "no-history"):
+        raise ValueError("stopped must be start, until, max-pages or no-history")
+    seen, out, other = set(), [], 0
+    earliest = None
+    for page in reversed(pages):
+        own, n_other = _page_items(page, thread_id)
+        other += n_other
+        for item in own:
+            when = _item_time(item)
+            if when is not None and (earliest is None or when < earliest[0]):
+                earliest = (when, item.get("startedAt") or item.get("createdAt") or item.get("updatedAt"))
+            if item.get("type") != "user_message":
+                continue
+            mid = item.get("messageId")
+            if not isinstance(mid, str) or not mid:
+                raise ShapeError("a history user_message has no messageId")
+            ok, at = parse_ts(item.get("startedAt"))
+            if not ok or at is None:
+                raise ShapeError(f"history user_message {mid} has no readable startedAt")
+            if mid in seen:
+                continue
+            seen.add(mid)
+            out.append((at, len(out), {
+                "id": mid, "role": "user", "text": item.get("text") if isinstance(item.get("text"), str) else "",
+                "createdAt": item["startedAt"], "createdBy": item.get("createdBy"),
+                "creationSource": item.get("creationSource"), "runId": item.get("runId")}))
+    out.sort(key=lambda t: (t[0], t[1]))
+    return {"threadId": thread_id, "messages": [m for _, _, m in out],
+            "reachedStart": stopped in ("start", "no-history"),
+            "earliestAt": earliest[1] if earliest else None, "pages": len(pages), "stopped": stopped,
+            "otherThreadItems": other}
+
+
 # ---- CLI ---------------------------------------------------------------------------------
 
 def _read(path):
@@ -1101,7 +1332,8 @@ def main(argv):
              "active-turn": (2,), "thread-for-session": (2,), "verdict": (3, 4), "text-guard": (1,),
              "target-check": (2,), "stop-target": (2,), "compact-status": (3,), "operator-check": (3,),
              "command": (2, 3, 4, 5), "server-busy": (2,), "server-busy-plan": (1,),
-             "queued-cancel-plan": (3,)}
+             "queued-cancel-plan": (3,), "history-step": (4,), "history-messages": (4,), "bounded-messages": (2,),
+             "compact-arm-check": (4,)}
     if op not in arity or len(args) not in arity[op]:
         _err("t3_api_v2: usage: %s" % (op if op in arity else f"unknown operation {op!r}"))
         return EXIT_USAGE
@@ -1149,6 +1381,11 @@ def main(argv):
             print(state)
             if detail and state != "pending":
                 _err(f"t3-api: compact {state}: {detail}")
+        elif op == "compact-arm-check":
+            why = compact_arm_guard(_load(args[0], "final thread read"), args[1],
+                                    _load(args[2], "arm record"), args[3])
+            if why:
+                print(why)
         elif op == "operator-check":
             who, detail = operator_check(_load(args[0], "GET thread bounded"), args[1], args[2])
             print(f"{who}|{_field(detail)}")
@@ -1161,6 +1398,23 @@ def main(argv):
             # "leave|<run id>|<status>". No line: no run carries it.
             for rid, status, cancel in queued_cancel_plan(_load(args[0], "GET thread bounded"), args[1], args[2]):
                 print("{}|{}|{}".format("cancel" if cancel else "leave", _field(rid), _field(status)))
+        elif op == "bounded-messages":
+            print(json.dumps(bounded_messages(_load(args[0], "GET thread bounded"), args[1])))
+        elif op == "history-step":
+            # "start", "until", or "more <cursor>" with the cursor percent-encoded here, so the
+            # shell puts only [A-Za-z0-9%._~-] into the query string (never a raw cursor).
+            kind = args[3]
+            label = "GET thread bounded" if kind == "bounded" else "GET thread history page"
+            step, cursor = history_step(_load(args[0], label), args[1], _until(args[2]), kind)
+            print(step if cursor is None else "more " + urllib.parse.quote(cursor, safe=""))
+        elif op == "history-messages":
+            # history-messages <dir> <thread-id> <pages read> <stopped>: reads <dir>/page-1.json
+            # to page-<n>.json (newest first, as read) and prints the history JSON.
+            if not re.match(r"^(0|[1-9][0-9]{0,3})$", args[2]):
+                raise ValueError(f"history-messages needs a page count, got {args[2]!r}")
+            pages = [_load(os.path.join(args[0], "page-%d.json" % i), "GET thread history page")
+                     for i in range(1, int(args[2]) + 1)]
+            print(json.dumps(history_messages(pages, args[1], args[3])))
         elif op == "server-busy-plan":
             for tid in server_busy_plan(_load(args[0], "GET /api/orchestration/shell"), now):
                 print(tid)

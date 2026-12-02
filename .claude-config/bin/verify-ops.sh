@@ -864,11 +864,14 @@ OPS_DESTRUCTIVE_TOOLS=(branch-gc pre-compact.sh memory-init deploy.sh session-en
 # session-end-test.py names its tool today; it is listed as well because it runs a
 # copy of a command that archives stamp files and detaches workers under $HOME, so
 # a refactor that builds the name at run time must not drop its guard.
+# rest-stop-test.py runs the real compact-cycle.sh worker against a fake t3-api.sh and
+# renames batons under its run dir, so it is listed for the same reason as the T3 suites.
 OPS_SANDBOX_SUITES=(
   .claude-config/bin/tests/t3-api-test.sh
   .claude-config/bin/tests/t3-api-v2-safety-test.py
   .claude-config/bin/tests/compact-cycle-t3-test.sh
   .claude-config/bin/tests/session-end-test.py
+  .claude-config/bin/tests/rest-stop-test.py
 )
 check_sandbox_guards() {
   local b="$OPS/.claude-config/bin" f miss="" out rc summary v t py

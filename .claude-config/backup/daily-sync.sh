@@ -18,8 +18,11 @@
 #     stranded the work in a stash when a run was killed between the two, and
 #     stash/pop dropped empty directories and reset file modes every day.
 #   - Project stage delegates to PROJECTS/sync-check.sh --auto: it walks every
-#     repo, fast-forwards / rebases the clean ones, and SKIPS dirty repos
-#     (never touches uncommitted work). Pull-only: it never pushes projects.
+#     main checkout, fast-forwards / rebases the clean ones, and SKIPS dirty
+#     repos (never touches uncommitted work). Pull-only: it never pushes
+#     projects. It leaves linked worktrees alone (a lane's private branch): a
+#     rebase there rewrote commit ids daily, which broke branch-gc's
+#     reflog-coverage proof and kept landed worktrees looking active.
 #   - Push gate: the backup sends the whole copy (memory, CONTEXT, notes) to
 #     origin, so it pushes only when bin/origin-private-check verifies origin
 #     private: exit 0 and its own "private" verdict line (gate_proved). A public

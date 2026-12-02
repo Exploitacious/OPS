@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # secrets-guard-test.sh: behavior tests for hooks/secrets-guard.sh, the pre scan
 # that blocks a literal credential written into a memory pool or lessons file,
-# and the post routing nudge.
+# and the silent post routing queue.
 #
 # Why pin it: the pre scan used to copy the candidate content to a mktemp file
 # with an unchecked printf. When the temp filesystem was full it scanned an
@@ -23,9 +23,9 @@
 #     file_path, a content field that cannot be extracted, an input read that
 #     fails) blocks; post only notes it; empty content (a Write with nothing,
 #     an Edit to an empty new_string) is no failure and passes;
-#   - post: the memory-routing nudge still fires (exit 2, queue line written)
-#     for a substantive type project entry; with no usable temp space it is
-#     skipped, exit 0, with a stderr note, and never blocks;
+#   - post: a substantive type project entry gets a queue line and nothing
+#     else (exit 0, no output: the nudge is gone); with no usable temp space the
+#     queue line is skipped, exit 0, with a stderr note, and never blocks;
 #   - the guarded-path test runs before the content is read: an unguarded path
 #     never reaches the scanner.
 #
@@ -215,22 +215,23 @@ call pre "$POOLFILE" ""
 raw pre "$(python3 -I -c 'import json,sys; print(json.dumps({"tool_name":"Edit","tool_input":{"file_path":sys.argv[1],"old_string":"x","new_string":""}}))' "$POOLFILE")"
 [ "$RC" = 0 ] && ok "pre, an Edit with an empty new_string passes" || bad "empty Edit blocked" "rc=$RC $ERR"
 
-# 5. post: the routing nudge stays, and never blocks on a temp-space failure
+# 5. post: the routing queue is silent, and never blocks on a temp-space failure
 BIGBODY="$(python3 -I -c 'print("Notes about the exampleproj project and what we found. " * 12)')"
 ENTRY="$(printf -- '---\nname: exampleproj-thing\ndescription: x\nmetadata:\n  type: project\n---\n%s' "$BIGBODY")"
 call post "$POOLFILE" "$ENTRY"
-if [ "$RC" = 2 ] && grep -q 'memory-routing nudge' <<< "$ERR" && grep -q 'exampleproj' <<< "$ERR" \
+# RED PROOF: the previous hook exited 2 with a nudge on stderr here.
+if [ "$RC" = 0 ] && [ -z "$ERR" ] \
    && [ -s "$QUEUE" ] && grep -q 'project:exampleproj' "$QUEUE"; then
-  ok "post: a substantive type project entry still gets the routing nudge (exit 2) and a queue line"
+  ok "post: a substantive type project entry gets a queue line and nothing else (exit 0, silent)"
 else bad "post nudge" "rc=$RC $ERR queue=$(cat "$QUEUE" 2>&1)"; fi
 rm -f "$QUEUE"
 call post "$POOLFILE" "$ENTRY" TMPDIR="$MISSING"
 if [ "$RC" = 0 ] && grep -q 'cannot make a temp file' <<< "$ERR" && [ ! -e "$QUEUE" ]; then
-  ok "post, no usable temp space: the nudge is skipped with a note, exit 0 (advice never blocks)"
+  ok "post, no usable temp space: the queue line is skipped with a note, exit 0 (never blocks)"
 else bad "post with broken TMPDIR" "rc=$RC $ERR"; fi
 write_fail post "$POOLFILE" "$ENTRY"
 if [ "$RC" = 0 ] && grep -q 'cannot write the temp file' <<< "$ERR" && [ ! -e "$QUEUE" ]; then
-  ok "post, the temp write failing (EFBIG): the nudge is skipped with a note, exit 0"
+  ok "post, the temp write failing (EFBIG): the queue line is skipped with a note, exit 0"
 else bad "post with failing writes" "rc=$RC $ERR"; fi
 call post "$POOLFILE" "$(printf -- '---\nname: n\ndescription: x\nmetadata:\n  type: feedback\n---\n%s' "$BIGBODY")"
 [ "$RC" = 0 ] && ok "post: a feedback entry gets no nudge" || bad "post feedback" "rc=$RC $ERR"

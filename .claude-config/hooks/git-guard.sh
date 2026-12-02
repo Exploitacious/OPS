@@ -19,6 +19,8 @@
 #       or to a remote other than origin           push gate at the end)
 #     session-end other than --dry-run from      (the main thread's; neither
 #       a payload with an agent_id                 GIT_GUARD=off hatch lifts it)
+#     rest-stop, or a card write, from a payload (the main thread's card; same
+#       with an agent_id                           rule and hatches)
 #
 #   WARNED (exit 0, the warning goes to Claude as additionalContext):
 #     a commit that would record merge conflict  (see "Conflict markers" for
@@ -69,18 +71,26 @@ CMD="$(printf '%s' "$RAW_INPUT" | hook_field tool_input.command)"
 # session-end is unseen, and a pattern argument whose alternation puts the name
 # after a | (grep "x\|session-end") reads as a run; with the session-wide hatch
 # exported on a box with no JSON parser, nothing is inspected at all (above).
+#
+# The thread card belongs to the main thread the same way: rest-stop arms the main
+# thread's compaction and card writes its record, and an in-process lane's shell carries
+# its main thread's thread id, so neither tool can tell the lane from its main thread (both
+# refuse T3 lanes themselves, through lane-class). The same rule blocks, from a payload
+# with agent_id, a run of rest-stop, or of card with any subcommand other than the reads
+# show, messages and check (or -h, --help). card is matched as a word, so text such as
+# "discard" or "cards/" never reaches the parser. Same limits as session-end.
 # Shared with the git rules below: an rtk proxy must not hide the actual command.
 RTKPRE='(([^[:space:]|;&]*/)?rtk[[:space:]]+(-[^[:space:]]*[[:space:]]+)*((run|err|summary|test|bypass|proxy)[[:space:]]+(-[^[:space:]]*[[:space:]]+)*)?)?'
-gg_session_end_run() {  # <command>: 0 when it runs session-end without --dry-run
-  local seg py program
-  program="(\"[^\"]*/session-end\"|'[^']*/session-end'|[\"']?session-end[\"']?|([^[:space:]|;&()\`]*/)?session-end)"
+gg_session_end_run() {  # <command> [program]: 0 when it runs the main thread's program in a refused form
+  local seg py program name="${2:-session-end}"
+  program="(\"[^\"]*/$name\"|'[^']*/$name'|[\"']?$name[\"']?|([^[:space:]|;&()\`]*/)?$name)"
   while IFS= read -r seg; do
     [ -n "$seg" ] || continue
     py="$(hook_python 2>/dev/null)" || return 0
     # Keep argument boundaries: --dry-run inside a quoted path, a comment or
     # a redirection target is not permission to run the main thread's real close.
     # No shell text is evaluated. If parsing fails, the candidate stays blocked.
-    if "$py" - "$seg" <<'PY'
+    if "$py" - "$seg" "$name" <<'PY'
 import os, shlex, sys
 try:
     lexer = shlex.shlex(sys.argv[1], posix=True, punctuation_chars=";&|()<>")
@@ -95,10 +105,15 @@ try:
             words.append(word)
 except ValueError:
     sys.exit(0)
-at = next((i for i, word in enumerate(words) if os.path.basename(word) == "session-end"), None)
+name = sys.argv[2]
+at = next((i for i, word in enumerate(words) if os.path.basename(word) == name), None)
 if at is None:
     sys.exit(0)
 args = words[at + 1:]
+if name == "rest-stop":
+    sys.exit(0)
+if name == "card":
+    sys.exit(0 if not args or args[0] not in ("show", "messages", "check", "-h", "--help") else 1)
 # finish never accepts --dry-run: it can be text inside --declined's reason.
 sys.exit(0 if not args or args[0] == "finish" or "--dry-run" not in args else 1)
 PY
@@ -111,19 +126,24 @@ PY
   # separator, so the following command otherwise loses its command position.
   return 1
 }
-case "$CMD" in
-  *session-end*)
-    if gg_session_end_run "$CMD"; then
-      if ! SE_AID="$(printf '%s' "$RAW_INPUT" | hook_field agent_id)"; then
-        echo "git-guard: BLOCKED: cannot read agent_id to tell a lane from the main thread; session-end is refused" >&2
-        exit 2
-      fi
-      if [ -n "$SE_AID" ]; then
-        echo "git-guard: BLOCKED: session-end belongs to the main thread; return your result instead" >&2
-        exit 2
-      fi
-    fi ;;
-esac
+SE_WHAT=""
+case "$CMD" in *session-end*) ! gg_session_end_run "$CMD" || SE_WHAT=session-end ;; esac
+if [ -z "$SE_WHAT" ]; then
+  case "$CMD" in *rest-stop*) ! gg_session_end_run "$CMD" rest-stop || SE_WHAT=rest-stop ;; esac
+fi
+if [ -z "$SE_WHAT" ] && [[ "$CMD" =~ (^|[^A-Za-z0-9_.-])card([^A-Za-z0-9_.-]|$) ]]; then
+  ! gg_session_end_run "$CMD" card || SE_WHAT="a card write"
+fi
+if [ -n "$SE_WHAT" ]; then
+  if ! SE_AID="$(printf '%s' "$RAW_INPUT" | hook_field agent_id)"; then
+    echo "git-guard: BLOCKED: cannot read agent_id to tell a lane from the main thread; $SE_WHAT is refused" >&2
+    exit 2
+  fi
+  if [ -n "$SE_AID" ]; then
+    echo "git-guard: BLOCKED: $SE_WHAT belongs to the main thread; return your result instead" >&2
+    exit 2
+  fi
+fi
 
 [ "$GUARD_OFF" = 1 ] && exit 0
 

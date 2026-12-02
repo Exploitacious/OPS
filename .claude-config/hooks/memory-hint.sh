@@ -24,6 +24,18 @@
 #   - the lane check runs only when there is something to print, so the common
 #     no-match prompt pays for one interpreter start and nothing else.
 #
+# Each entry once per session. The same few entries matched prompt after prompt (in one
+# measured week, a few hundred injections, nearly all from three entries). A hint the
+# model has already read is noise it pays for again on every turn, so a line that was
+# printed to this session id is not printed again; a new session starts clean. The
+# state is one small
+# file per session, ${OPS_STATE_DIR:-~/.local/state/ops}/memory-hint-seen/<session id>,
+# one printed line per row; files older than two days are pruned when a new one is
+# made. A payload with no session id, or a state file that cannot be written, prints
+# the hint every time as before (a repeated hint is noise, a lost one is a lost ruling),
+# and the write failure is one line in memory-hint.log. The state is per session id,
+# so a /compact in the same session does not bring the hints back.
+#
 # Quiet and fail-open, as every non-guard hook: exit 0 always, nothing printed
 # when there is nothing to say, a 3 s cap on the scorer and a 2 s cap on
 # lane-class. A failure is one line in
@@ -82,6 +94,35 @@ rc=$?
 if [ -n "$TO" ]; then LANE="$("$TO" -k 1 2 "$HOOK_DIR/../bin/lane-class" <<<"$PAYLOAD")" || LANE=foreman
 else LANE="$("$HOOK_DIR/../bin/lane-class" <<<"$PAYLOAD")" || LANE=foreman; fi
 case "$LANE" in t3-lane|agent-lane) exit 0 ;; esac
+
+# Each entry once per session. The session id comes from the payload with a bash
+# match, no fork; the state is a file of the lines already printed, one per row.
+SID=""
+sid_field='"session_id"[[:space:]]*:[[:space:]]*"([A-Za-z0-9._-]{1,128})"'
+[[ "$PAYLOAD" =~ $sid_field ]] && SID="${BASH_REMATCH[1]}"
+if [ -n "$SID" ]; then
+  SEEN_DIR="${OPS_STATE_DIR:-$HOME/.local/state/ops}/memory-hint-seen"
+  SEEN="$SEEN_DIR/$SID"
+  if [ ! -e "$SEEN" ]; then
+    # A new session: the moment to drop the files of sessions long gone.
+    mkdir -p "$SEEN_DIR" && find "$SEEN_DIR" -maxdepth 1 -type f -mtime +2 -delete 2>/dev/null
+  fi
+  FRESH=""; SEEN_TXT=""
+  [ -r "$SEEN" ] && SEEN_TXT="$(<"$SEEN")"
+  SEEN_TXT=$'\n'"$SEEN_TXT"$'\n'
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    # Whole-line match without a fork (grep -x would be one per line).
+    [[ "$SEEN_TXT" == *$'\n'"$line"$'\n'* ]] && continue
+    FRESH="${FRESH:+$FRESH
+}$line"
+  done <<<"$OUT"
+  [ -n "$FRESH" ] || exit 0
+  # Record before printing, so a crash cannot repeat a line; a write that fails
+  # still prints (see the header) and is logged.
+  { mkdir -p "$SEEN_DIR" && printf '%s\n' "$FRESH" >> "$SEEN"; } || hint_failure "cannot record the shown hints in $SEEN"
+  OUT="$FRESH"
+fi
 
 printf '%s\n' "$OUT"
 exit 0

@@ -116,7 +116,7 @@ current task allows.
 
 The most common harness defect is a change that works in the session that
 made it and is missing everywhere else. Before calling a harness change done,
-say which of these applied:
+walk this list:
 
 - **Deployers.** `deploy.sh` and `deploy.ps1` install the same harness; a
   deploy change lands in both, or says why one host type is out.

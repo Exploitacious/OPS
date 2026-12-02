@@ -23,7 +23,10 @@
 #   - the hook is fast (under 300 ms with a 300-entry pool beside a 300-entry
 #     root pool), writes nothing, exits 0 on every failure and logs the failure;
 #   - an indexer with no --hint (an older bin/memory-index) is silent and logs
-#     nothing; MEMORY_HINT=0 turns the hook off.
+#     nothing.
+#   - each entry once per session: the same prompt in the same session prints the
+#     entry the first time only; a new session, a session with no id, an unwritable
+#     state directory and a different entry all still print; MEMORY_HINT=0 turns it off.
 #
 # Every path is under a temp dir (HOME, OPS_DIR, OPS_STATE_DIR); the live pools
 # are never read. HOOK_UNDER_TEST swaps the hook (the indexer is the one beside
@@ -81,11 +84,14 @@ for topic in printers monitors routers switches kiosks tablets docks scanners mo
   entry "$ROOTP" "reference-rootfiller-$topic" reference "General $topic gotcha seen on several sites, filed number $i for later" "2026-08-$(printf '%02d' $i)T10:00:00Z"
 done
 
-# hint <prompt> [env assignments...]: the hook's stdout for a UserPromptSubmit payload
+# hint <prompt> [env assignments...]: the hook's stdout for a UserPromptSubmit payload.
+# Every call is its own session (a fresh session id) unless HINT_SID is set: the hook
+# shows an entry once per session, so cases that each expect to see
+# the same entry must not share one.
 hint() {
   local prompt="$1"; shift
-  python3 -I -c 'import json,sys; print(json.dumps({"hook_event_name":"UserPromptSubmit","session_id":"s-1","cwd":sys.argv[2],"prompt":sys.argv[1]}))' \
-    "$prompt" "$PROJ" 2>/dev/null | env -u CLAUDE_PROJECT_DIR -u MEMORY_INDEX_DIR -u MEMORY_DIGEST_ROOT_DIR \
+  python3 -I -c 'import json,sys; print(json.dumps({"hook_event_name":"UserPromptSubmit","session_id":sys.argv[3],"cwd":sys.argv[2],"prompt":sys.argv[1]}))' \
+    "$prompt" "$PROJ" "${HINT_SID:-s-$(date +%s%N)}" 2>/dev/null | env -u CLAUDE_PROJECT_DIR -u MEMORY_INDEX_DIR -u MEMORY_DIGEST_ROOT_DIR \
     HOME="$T/home" OPS_DIR="$CW" CLAUDE_CONFIG_DIR="$CFG" MEMORY_DIGEST_HOST="$HOST" OPS_STATE_DIR="$ST" \
     "$@" bash "$HOOK" 2>"$T/err"
 }
@@ -186,7 +192,7 @@ o="$(lane_out 'exit 3')";        [[ "$o" == "$WANT"* ]] && ok "lane-class failin
 o="$(lane_out 'echo what-is-this')"; [[ "$o" == "$WANT"* ]] && ok "lane-class printing rubbish: treated as foreman" || bad "rubbish lane-class suppressed" "$o"
 # the payload reaches lane-class on stdin
 o="$(lane_out 'cat > "'"$T"'/lane-stdin"; echo foreman')"
-grep -q '"session_id": *"s-1"' "$T/lane-stdin" && ok "lane-class receives the hook payload on stdin" || bad "lane-class got no payload" "$(cat "$T/lane-stdin" 2>&1)"
+grep -qE '"session_id": *"s-[0-9]+"' "$T/lane-stdin" && ok "lane-class receives the hook payload on stdin" || bad "lane-class got no payload" "$(cat "$T/lane-stdin" 2>&1)"
 # a lane-class that would hang is not waited on forever (the hook caps the scorer, not lane-class; a prompt
 # in a lane is never blocked longer than lane-class's own 300 ms contract), so only the fast contract is tested.
 agent="$(python3 -I -c 'import json,sys; print(json.dumps({"prompt":sys.argv[1],"cwd":sys.argv[2],"agent_id":"a-1"}))' "$STRONG" "$PROJ" \
@@ -249,6 +255,41 @@ rm -f "$ST/memory-hint.log"
 o="$(mirror_run)"; rc=$?
 [ "$rc" = 0 ] && [ -z "$o" ] && [ ! -e "$ST/memory-hint.log" ] \
   && ok "an indexer with no --hint: nothing printed, exit 0 and no log line" || bad "indexer without --hint" "rc=$rc o=$o log=$(cat "$ST/memory-hint.log" 2>&1)"
+
+# 11. each entry once per session (the same few entries otherwise repeat on every prompt).
+# RED PROOF: the previous hook printed the same line
+# for the same session every time, so the second and third checks below fail on it.
+ROUND="$STRONG"
+first="$(HINT_SID=once-1 hint "$ROUND")"
+second="$(HINT_SID=once-1 hint "$ROUND")"
+[ -n "$first" ] && [ -z "$second" ] \
+  && ok "once per session: the same entry is not shown to the same session a second time" \
+  || bad "once per session" "first=[$first] second=[$second]"
+other="$(HINT_SID=once-2 hint "$ROUND")"
+[ "$other" = "$first" ] && ok "once per session: a different session sees the entry again" || bad "other session" "other=[$other] first=[$first]"
+[ -s "$ST/memory-hint-seen/once-1" ] && [ "$(wc -l < "$ST/memory-hint-seen/once-1" | tr -d ' ')" = 1 ] \
+  && ok "once per session: the state is one small file per session id under the state directory" \
+  || bad "state file" "$(ls -R "$ST" 2>&1 | head -5)"
+# A prompt that matches two entries, one already shown: only the new one prints.
+HINT_SID=once-3 hint "$ROUND" >/dev/null
+both="$(HINT_SID=once-3 hint "the Examplebill billing rounding on time entries, and the gateway firmware restart of the agent after a 3017 event")"
+if [ -n "$both" ] && ! grep -q 'billing-rounding' <<<"$both" && grep -q 'gateway-firmware-restart' <<<"$both"; then
+  ok "once per session: a prompt matching a shown entry and a new one prints only the new one"
+else bad "partial repeat" "$both"; fi
+# No session id in the payload: no state, the hint prints every time (a repeat is noise, a loss is not).
+nosid() { python3 -I -c 'import json,sys; print(json.dumps({"hook_event_name":"UserPromptSubmit","cwd":sys.argv[2],"prompt":sys.argv[1]}))' "$ROUND" "$PROJ" \
+  | env -u CLAUDE_PROJECT_DIR -u MEMORY_INDEX_DIR -u MEMORY_DIGEST_ROOT_DIR HOME="$T/home" OPS_DIR="$CW" CLAUDE_CONFIG_DIR="$CFG" \
+    MEMORY_DIGEST_HOST="$HOST" OPS_STATE_DIR="$ST" bash "$HOOK" 2>/dev/null; }
+[ -n "$(nosid)" ] && [ -n "$(nosid)" ] && ok "once per session: a payload with no session id prints every time" || bad "no session id"
+# A state directory that cannot be written: the hint still prints, and the failure is logged.
+RO="$T/ro-state"; mkdir -p "$RO"; chmod 500 "$RO"
+o="$(HINT_SID=once-4 hint "$ROUND" OPS_STATE_DIR="$RO/inner")"
+[ -n "$o" ] && ok "once per session: an unwritable state directory still prints the hint" || bad "unwritable state printed nothing"
+chmod 700 "$RO"
+# Old state files are pruned when a new session makes its own.
+touch -d '5 days ago' "$ST/memory-hint-seen/stale-session"
+HINT_SID=once-5 hint "$ROUND" >/dev/null
+[ ! -e "$ST/memory-hint-seen/stale-session" ] && ok "once per session: a state file older than two days is pruned" || bad "stale state file kept"
 
 echo
 echo "memory-hint-test: $pass passed, $fail failed"

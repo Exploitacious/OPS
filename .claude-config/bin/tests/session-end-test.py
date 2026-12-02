@@ -1343,6 +1343,57 @@ if sys.argv[1] == "archived" and os.path.basename(sys.argv[2]).startswith("sessi
         for field in ("NEXT ACTION (one step)", "VERIFY FIRST", "DO NOT (with who said so)", "DEAD ENDS", "ASK THE OWNER"):
             self.assertIn(field, c.stdout)
 
+    # --- the thread card route ----------------------------------------------------
+    # A pause on a Claude T3 thread with rest-stop installed and the card on names rest-stop in
+    # place of the three old lines; every other mode, a Codex session, a session outside T3 and
+    # CC_THREAD_CARD=0 print exactly the old lines. Same test as context-watch.sh compact_route().
+    OLD_PAUSE = ("compact-cycle.sh --target %s" % TID, "Never compact over an unanswered question",
+                 "NEXT ACTION (one step)", "VERIFY FIRST", "DO NOT (with who said so)", "DEAD ENDS", "ASK THE OWNER")
+
+    @staticmethod
+    def tail(out):
+        # The remainder only: the git snapshot above it lists the stub rest-stop as untracked.
+        return out.split("What only you can do now:", 1)[-1]
+
+    def with_rest_stop(self):
+        self.write_exec(self.bin / "rest-stop", STUB)
+        return str(self.bin / "rest-stop")
+
+    def test_pause_on_a_claude_t3_thread_names_rest_stop(self):
+        rs = self.with_rest_stop()
+        self.transcript()
+        p = self.se("pause", "--wait", "30")
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertIn('Pause: run %s prep, do what it prints, then %s arm --confirm-arming "..." '
+                      "(it starts the compactor itself)" % (rs, rs), p.stdout)
+        self.assertIn("Keep the thread card current (mission, finish line, backlog, holds); `%s prep` writes "
+                      "the baton draft from it." % rs, p.stdout)
+        self.assertIn('goes into the asks register first (%s add "<one-line ask>"); rest-stop arm refuses while '
+                      "a T3 question card is pending." % (self.bin / "asks"), p.stdout)
+        for old in self.OLD_PAUSE:
+            self.assertNotIn(old, p.stdout)
+        for mode in ("close", "move"):
+            o = self.se(mode, "--wait", "30")
+            self.assertNotIn("rest-stop", self.tail(o.stdout), mode)
+            for field in self.OLD_PAUSE[2:]:
+                self.assertIn(field, o.stdout, mode)
+
+    def test_pause_keeps_the_old_lines_off_the_card_route(self):
+        self.with_rest_stop()
+        self.transcript()
+        cases = {"card off": self.env(CC_THREAD_CARD="0"),
+                 "codex session": self.env(CLAUDE_CODE_SESSION_ID=None, CODEX_THREAD_ID="019a-codex-thread")}
+        for name, env in cases.items():
+            p = self.se("pause", "--wait", "30", env=env)
+            self.assertEqual(p.returncode, 0, "%s: %s" % (name, p.stdout))
+            self.assertNotIn("rest-stop", self.tail(p.stdout), name)
+            for old in self.OLD_PAUSE:
+                self.assertIn(old, p.stdout, name)
+        p = self.se("pause", "--wait", "30", env=self.env(T3CODE_THREAD_ID=None))
+        self.assertNotIn("rest-stop", self.tail(p.stdout))
+        self.assertIn("Pause: no compact line (no T3 thread id)", p.stdout)
+        self.assertIn("Never compact over an unanswered question", p.stdout)
+
     def test_move_reports_the_baton_from_key_sh_in_the_original_cwd(self):
         key = str(self.proj).replace("/", "-").lstrip("-")
         p = self.se("move", "--wait", "30", cwd=self.proj)

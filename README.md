@@ -279,7 +279,9 @@ Bash). Each run:
    files stay exactly as they were;
 3. pushes through the private-origin gate above;
 4. pulls every project repo under `PROJECTS/` (`sync-check.sh --auto`, which
-   skips repos with uncommitted work);
+   skips repos with uncommitted work and leaves linked worktrees alone: a daily
+   rebase of a lane's branch would rewrite its commit ids and defeat
+   `branch-gc`; test `.claude-config/bin/tests/sync-check-test.sh`);
 5. runs `branch-gc --apply`, which removes local branches that a merged pull
    request provably carried and parks their worktrees in a 7-day trash.
 

@@ -153,7 +153,8 @@ workspace path. Recovery fallback:
 
 1. \`git status\` + \`git log --oneline -20\` in the project to
    see chronological action log.
-2. Read \`SESSION_HANDOFF.md\` at the project root if present.
+2. The thread card printed above, when this thread has one
+   (mission, finish line, open list, holds; \`card show --full\`).
 3. Read \`MEMORY.md\` under \`$CLAUDE_CFG/projects/<workspace>/memory/\`
    for saved lessons.
 
@@ -174,26 +175,24 @@ cat <<EOF
  POST-COMPACT RESUME: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 ============================================================
 Session resumed from compaction. Reading the pre-compact snapshot
-the PreCompact hook left for you. This is your durable
-continuity anchor: the conversation summary is fine-grained but
-you may have lost specific files / branches / decisions.
+the PreCompact hook left for you: git state and the deferred
+tools in use. The conversation summary is fine-grained, but you
+may have lost specific files, branches or decisions.
 
-Per how-i-work.md P2 (Compaction is a pause, not
-death): continuity is self-recovery via durable storage. The
-snapshot below was written automatically before the compaction.
-Cross-reference it with \`SESSION_HANDOFF.md\` at the project root
-(if present) and the \`MEMORY.md\` index for the full picture.
+Per how-i-work.md P2 (Compaction is a pause, not death):
+continuity is self-recovery via durable storage. The thread card
+printed above, when this thread has one, is the anchor for the
+mission, the finish line, the open list and the holds; the baton
+says what was in flight; the \`MEMORY.md\` index holds saved
+lessons.
 
-ON RESUME: verify before you act. The summary is a hypothesis;
-the code/files are truth. Re-confirm the current task, the target
-files, and any "decided" detail against the repo BEFORE editing.
-Honor a RESUME PROTOCOL block (NEXT ACTION / VERIFY FIRST / DO NOT
-/ DEAD ENDS / ASK OPERATOR) if the anchor has one, but verify a DO NOT
-or HOLD line against the operator message or doctrine it cites (or,
-when it cites none, against the operator's newest direction) before
-treating it as settled; standing instructions and real operator holds
-still apply. On genuine ambiguity, ask the operator: then save the
-answer to memory so the next session doesn't re-ask.
+ON RESUME, verify before you act. The card, the summary and the
+baton are hypotheses; the code and files are truth. Re-confirm the
+current task, the target files, and any "decided" detail against
+the repo BEFORE editing. A hold binds only when the card names who
+set it and their words; anything else is a plan to test, never a
+reason to sit idle. On genuine ambiguity, ask the operator, then
+save the answer so the next session does not re-ask.
 
 Source: \`$LATEST\`
 ============================================================

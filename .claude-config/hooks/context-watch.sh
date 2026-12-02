@@ -3,16 +3,20 @@
 # separate backstop for sub-agent lanes.
 #
 # Modes (first arg):
-#   stop      (default) Stop hook: block the stop with an escalating nag telling
-#             the agent to pause (session-end pause and what it lists, the
-#             harness skill, then compact-cycle.sh on a T3 box with a harness token,
-#             else tell the Operator a manual /compact is clear to fire).
-#   posttool  PostToolUse hook: once usage reaches URGENT, inject a matching
-#             warning MID-TURN via additionalContext. Stop hooks only fire
-#             between turns: a long tool-calling turn once ran from 65% to 98%
-#             before its first Stop event and lost the room to synthesize. This
-#             mode is the fix: the turn can no longer outrun the nag. It is also
-#             the only mode that speaks inside a lane (below).
+#   stop      (default) Stop hook: blocks the stop ONLY at CRITICAL (92% of the
+#             window), telling the agent to pause (on a T3 box with a harness
+#             token: rest-stop prep, then rest-stop arm, which starts
+#             compact-cycle.sh itself; CC_THREAD_CARD=0 keeps the older
+#             session-end pause and hand-written baton route; else tell the
+#             Operator a manual /compact is clear to fire). Below 92% it is
+#             silent: see "Why only 92% blocks" below.
+#   posttool  PostToolUse hook: from NOTICE (65%) up, inject the ladder's note
+#             MID-TURN via additionalContext, which never blocks and never costs
+#             an extra turn. Stop hooks only fire between turns: a long
+#             tool-calling turn once ran from 65% to 98% before its first Stop
+#             event and lost the room to synthesize, so without this mode the
+#             turn could outrun every note. It is also the only mode that speaks
+#             inside a lane (below).
 #   readout   UserPromptSubmit hook: a calm one-line context annotation, never a
 #             block. Below the window ladder it is boundary-aware: a per-turn
 #             weight plus a transcript-derived natural break (a closed task, a
@@ -43,7 +47,16 @@
 # The in-flight interlock. While a fresh (under 30 min) resume baton exists for
 # this thread, at $RUNDIR/resume-<thread key>.txt, every mode stays silent: the
 # agent is ending its turn ON PURPOSE so the compactor can fire /compact, and a
-# Stop block there would keep the turn alive. The thread id comes from
+# Stop block there would keep the turn alive. Only rest-stop arm (or a hand-armed
+# legacy route) writes that name; the draft rest-stop prep writes,
+# baton-draft-<thread key>.txt, never silences anything. The baton silences only
+# while a compactor can act on it: its lock <key>.lock is LIVE (the owner pid in
+# the lock still runs with the recorded start time, or an owner-less lock is
+# younger than the longest run; compact-cycle.sh LOCK LIVENESS), or the baton is
+# under 120 s old and the worker may still be starting. A compactor killed with no
+# traps leaves its baton and lock, and before this the stop block stayed silenced
+# for up to 30 minutes with nothing coming. The hook only reads; rest-stop prep
+# and arm put such a baton back. Thresholds, tiers and text are unchanged by it. The thread id comes from
 # t3-api.sh thread-for-session, asked only when a fresh baton exists or route
 # text is about to print. Checked only where the self-compact route is offered.
 #
@@ -60,13 +73,26 @@
 #
 # Escalation ladder for the main session, fractions of CC_CONTEXT_WINDOW
 # (default 1000000; export 200000 on a 200K-window setup and every tier scales):
-#   65%  NOTICE    re-nag after +75K growth
-#   78%  WARNING   re-nag after +40K
-#   86%  URGENT    re-nag after +20K    posttool active from here (+15K throttle)
-#   92%  CRITICAL  every stop           posttool throttle tightens to +8K
-# Crossing INTO a higher tier always fires immediately, growth gap or not.
+# The note column is the non-blocking PostToolUse injection; the stop column is
+# the Stop-hook block:
+#   tier      at    note re-sent after    Stop hook
+#   NOTICE    65%   +75K                  silent
+#   WARNING   78%   +40K                  silent
+#   URGENT    86%   +15K                  silent
+#   CRITICAL  92%   +8K                   BLOCKS on every stop
+# Crossing INTO a higher tier always injects immediately, growth gap or not.
+#
+# Why only 92% blocks. A Stop block at every tier forced an extra turn each time,
+# and each extra turn re-reads the whole context; the lower tiers are reminders so
+# an agent can manage itself, not orders to stop. A Stop hook has no passive
+# channel: its hookSpecificOutput.additionalContext also continues the
+# conversation, the same forced turn as decision:block. So the notes ride the one
+# channel that costs no turn, PostToolUse additionalContext, plus the per-prompt
+# readout. A session that ends its turn at 65-91% simply stops; at 92% a stop
+# really would lose the synthesis the compactor needs room for, so that one block
+# stays. CC_CONTEXT_WATCH_POSTTOOL=0 silences the notes (below).
 # Legacy overrides still honored (tier 1 only): CC_COMPACT_NAG_TOKENS
-# (threshold), CC_COMPACT_RENAG_TOKENS (re-nag gap); prefer CC_CONTEXT_WINDOW.
+# (threshold), CC_COMPACT_RENAG_TOKENS (re-send gap); prefer CC_CONTEXT_WINDOW.
 # State per session id under ~/.claude-compact-cycle/ (the session-state
 # directory every hook shares; the name predates the retired typer), one line:
 # "<last_stop_ctx> <last_stop_tier> <last_posttool_ctx>".
@@ -207,7 +233,7 @@ WINDOW="${CC_CONTEXT_WINDOW:-1000000}" \
 LANE_WINDOW_OVERRIDE="${LANE_WINDOW_OVERRIDE:-}" LANE_REMIND_PCT="${LANE_REMIND_PCT:-}" LANE_WRAP_PCT="${LANE_WRAP_PCT:-}" \
 NAG_OVERRIDE="${CC_COMPACT_NAG_TOKENS:-}" RENAG_OVERRIDE="${CC_COMPACT_RENAG_TOKENS:-}" \
 python3 - <<'PY' 2>/dev/null || exit 0
-import json, os, re, shlex, signal, subprocess, sys, time
+import hashlib, json, os, re, shlex, signal, subprocess, sys, time
 
 
 def _parse_ts(s):
@@ -560,6 +586,16 @@ def cycle_key(s):
     return re.sub(r"[^A-Za-z0-9-]", "", s.translate(str.maketrans(":. ", "---")))
 
 
+def rest_stop_thread():
+    """The key rest-stop will use in this environment, if its route can run."""
+    tid = (os.environ.get("CARD_THREAD") or os.environ.get("T3CODE_THREAD_ID") or "").strip()
+    if os.environ.get("CC_THREAD_CARD", "1") == "0" or not cycle_key(tid):
+        return ""
+    if re.match(r"thread:(?:delegated-task|provider):", tid):
+        return ""
+    return tid
+
+
 def compact_route():
     """The compact route this session is told to take. The manual route unless the shell
     found the self-compact route usable here, and then never for a T3 child thread
@@ -571,6 +607,12 @@ def compact_route():
         return MANUAL_ROUTE
     rundir = os.environ["RUNDIR"]
     bindir = os.path.join(os.environ.get("CW_HARNESS") or "", ".claude-config", "bin")
+    rest_stop = os.path.join(bindir, "rest-stop")
+    if rest_stop_thread() and os.access(rest_stop, os.X_OK):
+        # T3CODE_HOME alone offers self-compaction through the session lookup, but
+        # rest-stop itself requires a thread key in the environment.
+        rs = shlex.quote(rest_stop)
+        return f"run {rs} prep, do what it prints, then {rs} arm, then END YOUR TURN"
     cycle = shlex.quote(os.path.join(bindir, "compact-cycle.sh"))
     if tid:
         baton = f"{rundir}/resume-{cycle_key(tid)}.txt"
@@ -591,17 +633,76 @@ def compact_route():
 
 
 BATON_FRESH_S = 30 * 60   # an arming older than this is abandoned; nag again
+# A fresh baton silences only while a compactor is alive to act on it (compact-cycle.sh,
+# LOCK LIVENESS; the same two numbers live there, change them together). Inside the start
+# window the worker may not hold its lock yet: the legacy route writes the baton before it
+# launches the compactor, and rest-stop arm publishes it and then waits up to 10 s for the
+# worker. A lock with no owner file is a worker from before atomic owner publication until
+# it is older than the longest run the defaults allow.
+BATON_START_S = 120
+LOCK_NO_OWNER_MAX_S = 1500
+
+
+def dispatch_started(rundir, tid, key, baton_path):
+    """A matching record marked for dispatch proves its worker already started."""
+    try:
+        with open(os.path.join(rundir, f"arm-{key}.json")) as f:
+            arm = json.load(f)
+        if not isinstance(arm, dict) or arm.get("thread") != tid or arm.get("dispatch_started") is not True:
+            return False
+        with open(baton_path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest() == arm.get("baton_sha256")
+    except (OSError, ValueError):
+        return False
+
+
+def lock_allows_baton(path, baton_mtime_ns, starting, now):
+    """Allow a live worker, or a new arming whose worker may not hold its lock yet.
+
+    A dead owner with a lock newer than the baton already started this arming.
+    An older stale lock can be left over when rest-stop publishes a new baton.
+    """
+    try:
+        lock = os.stat(path)
+    except OSError:
+        return starting
+    if not os.path.isdir(path):
+        return starting
+    try:
+        with open(os.path.join(path, "owner")) as f:
+            pid_s, start_s = f.read().split()[:2]
+        pid, start = int(pid_s), int(start_s)
+        if pid <= 0 or start < 0:
+            raise ValueError("not a pid")
+    except (OSError, ValueError):
+        return starting or now - lock.st_mtime < LOCK_NO_OWNER_MAX_S
+    try:
+        # Field 22 is start time. Split after the last ')' because the command
+        # name may contain spaces and parentheses. The first field left is state.
+        with open("/proc/%d/stat" % pid) as f:
+            st = f.read()
+        fields = st[st.rindex(")") + 1:].split()
+        if fields[19] == str(start) and fields[0] not in ("Z", "X", "x"):
+            return True
+    except (OSError, ValueError, IndexError):
+        pass
+    return starting and lock.st_mtime_ns <= baton_mtime_ns
+
+
 if SELF_COMPACT and not os.environ.get("CW_AGENT_ID"):
-    # A fresh baton for THIS thread: stay silent in every mode. An in-process lane carries
-    # the same session id but has its own context and still needs its checkpoint text, so
-    # agent_id calls skip this. The cheap directory scan gates the lookup, so the common
-    # no-baton case never pays for it.
+    # A fresh baton for THIS thread, with a live compactor or inside the start window: stay
+    # silent in every mode, since the agent is ending its turn on purpose so the compactor can
+    # request /compact. A baton whose worker died does not suppress the hook. The hook moves
+    # nothing (rest-stop prep and arm can put it back). An in-process lane carries the same
+    # session id but has its own context and still needs its checkpoint text, so agent_id
+    # calls skip this. The cheap directory scan gates the lookup, so the common no-baton case
+    # never pays for it, nor for the lock check.
     rundir = os.environ["RUNDIR"]
     now = time.time()
 
     def _fresh(p):
         try:
-            return now - os.path.getmtime(p) < BATON_FRESH_S
+            return now - os.stat(p).st_mtime < BATON_FRESH_S
         except OSError:
             return False
 
@@ -611,9 +712,23 @@ if SELF_COMPACT and not os.environ.get("CW_AGENT_ID"):
         names = []
     if any(n.startswith("resume-") and n.endswith(".txt") and _fresh(os.path.join(rundir, n))
            for n in names):
-        tid = t3_thread()
-        if tid and _fresh(os.path.join(rundir, f"resume-{cycle_key(tid)}.txt")):
-            sys.exit(0)
+        # Match rest-stop's key when present, including when T3's session map has not caught up.
+        tid = rest_stop_thread() or t3_thread()
+        if tid:
+            key = cycle_key(tid)
+            baton_path = os.path.join(rundir, f"resume-{key}.txt")
+            try:
+                baton = os.stat(baton_path)
+            except OSError:
+                pass
+            else:
+                age = now - baton.st_mtime
+                # A worker that could have dispatched may preserve its baton but remove
+                # its lock on exit. Its recovery baton is past startup even if still fresh.
+                starting = age < BATON_START_S and not dispatch_started(rundir, tid, key, baton_path)
+                if age < BATON_FRESH_S and lock_allows_baton(
+                        os.path.join(rundir, f"{key}.lock"), baton.st_mtime_ns, starting, now):
+                    sys.exit(0)
 
 agent_id = os.environ.get("CW_AGENT_ID") or ""
 # A T3 delegated lane is not an in-process subagent: T3 starts it as its own top-level
@@ -791,9 +906,12 @@ if ctx <= 0:
 
 win = max(1, int(os.environ.get("WINDOW") or 1000000))
 # (name, threshold, stop re-nag gap [0 = every stop], posttool gap [None = posttool silent])
+# Only CRITICAL blocks a stop, so the stop gaps of the three lower tiers are never reached;
+# the posttool gap is the working throttle of each note. NOTICE and WARNING carry the 75K
+# and 40K gaps their stop nags used (a note every +75K at 65%).
 tiers = [
-    ["NOTICE",   int(win * 0.65), 75_000, None],
-    ["WARNING",  int(win * 0.78), 40_000, None],
+    ["NOTICE",   int(win * 0.65), 75_000, 75_000],
+    ["WARNING",  int(win * 0.78), 40_000, 40_000],
     ["URGENT",   int(win * 0.86), 20_000, 15_000],
     ["CRITICAL", int(win * 0.92), 0,      8_000],
 ]
@@ -801,7 +919,7 @@ try:
     if os.environ.get("NAG_OVERRIDE"):
         tiers[0][1] = int(os.environ["NAG_OVERRIDE"])
     if os.environ.get("RENAG_OVERRIDE"):
-        tiers[0][2] = int(os.environ["RENAG_OVERRIDE"])
+        tiers[0][2] = tiers[0][3] = int(os.environ["RENAG_OVERRIDE"])
 except Exception:
     pass
 
@@ -924,7 +1042,21 @@ if mode == "posttool":
     except Exception:
         sys.exit(0)
     how = compact_route()
-    if name == "CRITICAL":
+    if name == "NOTICE":
+        # A note, not an order: it names the route and leaves the timing to the agent. It
+        # never asks for a stop, and it adds no turn: PostToolUse context rides the tool
+        # result the agent is already reading.
+        msg = (f"[context-watch mid-turn] NOTICE: context ~{ctx_k}K/{win_k}K (~{pct}%). "
+               f"At a natural break, {how}. If you are mid-critical-step, finish that step first; "
+               f"this note returns after ~{pgap // 1000}K more tokens. Not a session boundary: "
+               f"synthesis, then continue as one body of work.")
+    elif name == "WARNING":
+        msg = (f"[context-watch mid-turn] WARNING: context ~{ctx_k}K/{win_k}K (~{pct}%). "
+               f"Finish the current step and prefer the compact ritual before starting anything big: "
+               f"{how}. The compactor needs room to work, so the next two notes are closer together "
+               f"(this one returns after ~{pgap // 1000}K more tokens). Not a session boundary: "
+               f"synthesis, then continue as one body of work.")
+    elif name == "CRITICAL":
         msg = (f"[context-watch mid-turn] CRITICAL: context ~{ctx_k}K/{win_k}K (~{pct}%). "
                f"At the next safe point in THIS turn, wrap what is open, do not start new work, and {how}. "
                f"About {left}K of window headroom is left and a full synthesis wants ~40-60K, so move to "
@@ -938,7 +1070,14 @@ if mode == "posttool":
         "hookEventName": "PostToolUse", "additionalContext": msg}}))
     sys.exit(0)
 
-# stop mode: fire on tier escalation, on the every-stop tier, or after enough growth.
+# stop mode: only CRITICAL blocks a stop (the full why is in the header). Below 92% the
+# note went out mid-turn above (posttool) and in the readout, neither of which costs an
+# extra turn; a stop at 65-91% just stops. This exits before the lane lookup and before
+# any state write, so a quiet stop also pays no thread lookup.
+if name != "CRITICAL":
+    sys.exit(0)
+# CRITICAL's gap is 0, so it fires on every stop (the stop_hook_active guard above is the
+# loop breaker); the throttle test is kept so a future non-zero gap still works.
 if not (tier > last_tier or gap == 0 or not last_ctx or ctx >= last_ctx + gap):
     sys.exit(0)
 
@@ -962,25 +1101,10 @@ except Exception:
 
 how = compact_route()
 core = f"[context-watch] {name}: context ~{ctx_k}K of {win_k}K (~{pct}%)."
-if name == "NOTICE":
-    body = (f" If the work is at a natural break, {how}. If you are mid-critical-step, finish that "
-            f"step first; this reminder returns after ~{gap // 1000}K more tokens. Do not treat this "
-            f"as a session boundary: synthesis then continue as one body of work.")
-elif name == "WARNING":
-    body = (f" Finish the current step, then run the compact ritual BEFORE starting anything new: "
-            f"{how}. Past ~86%, run the synthesis now; it needs room to work, so do not defer this "
-            f"twice. This reminder returns after ~{gap // 1000}K more tokens. Not a session boundary: "
-            f"synthesis then continue as one body of work.")
-elif name == "URGENT":
-    body = (f" Stop starting new work and run the compact ritual now: {how}. About {left}K of window "
-            f"headroom is left and a full synthesis wants ~40-60K, so running it now keeps the next "
-            f"stretch clean; nothing is at risk. This reminder returns after ~{gap // 1000}K more "
-            f"tokens and becomes unconditional at 92%.")
-else:
-    body = (f" Compact now: do not start any new work and do not open further investigation. "
-            f"Immediately {how}. About {left}K of window headroom is left and a full synthesis wants "
-            f"~40-60K, so running it now keeps the next stretch clean (a late compact once lost a "
-            f"session's synthesis). This reminder fires on every stop until the ritual runs.")
+body = (f" Compact now: do not start any new work and do not open further investigation. "
+        f"Immediately {how}. About {left}K of window headroom is left and a full synthesis wants "
+        f"~40-60K, so running it now keeps the next stretch clean (a late compact once lost a "
+        f"session's synthesis). This reminder fires on every stop until the ritual runs.")
 print(json.dumps({"decision": "block", "reason": core + body}))
 PY
 exit 0

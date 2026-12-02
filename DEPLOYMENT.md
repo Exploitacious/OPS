@@ -453,14 +453,36 @@ no compactor command. A T3 delegated child thread is not a target either:
 exit 3, on a `thread:delegated-task:` id), so such a thread keeps the manual
 route. To turn self-compaction off on a box, remove the token file.
 
+**The thread card and the two-step rest stop.** On a self-compacting box the
+context-watch nag names `bin/rest-stop prep` (review the Operator's new messages,
+write a draft baton from the thread card), then `bin/rest-stop arm` (check the draft
+and the thread, publish the baton, start `compact-cycle.sh`); `bin/card` keeps the
+thread's mission, finish line, open list, how-to and holds under
+`${OPS_STATE_DIR:-~/.local/state/ops}/cards/`, and `hooks/thread-card.sh` prints
+the card back after every compaction (`.claude-config/bin/README.md`, `card` and
+`rest-stop`). The hook is registered in the Stage-1 settings, first in the
+`resume|compact` SessionStart group so the card leads the resume, with a 30 second
+timeout; it is inert until this checkout ships the file (the `test -x` guard):
+
+```json
+{"type": "command", "command": "H=\"$HOME/COWORK\"; [ -d \"$H\" ] || H=\"$HOME/OPS\"; test -x \"$H/.claude-config/hooks/thread-card.sh\" && \"$H/.claude-config/hooks/thread-card.sh\" 2>/dev/null || true", "timeout": 30}
+```
+
+The `$HOME/COWORK` probe is the Stage-1 file's shared form, which also serves the
+maintainer's private harness; on an OPS box it falls through to `$HOME/OPS`. To
+turn the card off, set `CC_THREAD_CARD=0` in the session environment: the hook
+prints nothing, and `rest-stop`, `session-end pause` and the context-watch nag go
+back to the hand-written baton and `compact-cycle.sh` line. Card files stay
+readable and editable.
+
 ## Hooks and the drift gate (activated outside Stage 2)
 
 Three pieces of OPS machinery ship in the repo but are **not** wired by the
 Stage 2 deploy scripts.
 
 - **Hooks:** the scripts in `.claude-config/hooks/` (SessionStart briefing,
-  foreman-context, lane-rules, pre-compact snapshot, post-compact resume with
-  the deferred-tool re-select list, handoff-check, memory-index, memory-digest,
+  foreman-context, lane-rules, pre-compact snapshot, the thread card print,
+  post-compact resume with the deferred-tool re-select list, handoff-check, memory-index, memory-digest,
   memory-hint, report-lint, askuser-cancel, model-fallback-watch, the context-watch ladder and
   readout, and the secrets/git guards) are registered
   in `settings.json`, a **Level 1 file owned by Stage 1**. Its hook entries
@@ -471,10 +493,15 @@ Stage 2 deploy scripts.
   `foreman-charter.sh` and `remote-session-register.sh` (both deleted;
   `verify-ops.sh` check 17 warns while an entry remains). The PreCompact hook
   also starts `branch-gc --apply` for the repo holding the cwd, detached. No
-  hook compacts by itself. A T3 thread on a box with a harness token compacts
-  itself when the context-watch nag tells it to run `bin/compact-cycle.sh`
-  ("T3 Code hosts" above); everything else stays manual, and the Operator fires
-  `/compact` (T3 Code's composer, or the terminal).
+  hook compacts by itself, and none forces a compact: the context-watch ladder
+  sends mid-turn notes at 65, 78 and 86% of the window (PostToolUse, never a
+  block) and blocks a stop only at 92%; when to compact stays the agent's call.
+  A T3 thread on a box with a harness token compacts itself through the route
+  the note names (`bin/rest-stop`, which starts `bin/compact-cycle.sh`; "T3 Code
+  hosts" above); everything else stays manual, and the Operator fires
+  `/compact` (T3 Code's composer, or the terminal). The notes need the Stage-1
+  PostToolUse entry for `context-watch.sh posttool`, which the published
+  settings carry.
 
 - **Destructive-tool tests run in a sandbox:** every suite that runs a tool
   that deletes or moves files (branch-gc, pre-compact, memory-init, deploy, session-end)
@@ -505,8 +532,8 @@ Stage 2 deploy scripts.
 **SessionStart matchers.** Keep the Stage-1 SessionStart hooks split by source,
 so a resume or compact does not re-pay the full boot: a `"startup|clear"` group
 for the full set and a `"resume|compact"` group for the light continuity hooks
-(post-compact-resume, handoff-check, session-briefing, memory-digest,
-foreman-context, lane-rules, session-work-init).
+(thread-card first, then post-compact-resume, handoff-check, session-briefing,
+memory-digest, foreman-context, lane-rules, session-work-init).
 `session-work-init.sh` belongs in both groups: a revived session fires
 `source=resume` for its whole life. `verify-ops.sh` checks the split (check 18)
 and the stdout budget of every SessionStart payload (check 19).

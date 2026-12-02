@@ -4,6 +4,63 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2026-12-02: the thread card and the two-step rest stop
+
+- **A main T3 thread now keeps a card that survives every compaction.** A compaction summary
+  and a hand-written baton both lose the thread's mission, finish line, open list, how-to and
+  who set each hold. `bin/card` keeps those in a locked, atomic file under
+  `${OPS_STATE_DIR:-~/.local/state/ops}/cards/`, quotes the Operator only from what they typed
+  in T3 (web or mobile; harness sends and other agents never count, anything else is flagged
+  origin unknown), and `hooks/thread-card.sh` prints it back first after every compaction, with
+  how stale it is. The Stage-1 settings already register the hook; it is inert until this
+  checkout ships it.
+- **`bin/rest-stop` replaces the hand-written baton routine.** `prep` shows the Operator's
+  messages since the card was last reconciled and writes a draft baton with five fields; `arm`
+  checks the draft and the thread (unreviewed messages, uncommitted work, a pending question
+  card, an expired or unfilled draft), then publishes the baton and starts `compact-cycle.sh`.
+  A question in the `asks` register no longer stops a rest stop: the worker attaches the last
+  reply the Operator received and the open asks to the resume. A draft never silences the
+  context-watch interlock; only an armed baton does. `CC_THREAD_CARD=0` turns the card and the
+  route off.
+- **The context-watch ladder reminds instead of stopping.** At 65, 78 and 86% of the window
+  the agent now gets a short note right after a tool call (re-sent after about +75K, +40K and
+  +15K more tokens) that names the rest-stop route; it never blocks and costs no extra turn,
+  and a stop at those levels simply stops. Only at 92% is a stop still blocked, on every stop,
+  because a later compact can lose the synthesis it needs room for. Each block used to force a
+  full-context turn, and the lower tiers are reminders so an agent manages itself, not orders
+  to compact. `CC_CONTEXT_WATCH_POSTTOOL=0` silences the notes; the thresholds and gaps are
+  the ones the stop nags used. The Stage-1 settings already register the PostToolUse entry.
+- **An armed baton rests on a live compactor.** The compactor's lock now records its owner (pid
+  and start time, published with the lock in one rename), so a lock left by a worker killed with
+  no traps is reclaimed instead of refusing every later cycle, and the context hook stays silent
+  for an armed baton only while that worker lives or within 120 s of arming. `compact-cycle.sh
+  --tidy`, run first by `rest-stop prep` and `arm`, puts a baton whose worker died back at the
+  draft path, unless `/compact` may already have been dispatched: then it stays as the recovery
+  copy and the cycle ends `recovery-needed`. `asks` prefers an exact thread id over ids it
+  prefixes.
+- **`compact-cycle.sh` gains the armed cycle; `t3-api.sh` gains `thread-messages` and
+  `history`.** An armed worker checks for input and new runs again after preparing the resume
+  trailer. It returns the baton to draft when it knows `/compact` was never sent. A lost
+  dispatch receipt leaves the baton available for recovery and the context stop active once
+  the worker exits. `history` pages older T3 history by cursor, GET only.
+- **Smaller fixes carried with it.** `git-guard.sh` keeps `rest-stop` and `card` writes on the
+  main thread, as it does `session-end`. `pre-compact.sh` drops its stale reading-order block.
+  `memory-hint.sh` shows each entry once per session. `secrets-guard.sh post` queues a
+  single-project memory entry silently instead of costing the agent a feedback turn.
+  `report-lint` counts a run of approval links as one ask. `PROJECTS/sync-check.sh` and
+  `Sync-Check.ps1` leave linked worktrees alone (a daily rebase rewrote lane branches and
+  defeated `branch-gc`). Doctrine: core, foreman and how-i-work drop several rules with no
+  ruling behind them and add three (a person's approval is the control, a plan is parallel
+  work, sort what turns up); `project-kata.md` scaffolds with defaults.
+- **Tests**: new `bin/tests/card-test.py`, `bin/tests/rest-stop-test.py`,
+  `bin/tests/sync-check-test.sh` and `hooks/thread-card-selftest.sh`; the context-watch ladder
+  cases re-derived (stop silence under 92%, the notes, their throttle and tier crossing, which
+  fail against the previous hook); the compact-cycle,
+  t3-api safety, session-end, post-compact-resume, pre-compact, context-watch, guard,
+  memory-hint, secrets-guard and report-lint suites extended. The T3 history read is tested
+  against the recorded response shape, including the detached page a newer server can return
+  (exit 6, never read as data).
+
 ## 2026-12-02: replies to the Operator lead with the outcome, in plain words
 
 - **Core Writing replaces "terse, preserve technical specifics" with a shape built for limited

@@ -1,0 +1,655 @@
+#!/usr/bin/env python3
+"""rest-stop: the two-step rest stop for a T3 Code foreman thread.
+
+  rest-stop prep
+  rest-stop arm --confirm-arming "TEXT" [--allow-long] [--allow-dirty]
+
+WHY: measured across hundreds of compactions, the
+four-step routine around a self-compaction was skipped two times in three, the baton was
+written before the turn's last reply so it was wrong about what the Operator had been told, and any
+fresh resume-<key>.txt silenced the 92% context block even when nothing was armed. This
+command is the routine (.claude-config/bin/README.md, "rest-stop").
+
+prep shows the messages the Operator typed since the card's review cursor, writes the baton skeleton
+to the DRAFT path ($RUNDIR/baton-draft-<key>.txt, which never matches resume-*.txt, so the
+context-watch.sh interlock stays live), and prints the one line for the Operator. It never touches
+resume-<key>.txt and exits 0.
+
+arm checks the draft and the thread and refuses (exit 3, one line per reason, nothing armed)
+when: --confirm-arming is missing; a live compactor holds this thread's lock (a stale lock,
+left by a compactor that died without its traps, is only a note; compact-cycle.sh LOCK
+LIVENESS); there is no
+draft, it has no tool-stamped header, or the header is over 30 minutes old; NOW or EXPECT is
+still "<fill>"; the body is over 4,000 characters without --allow-long; `card check` reports
+unreviewed messages from the Operator or says something blocks an arm; the current git worktree has
+uncommitted changes (unless --allow-dirty: for a shared checkout, such as ~/OPS or a repository
+several sessions work in, where another session's uncommitted files are normal and not this thread's
+to commit; they are then listed as a warning and recorded in the arm record as allow_dirty and
+dirty); a T3 question card is pending on the thread (when the thread can be read). Open asks in the asks register do not refuse (a registered ask travels
+with the baton, so it is not lost): their ids
+go into the arm record and the worker attaches them to the resume. Only then does it write
+$RUNDIR/arm-<key>.json, rename the draft to resume-<key>.txt and start
+`compact-cycle.sh --backend t3 --target <thread> --baton <that file>`. If the worker does not
+start, the baton is moved back to the draft path, the record is removed, and it exits 4.
+
+Both prep and arm first run `compact-cycle.sh --tidy`: an armed baton whose compactor is gone
+goes back to the draft path once the start window ends, if its record matches and the worker
+had yet to start dispatching /compact. A baton kept for possible recovery stays at the resume path.
+
+Identity: the thread is $CARD_THREAD, else $T3CODE_THREAD_ID; nothing else. No thread
+is exit 5. A lane (bin/lane-class --self says t3-lane or agent-lane) is exit 7.
+CC_THREAD_CARD=0 prints the legacy route line (what context-watch.sh printed before the
+card) and exits 0.
+
+Seams for tests: REST_STOP_CARD (the card command, default the sibling `card`),
+REST_STOP_COMPACT_CYCLE (default the sibling compact-cycle.sh), T3_API (default the sibling
+t3-api.sh; compact-cycle.sh reads the same variable), CC_CYCLE_RUNDIR, OPS_STATE_DIR,
+OPS_LANE_CLASS (read by lane-class), REST_STOP_NOW (UTC ISO, the clock).
+
+Exit 0 ok; 2 usage; 3 arm refused; 4 the worker did not start; 5 no thread key; 7 lane.
+"""
+
+import datetime
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+
+BIN = os.path.dirname(os.path.realpath(__file__))
+DRAFT_MAX_AGE_S = 30 * 60
+BODY_WARN = 2500
+BODY_MAX = 4000
+FILL = "<fill>"
+FIELDS = ("MISSION", "NOW", "EXPECT", "IN FLIGHT", "CARD")
+HEADER = re.compile(r"^# baton draft (\S+) thread (\S+)$")
+FIELD_LINE = re.compile(r"^(MISSION|NOW|EXPECT|IN FLIGHT|CARD)(?:\s+(.*))?$")
+NOT_A_RUN = (None, "", "null", "provider-busy", "unidentified-active-run")
+
+
+class Refusal(Exception):
+    pass
+
+
+# --- identity and paths --------------------------------------------------------
+
+def thread_id():
+    return (os.environ.get("CARD_THREAD") or os.environ.get("T3CODE_THREAD_ID") or "").strip()
+
+
+def file_key(tid):
+    """compact-cycle.sh's KEY: tr ':. ' '---' | tr -cd 'A-Za-z0-9-'."""
+    return re.sub(r"[^A-Za-z0-9-]", "", tid.translate(str.maketrans(":. ", "---")))
+
+
+def rundir():
+    return os.environ.get("CC_CYCLE_RUNDIR") or os.path.join(os.path.expanduser("~"), ".claude-compact-cycle")
+
+
+def state_dir():
+    return os.environ.get("OPS_STATE_DIR") or os.path.join(os.path.expanduser("~"), ".local", "state", "ops")
+
+
+def card_path(key):
+    return os.path.join(state_dir(), "cards", key + ".json")
+
+
+def paths(tid):
+    key = file_key(tid)
+    rd = rundir()
+    return {
+        "key": key,
+        "rundir": rd,
+        "draft": os.path.join(rd, "baton-draft-%s.txt" % key),
+        "resume": os.path.join(rd, "resume-%s.txt" % key),
+        "arm": os.path.join(rd, "arm-%s.json" % key),
+        "lock": os.path.join(rd, "%s.lock" % key),
+        "card": card_path(key),
+    }
+
+
+def tool(name, env_name):
+    return os.environ.get(env_name) or os.path.join(BIN, name)
+
+
+def now():
+    raw = os.environ.get("REST_STOP_NOW")
+    if raw:
+        return datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def iso(moment):
+    return moment.astimezone(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def parse_iso(value):
+    try:
+        d = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return d if d.tzinfo is not None else None
+
+
+def tidy(tid, p):
+    """(lock state, why, returned path or None, note or None) from `compact-cycle.sh --target TID
+    --tidy`: the lock is none, live or stale by compact-cycle.sh's LOCK LIVENESS rule (a stale
+    one is a compactor that died without its traps), and an abandoned armed baton (its record
+    matches, the start window ended, no dispatch started) has been put back at the draft path
+    the way a stand-down does it. Always the sibling script, never the REST_STOP_COMPACT_CYCLE
+    seam: this is file work under the run directory and no compactor is started. When the
+    script cannot answer, the lock directory's mere presence counts as live (the safe side)."""
+    rc, out, err = run([os.path.join(BIN, "compact-cycle.sh"), "--target", tid, "--tidy"], timeout=60)
+    lines = out.splitlines()
+    m = re.match(r"^lock (none|live|stale) (.*)$", lines[0]) if rc == 0 and lines else None
+    if not m:
+        state = "live" if os.path.isdir(p["lock"]) else "none"
+        return state, "the lock check failed", None, "note: the compactor lock check failed (exit %d: %s); %s." % (
+            rc, one(err or out, 120), "the lock directory is there, so it counts as held" if state == "live" else "there is no lock directory")
+    returned = None
+    for line in lines[1:]:
+        if line.startswith("returned "):
+            returned = line[len("returned "):]
+    return m.group(1), m.group(2), returned, None
+
+
+def lane_class():
+    """foreman, t3-lane or agent-lane. A missing or failing lane-class reads as foreman."""
+    lc = os.path.join(BIN, "lane-class")
+    if not os.path.isfile(lc):
+        return "foreman"
+    try:
+        p = subprocess.run([lc, "--self"], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return "foreman"
+    word = (p.stdout or "").strip()
+    return word if word in ("t3-lane", "agent-lane") else "foreman"
+
+
+def legacy_route(tid):
+    """What context-watch.sh compact_route() printed for the T3 route before the card."""
+    cycle = shlex.quote(os.path.join(BIN, "compact-cycle.sh"))
+    rd = rundir()
+    if tid:
+        baton = "%s/resume-%s.txt" % (rd, file_key(tid))
+        return ("write the resume baton to %s, run %s --backend t3 --target %s --baton %s "
+                "(it detaches its own worker), then END YOUR TURN so the compactor can fire /compact"
+                % (baton, cycle, shlex.quote(tid), shlex.quote(baton)))
+    return ("write the resume baton to %s/resume-<thread-id>.txt, run %s --backend t3 --target <thread-id> "
+            "--baton <that file>, then END YOUR TURN so the compactor can fire /compact" % (rd, cycle))
+
+
+# --- helpers --------------------------------------------------------------------
+
+def run(argv, timeout=60, cwd=None, env=None):
+    """(rc, stdout, stderr); rc 127 when the program cannot be started, 124 on a timeout."""
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd=cwd, env=env,
+                           stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        return 127, "", "%s: not found" % argv[0]
+    except PermissionError:
+        return 127, "", "%s: not executable" % argv[0]
+    except subprocess.TimeoutExpired:
+        return 124, "", "%s: timed out after %ds" % (os.path.basename(argv[0]), timeout)
+    except OSError as exc:
+        return 127, "", "%s: %s" % (argv[0], exc)
+    return p.returncode, p.stdout, p.stderr
+
+
+def card(*args, timeout=60):
+    return run([tool("card", "REST_STOP_CARD")] + list(args), timeout=timeout)
+
+
+def one(value, n=200):
+    return " ".join(str(value).split())[:n]
+
+
+def write_private(path, text):
+    d = os.path.dirname(path)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".rest-stop.", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def sha256_file(path):
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def read_card_file(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        return doc if isinstance(doc, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def card_check():
+    """(doc or None, failure line or None) from `card check --json` (keys ok, unreviewed,
+    problems, notes)."""
+    rc, out, err = card("check", "--json")
+    if rc != 0:
+        return None, "card check failed (exit %d): %s" % (rc, one(err or out))
+    try:
+        doc = json.loads(out)
+        if not isinstance(doc, dict) or not isinstance(doc.get("unreviewed"), int) or not isinstance(doc.get("ok"), bool):
+            raise ValueError("missing ok or unreviewed")
+    except ValueError as exc:
+        return None, "card check printed something that is not its JSON (%s)" % one(exc, 80)
+    return doc, None
+
+
+def thread_read(tid):
+    """(thread dict or None, failure line or None) through t3-api.sh thread."""
+    rc, out, err = run([tool("t3-api.sh", "T3_API"), "thread", tid], timeout=60)
+    if rc != 0:
+        return None, "t3-api.sh thread exit %d (%s)" % (rc, one(err, 120))
+    try:
+        doc = json.loads(out)
+        t = doc.get("thread") if isinstance(doc.get("thread"), dict) else doc
+        if not isinstance(t, dict):
+            raise ValueError("not an object")
+    except (ValueError, AttributeError) as exc:
+        return None, "t3-api.sh thread printed no thread JSON (%s)" % one(exc, 80)
+    return t, None
+
+
+def armed_turn_of(t):
+    """The run this turn is: the thread's active run, read while rest-stop itself runs in it."""
+    s = t.get("session") if isinstance(t.get("session"), dict) else {}
+    a = s.get("activeTurnId")
+    if a not in NOT_A_RUN and isinstance(a, str):
+        return a
+    lt = t.get("latestTurn") if isinstance(t.get("latestTurn"), dict) else {}
+    if lt.get("state") == "running" and isinstance(lt.get("turnId"), str) and lt["turnId"] not in NOT_A_RUN:
+        return lt["turnId"]
+    return None
+
+
+def open_asks(tid):
+    """(list of {ref, title}, failure line or None) from `asks list --thread ID --json`."""
+    rc, out, err = run([os.path.join(BIN, "asks"), "list", "--thread", tid, "--json"], timeout=30)
+    try:
+        items = json.loads(out) if rc in (0, 1) else None
+        if not isinstance(items, list):
+            raise ValueError("exit %d %s" % (rc, one(err, 80)))
+    except ValueError as exc:
+        return [], "the asks register could not be read (%s)" % one(exc, 120)
+    asks = [{"ref": str(i.get("ref") or i.get("n")), "title": one(i.get("title") or i.get("text") or "", 160)}
+            for i in items if isinstance(i, dict)]
+    return asks, ("the asks register reported a damaged file (exit 1)" if rc == 1 else None)
+
+
+def git_dirty():
+    """(list of porcelain lines or None when this is not a git worktree, failure line or None)."""
+    rc, out, err = run(["git", "status", "--porcelain=v1", "--untracked-files=normal"], timeout=60)
+    if rc == 0:
+        return [l for l in out.splitlines() if l.strip()], None
+    if "not a git repository" in err:
+        return None, None
+    return None, "git status failed (exit %d): %s" % (rc, one(err, 120))
+
+
+def parse_draft(text):
+    """(header match or None, body text, {field: value}). A field's value runs on over
+    continuation lines until the next field line."""
+    lines = text.split("\n")
+    head = HEADER.match(lines[0]) if lines else None
+    body_lines = lines[1:] if head else lines
+    body = "\n".join(body_lines).strip("\n")
+    fields, cur = {}, None
+    for line in body_lines:
+        m = FIELD_LINE.match(line)
+        if m:
+            cur = m.group(1)
+            fields[cur] = (m.group(2) or "").strip()
+        elif cur and line.strip():
+            fields[cur] = (fields[cur] + "\n" + line.strip()).strip()
+    return head, body, fields
+
+
+def mission_line(doc):
+    if not doc:
+        return "(no card yet: run card init, then card mission)"
+    m = doc.get("mission") if isinstance(doc.get("mission"), dict) else {}
+    text = one(m.get("text") or "", 400) or "(the card has no mission yet: card mission TEXT --words QUOTE --source ID)"
+    side = [b for b in doc.get("backlog") or [] if isinstance(b, dict) and b.get("state") == "flight" and b.get("side")]
+    tag = "[side quest opened by %s]" % (one(side[0].get("opened_by") or "unknown", 60)) if side else "[on mission]"
+    return "%s  %s" % (text, tag)
+
+
+# --- prep -------------------------------------------------------------------------
+
+def cmd_prep(tid, p):
+    out = []
+    _, _, returned, note = tidy(tid, p)
+    if note:
+        out.append(note)
+    if returned:
+        out.append("An armed baton whose compactor is gone was put back at %s and its arm record removed." % returned)
+    rc, o, e = card("init")
+    if rc != 0:
+        out.append("rest-stop: card init failed (exit %d): %s" % (rc, one(e or o)))
+    elif o.strip():
+        out.append(o.rstrip())
+    check, fail = card_check()
+    if fail:
+        out.append("rest-stop: " + fail)
+    else:
+        for prob in check.get("problems") or []:
+            out.append("card problem: %s" % one(prob))
+        for note in check.get("notes") or []:
+            out.append("card note: %s" % one(note))
+    rc, o, e = card("messages", "--unreviewed", "--json")
+    msgs, more, gap, gap_why = [], 0, False, ""
+    if rc != 0:
+        out.append("rest-stop: card messages failed (exit %d): %s" % (rc, one(e or o)))
+        if rc == 8:
+            out.append("the Operator's messages could not be read from T3; arm will refuse until card check can count them.")
+    else:
+        try:
+            doc = json.loads(o)
+            msgs = [m for m in doc.get("messages") or [] if isinstance(m, dict)]
+            more = int(doc.get("more") or 0)
+            gap = bool(doc.get("history_gap"))
+            gap_why = doc.get("history_error") if isinstance(doc.get("history_error"), str) else ""
+        except (ValueError, AttributeError, TypeError) as exc:
+            out.append("rest-stop: card messages printed something that is not its JSON (%s)" % one(exc, 80))
+    if msgs:
+        out.append("")
+        out.append("Messages from the Operator since the last review (oldest first):")
+        for m in msgs:
+            when = m.get("at") or m.get("time") or m.get("createdAt") or ""
+            # A user message whose origin T3 does not name as the web or phone app is shown,
+            # flagged: it may not be the Operator's, and card refuses it as the source of a quote.
+            flag = ("  (origin unknown%s: may not be the Operator's)" % (
+                ", creationSource %s" % one(m.get("creationSource"), 40) if m.get("creationSource") else "")
+                if m.get("origin_unknown") else "")
+            out.append("  [%s] %s%s" % (m.get("id"), when, flag))
+            for line in str(m.get("text") or "").splitlines() or [""]:
+                out.append("    " + line)
+        if more:
+            out.append("  +%d more: card messages --unreviewed --limit N" % more)
+        last = msgs[-1].get("id")
+        out.append("Does any of these change the mission, the finish line, the list or a hold? Edit the card, then "
+                   "`card reviewed --through %s` (add --nothing-changes if none does)." % last)
+    elif rc == 0:
+        out.append("No unreviewed messages from the Operator.")
+    if gap:
+        # Since the paged history read, a gap means paging failed or hit its cap, never that
+        # only the latest window was fetched.
+        out.append("History gap: older messages from the Operator could not be read back to the review cursor%s; read the "
+                   "thread in T3 before you mark them reviewed." % (" (%s)" % one(gap_why) if gap_why else ""))
+
+    stamp = iso(now())
+    lines = [
+        "# baton draft %s thread %s" % (stamp, tid),
+        "MISSION    %s" % mission_line(read_card_file(p["card"])),
+        "NOW        %s" % FILL,
+        "EXPECT     %s" % FILL,
+        "IN FLIGHT  %s" % FILL,
+        "CARD       %s" % p["card"],
+    ]
+    if os.path.exists(p["draft"]):
+        try:
+            os.replace(p["draft"], p["draft"] + ".prev")
+            out.append("The previous draft was kept at %s.prev." % p["draft"])
+        except OSError as exc:
+            out.append("rest-stop: could not keep the previous draft (%s); it is overwritten." % exc)
+    write_private(p["draft"], "\n".join(lines) + "\n")
+    out.append("")
+    out.append("Draft baton written: %s" % p["draft"])
+    out.append("Fill NOW (what you were doing and the single next step), EXPECT (what you should see when you "
+               "check, and what to do if not) and IN FLIGHT (what will wake this thread, with ids). "
+               "Then run `rest-stop arm --confirm-arming \"...\"`. The draft is good for 30 minutes from %s." % stamp)
+    rc, o, e = card("show", "--line")
+    out.append("")
+    out.append("Put this line in your reply to the Operator:")
+    out.append(o.strip() if rc == 0 and o.strip() else "(card show --line failed, exit %d: %s)" % (rc, one(e or o)))
+    print("\n".join(out))
+    return 0
+
+
+# --- arm --------------------------------------------------------------------------
+
+def cmd_arm(tid, p, allow_long, confirm, allow_dirty=False):
+    reasons, notes = [], []
+    if confirm is None or not confirm.strip():
+        reasons.append('--confirm-arming "TEXT" is required: one line saying no question is open outside the '
+                       "asks register and no gate is failing on this thread's files.")
+    # Only a live compactor refuses. A stale lock (its worker died without its traps) is no
+    # lock: the new worker reclaims it. tidy also puts back an armed baton that worker left.
+    lock, lock_why, returned, note = tidy(tid, p)
+    if note:
+        notes.append(note)
+    if lock == "live":
+        reasons.append("a compactor for this thread is already running (%s, %s)." % (p["lock"], lock_why))
+    elif lock == "stale":
+        notes.append("note: a stale compactor lock is left at %s (%s); it does not block, and the new worker "
+                     "reclaims it." % (p["lock"], lock_why))
+    if returned:
+        notes.append("An armed baton whose compactor is gone was put back at %s and its arm record removed." % returned)
+
+    draft_text = None
+    try:
+        with open(p["draft"], encoding="utf-8") as fh:
+            draft_text = fh.read()
+    except FileNotFoundError:
+        reasons.append("no draft baton at %s: run rest-stop prep." % p["draft"])
+    except OSError as exc:
+        reasons.append("the draft baton cannot be read (%s)." % exc)
+    body = ""
+    if draft_text is not None:
+        head, body, fields = parse_draft(draft_text)
+        if not head:
+            reasons.append("the draft has no tool-stamped header line; run rest-stop prep again.")
+        else:
+            made = parse_iso(head.group(1))
+            if made is None:
+                reasons.append("the draft header time %r does not parse; run rest-stop prep again." % head.group(1))
+            else:
+                age = (now() - made).total_seconds()
+                if age > DRAFT_MAX_AGE_S:
+                    reasons.append("the draft is %d minutes old (limit 30); run rest-stop prep again." % (age // 60))
+            if head.group(2) != tid:
+                reasons.append("the draft was written for thread %s, not %s." % (head.group(2), tid))
+        for name in ("NOW", "EXPECT"):
+            val = fields.get(name)
+            if val is None:
+                reasons.append("the draft has no %s field." % name)
+            elif not val:
+                reasons.append("%s is empty." % name)
+            elif FILL in val:
+                reasons.append("%s is still %s." % (name, FILL))
+        if FILL in (fields.get("IN FLIGHT") or ""):
+            notes.append("warning: IN FLIGHT is still %s; the resume will say so." % FILL)
+        if len(body) > BODY_MAX and not allow_long:
+            reasons.append("the baton body is %d characters (limit %d without --allow-long); move detail to the card."
+                           % (len(body), BODY_MAX))
+        elif len(body) > BODY_WARN:
+            notes.append("warning: the baton body is %d characters (over %d)%s." % (
+                len(body), BODY_WARN, ", armed with --allow-long" if len(body) > BODY_MAX else ""))
+
+    # The card read is the earliest snapshot that can miss new operator input.
+    # Keep its lower bound even when the remaining validation takes several seconds.
+    validation_started_at = iso(now())
+    check, fail = card_check()
+    if fail:
+        reasons.append(fail)
+    else:
+        if check["unreviewed"] > 0:
+            reasons.append("%d message(s) from the Operator are not reviewed: run rest-stop prep, then card reviewed --through <id>."
+                           % check["unreviewed"])
+        if not check["ok"]:
+            probs = "; ".join(one(x, 160) for x in check.get("problems") or []) or "no reason given"
+            reasons.append("card check says something blocks an arm: %s" % probs)
+
+    dirty, fail = git_dirty()
+    if fail:
+        reasons.append(fail + "; uncommitted changes could not be checked.")
+    elif dirty is None:
+        notes.append("note: %s is not a git worktree; no uncommitted changes to check." % os.getcwd())
+    elif dirty:
+        listed = "%s: %s%s" % (os.getcwd(), ", ".join(l.strip() for l in dirty[:20]),
+                                " and %d more" % (len(dirty) - 20) if len(dirty) > 20 else "")
+        if allow_dirty:
+            notes.append("warning: armed over uncommitted changes (--allow-dirty) in " + listed)
+        else:
+            reasons.append("uncommitted changes in %s; commit them, or if they belong to another session pass "
+                           "--allow-dirty." % listed)
+
+    armed_turn = None
+    t, fail = thread_read(tid)
+    if fail:
+        notes.append("note: the thread could not be read (%s): pending question cards were not checked and the "
+                     "arm record names no turn, so the resume will say the last reply is unavailable." % fail)
+    else:
+        if t.get("hasPendingUserInput"):
+            reasons.append("a T3 question card is pending on this thread: answer or withdraw it first.")
+        armed_turn = armed_turn_of(t)
+        if armed_turn is None:
+            notes.append("note: no active run found on the thread; the arm record names no turn.")
+
+    asks, fail = open_asks(tid)
+    if fail:
+        notes.append("note: " + fail)
+
+    for n in notes:
+        print(n)
+    if reasons:
+        for r in reasons:
+            print("REFUSED: " + r)
+        print("rest-stop: nothing armed.")
+        return 3
+
+    record = {
+        "thread": tid,
+        "armed_at": iso(now()),
+        "dispatch_started": False,
+        "validation_started_at": validation_started_at,
+        "armed_turn": armed_turn,
+        "baton_sha256": sha256_file(p["draft"]),
+        "asks_open": [a["ref"] for a in asks],
+        "confirm_arming": confirm.strip(),
+        "allow_long": bool(allow_long),
+        "body_chars": len(body),
+    }
+    if allow_dirty:
+        record["allow_dirty"] = True
+        record["dirty"] = (dirty or [])[:20]
+    try:
+        # Rename preserves mtime. Start the context interlock's freshness window
+        # at publication, while the draft header still controls draft expiry.
+        os.utime(p["draft"], None)
+        write_private(p["arm"], json.dumps(record, indent=1, ensure_ascii=False) + "\n")
+        if os.path.exists(p["resume"]):
+            aside = "%s.replaced-%s" % (p["resume"], now().strftime("%Y%m%dT%H%M%S"))
+            os.replace(p["resume"], aside)
+            print("An old armed baton with no compactor running was moved aside to %s." % aside)
+        os.replace(p["draft"], p["resume"])
+    except OSError as exc:
+        try:
+            os.unlink(p["arm"])
+        except OSError:
+            pass
+        print("rest-stop: could not publish the baton (%s); the draft stays at %s and nothing is armed." % (exc, p["draft"]))
+        return 4
+
+    cycle = tool("compact-cycle.sh", "REST_STOP_COMPACT_CYCLE")
+    rc, o, e = run([cycle, "--backend", "t3", "--target", tid, "--baton", p["resume"]], timeout=120,
+                   env=dict(os.environ, CC_CYCLE_WAIT_FOR_START="1"))
+    if rc != 0:
+        back = p["draft"]
+        try:
+            os.replace(p["resume"], back)
+        except OSError as exc:
+            back = "%s (moving it back failed: %s)" % (p["resume"], exc)
+        try:
+            os.unlink(p["arm"])
+        except OSError:
+            pass
+        for line in (o + e).strip().splitlines():
+            print(line)
+        print("rest-stop: the compactor did not start (exit %d); the baton is back at %s and nothing is armed." % (rc, back))
+        return 4
+    for line in (o + e).strip().splitlines():
+        print(line)
+    if asks:
+        print("Open asks that travel with the baton: %s" % ", ".join(a["ref"] for a in asks))
+    print("Armed: %s (arm record %s)." % (p["resume"], p["arm"]))
+    print("END YOUR TURN NOW")
+    return 0
+
+
+# --- main -------------------------------------------------------------------------
+
+USAGE = 'usage: rest-stop prep | rest-stop arm --confirm-arming "TEXT" [--allow-long] [--allow-dirty]'
+
+
+def main(argv):
+    tid = thread_id()
+    if os.environ.get("CC_THREAD_CARD") == "0":
+        print("CC_THREAD_CARD=0, so rest-stop is off. Legacy route: " + legacy_route(tid))
+        return 0
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__ if argv else USAGE)
+        return 0 if argv else 2
+    sub, rest = argv[0], argv[1:]
+    allow_long, allow_dirty, confirm = False, False, None
+    if sub == "prep":
+        if rest:
+            print(USAGE, file=sys.stderr)
+            return 2
+    elif sub == "arm":
+        i = 0
+        while i < len(rest):
+            if rest[i] == "--allow-long":
+                allow_long = True
+                i += 1
+            elif rest[i] == "--allow-dirty":
+                allow_dirty = True
+                i += 1
+            elif rest[i] == "--confirm-arming" and i + 1 < len(rest):
+                confirm = rest[i + 1]
+                i += 2
+            elif rest[i].startswith("--confirm-arming="):
+                confirm = rest[i].split("=", 1)[1]
+                i += 1
+            else:
+                print(USAGE, file=sys.stderr)
+                return 2
+    else:
+        print(USAGE, file=sys.stderr)
+        return 2
+    if not tid:
+        print("rest-stop: no thread key ($CARD_THREAD or $T3CODE_THREAD_ID is not set); nothing done.")
+        return 5
+    lc = lane_class()
+    if lc != "foreman":
+        print("rest-stop: refused in a lane (%s): only the main thread compacts." % lc)
+        return 7
+    p = paths(tid)
+    if sub == "prep":
+        return cmd_prep(tid, p)
+    return cmd_arm(tid, p, allow_long, confirm, allow_dirty)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
