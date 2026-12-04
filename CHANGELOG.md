@@ -6,10 +6,11 @@ prehistory is deliberately not part of it.
 
 ## 2026-12-04: do the work before walking someone through it
 
-- **Core "Intake, then autonomy" says to reach the system first.** Do the work yourself wherever
-  a tool, a browser, a shell or a direct connection reaches the system, and walk a person through
-  only what needs their hands. A session with working tools and network reach spent an evening
-  dictating clicks to its Operator, because nothing said that reaching the system comes first.
+- **Foreman doctrine "Intake and reporting" says to reach the system first.** Reach the system
+  yourself (a tool, a browser, a shell, a direct connection) before walking the Operator through
+  it; a walk-through is for what needs their hands. A session with working tools and network
+  reach spent an evening dictating clicks to its Operator, because nothing said that reaching the
+  system comes first. It lives in `foreman.md` because `core.md` sits at its size budget.
 
 ## 2026-12-02: the thread card and the two-step rest stop
 
