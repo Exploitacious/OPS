@@ -34,8 +34,10 @@ prehistory is deliberately not part of it.
   also search the archives (and `--find` the `CONTEXT/projects` lessons), and `--restore` brings
   an entry back. It stays off until a box's named rollout installs its units and env file
   (`.claude-config/bin/README.md`, "The nightly memory settle"); deploy only keeps installed
-  copies current. The 60-entry pool warning is gone, and gate check 6b now reads the settle's
-  status (a SKIP where it is not installed).
+  copies current and defers the systemd reload when T3's reload state is unknown.
+  `MEMORY_SETTLE=0` in the env file pauses the settle for both timer and manual runs.
+  The 60-entry pool warning is gone, and gate check 6b now reads the settle's status
+  (a SKIP where it is not installed).
 - **Smaller fixes.** The secrets scanner and the thread card refuse age post-quantum identities
   (`AGE-SECRET-KEY-PQ-1...`) as well as classical ones. The armed compactor's dispatch-time
   recheck gained its unit and client tests, and `t3-api.sh compact --arm-record` is documented.

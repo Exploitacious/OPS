@@ -1662,8 +1662,9 @@ def tsv_field(s):
 # close a cycle with the settle (settle lock, then checkout flock, then
 # index.lock) or the team sync (checkout flock, then git).
 SETTLE_INDEX_WAIT = 5.0
-SETTLE_ENV_KEYS = ("MEMORY_SETTLE_MODE", "MEMORY_SETTLE_ROOT")
-_SETTLE_PLAIN = re.compile(r"^[ \t]*(MEMORY_SETTLE_MODE|MEMORY_SETTLE_ROOT)[ \t]*=[ \t]*"
+_SETTLE_ENV_KEY = r"MEMORY_SETTLE(?:_MODE|_ROOT)?"
+_SETTLE_ENV_NAME = re.compile(rf"^[ \t]*(?:export[ \t]+)?{_SETTLE_ENV_KEY}\b")
+_SETTLE_PLAIN = re.compile(rf"^[ \t]*({_SETTLE_ENV_KEY})[ \t]*=[ \t]*"
                            r"(?:\"([^\"\\$`']*)\"|'([^'\\$`\"]*)'|([^\"'\\$`]*?))[ \t]*$")
 
 
@@ -1682,12 +1683,12 @@ def settle_env_file():
 
 
 def settle_env_values(path=None):
-    """{name: value} of MEMORY_SETTLE_MODE and MEMORY_SETTLE_ROOT in the
-    settle's env file, the last assignment winning; {} when there is no file
-    or it names neither. Raises ValueError, failing closed, when systemd and
+    """{name: value} of the mode, root and off switch in the settle's env
+    file, the last assignment winning; {} when there is no file or none of
+    those names appear. Raises ValueError, failing closed, when systemd and
     this reader could read those names differently: an assignment with a
     backslash, a "$" or backtick, a quote that does not wrap the whole value,
-    or any other form than NAME=value, and, once either name appears, any
+    or any other form than NAME=value, and, once a name appears, any
     line in the file that ends in a backslash (a continuation) or carries an
     unbalanced quote (a value systemd would carry across lines). This is a
     check, not a parser: plain single-line assignments are all it reads."""
@@ -1701,7 +1702,7 @@ def settle_env_values(path=None):
         raise ValueError(f"{path} is not UTF-8 ({e})") from None
     lines = text.splitlines()
     live = [l for l in lines if l.strip() and l.lstrip()[0] not in "#;"]
-    ours = [l for l in live if any(k in l for k in SETTLE_ENV_KEYS)]
+    ours = [l for l in live if _SETTLE_ENV_NAME.search(l)]
     if not ours:
         return {}
     for l in lines:

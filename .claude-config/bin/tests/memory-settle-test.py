@@ -528,6 +528,25 @@ class Controls(Base):
         self.assertEqual(st["last_attempt_result"], "disabled")
         self.assertFalse(os.path.exists(self.w.clone))
 
+    def test_manual_settle_honors_the_env_file_off_switch(self):
+        self.seed_root()
+        env_file = os.path.join(self.w.home, ".config", "ops", "memory-settle.env")
+        with open(env_file, "a", encoding="utf-8") as fh:
+            fh.write('MEMORY_SETTLE=1\nMEMORY_SETTLE="0"\n')
+        head = self.w.git(self.w.shared, "rev-parse", "HEAD")
+        before = self.w.snapshot(self.w.store)
+        dry = self.w.run("--settle", "--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("MEMORY_SETTLE=0 (an apply run would do nothing)", dry.stdout)
+        self.assertTrue(dry_moves(dry.stdout), "the fixture must contain entries eligible to move")
+        for extra in (None, {"MEMORY_SETTLE": "1"}):
+            with self.subTest(extra=extra):
+                run = self.w.run("--settle", extra=extra)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(self.w.status()["last_attempt_result"], "disabled")
+                self.assertEqual(self.w.git(self.w.shared, "rev-parse", "HEAD"), head)
+                self.assertEqual(self.w.snapshot(self.w.store), before)
+
     def test_lock_held_by_another_mover(self):
         self.seed_root()
         os.makedirs(self.w.state)

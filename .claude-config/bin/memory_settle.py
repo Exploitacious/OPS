@@ -642,7 +642,7 @@ def settle_env_path():
 
 
 def read_settle_env(path=None):
-    """{name: value} of the local-mode names in the env file, through
+    """{name: value} of the local-mode settings and off switch, through
     memory-index's settle_env_values (one reader for the settle and the index
     writer's lock); raises when the file uses a form systemd could read
     differently (fail closed)."""
@@ -652,12 +652,13 @@ def read_settle_env(path=None):
         raise SettleError(f"cannot use {path or settle_env_path()}: {e}") from None
 
 
-def settle_target(ops_arg):
+def settle_target(ops_arg, filed=None):
     """("local", MEMORY_SETTLE_ROOT) for this run. The template ships local
     mode only: no MEMORY_SETTLE_MODE, or any value but local, is refused
     (never guessed), as are a local mode with no absolute root and an --ops
     that names another checkout than the root."""
-    filed = read_settle_env()
+    if filed is None:
+        filed = read_settle_env()
 
     def pick(name):
         return os.environ[name] if name in os.environ else filed.get(name)
@@ -1535,18 +1536,23 @@ def settle_main(args, ops):
     if bad:
         sys.stderr.write(f"memory-index: unexpected settle arg: {bad[0]}\n{USAGE}\n")
         return 2
+    filed = {}
     try:
-        mode, ops = settle_target(ops)
+        filed = read_settle_env()
+        mode, ops = settle_target(ops, filed)
         config_error = None
     except SettleError as e:
         mode, config_error, ops = None, str(e), resolve_ops(ops)
     del mode  # local is the only mode
+    # Hand runs do not inherit systemd's EnvironmentFile. Honor a pause from
+    # the file even if the invoking shell still has an older setting.
+    disabled = filed.get("MEMORY_SETTLE") == "0" or os.environ.get("MEMORY_SETTLE") == "0"
     if dry:
         if config_error:
             sys.stderr.write(f"memory-index: --settle --dry-run failed: {config_error}\n")
             return 1
-        return settle_dry(ops, pool_args)
-    if os.environ.get("MEMORY_SETTLE", "1") == "0":
+        return settle_dry(ops, pool_args, disabled)
+    if disabled:
         try:
             write_status(settle_now(), "disabled")
         except (OSError, SettleError) as e:
@@ -1590,7 +1596,7 @@ def record_health(ops, use_root=True):
         sys.stderr.write(f"memory-index: --settle: the health row could not be written: {e}\n")
 
 
-def settle_dry(ops, pool_args):
+def settle_dry(ops, pool_args, disabled):
     """Print the plan from the configured checkout as it stands: no index,
     journal, status or cache is written or read for writing, and what an
     apply run would refuse there is printed too."""
@@ -1610,7 +1616,7 @@ def settle_dry(ops, pool_args):
       f"{out.strip() if rc == 0 else 'a detached HEAD'} as it stands; nothing written. "
       "Local mode never fetches, adds a remote or pushes\n")
     w(f"box {socket.gethostname()}, host key {ctx.host}, now {iso(ctx.now)}, floor {SETTLE_FLOOR // 3600} h"
-      f"{', MEMORY_SETTLE=0 (an apply run would do nothing)' if os.environ.get('MEMORY_SETTLE') == '0' else ''}\n")
+      f"{', MEMORY_SETTLE=0 (an apply run would do nothing)' if disabled else ''}\n")
     print_plan(ctx, reports)
     moves = sum(len(r["moves"]) for r in reports.values())
     kept = sum(len(r["protected_overflow"]) for r in reports.values())

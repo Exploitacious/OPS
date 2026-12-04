@@ -229,7 +229,9 @@ run_deploy_fn() {
       echo "systemctl $*" >> "$T/dcalls"
       case "$*" in
         *show-environment*) [ "${SYSTEMD_USER:-1}" = 1 ]; return $? ;;
-        *NeedDaemonReload*) cat "$T/dneed" 2>/dev/null || echo no ;;
+        *NeedDaemonReload*)
+          [ "${SYSTEMD_T3_QUERY_FAIL:-0}" = 0 ] || return 1
+          cat "$T/dneed" 2>/dev/null || echo no ;;
         *is-enabled*) return 1 ;;
       esac
     }
@@ -286,6 +288,13 @@ else
     ok "re-copies a drifted unit but skips the reload while t3code.service awaits one"
   else bad "reload guard" "$(tr '\n' ' ' < "$T/dout") :: $(tr '\n' ' ' < "$T/dcalls")"; fi
   rm -f "$T/dneed"
+
+  # A failed property read cannot rule out a pending T3 version switch.
+  echo "# drift" >> "$UD/memory-settle.timer"; : > "$T/dcalls"; SYSTEMD_T3_QUERY_FAIL=1 run_deploy_fn
+  if cmp -s "$SRC/memory-settle.timer" "$UD/memory-settle.timer" && ! grep -q 'systemctl --user daemon-reload' "$T/dcalls" \
+     && grep -q '^WARN Could not check whether t3code.service needs a daemon-reload' "$T/dout" && no_enable; then
+    ok "a failed T3 property read defers the reload and keeps the updated unit"
+  else bad "failed T3 property read" "$(tr '\n' ' ' < "$T/dout") :: $(tr '\n' ' ' < "$T/dcalls")"; fi
 
   # A symlinked unit is the owner's (systemctl link): never written through or replaced.
   ln -sf "$T/nowhere.service" "$UD/memory-settle.service"

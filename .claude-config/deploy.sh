@@ -827,8 +827,10 @@ keep_memory_settle_units() {
     msg_warn "No systemd user manager here; run systemctl --user daemon-reload once there is one"
     return 0
   fi
-  need="$(systemctl --user show -p NeedDaemonReload --value t3code.service 2>/dev/null || true)"
-  if [[ "$need" == yes ]]; then
+  # A failed or incomplete property read cannot clear a pending T3 version switch.
+  if ! need="$(systemctl --user show -p NeedDaemonReload --value t3code.service 2>/dev/null)" || [[ "$need" != yes && "$need" != no ]]; then
+    msg_warn "Could not check whether t3code.service needs a daemon-reload. Run systemctl --user daemon-reload when T3 may switch versions."
+  elif [[ "$need" == yes ]]; then
     msg_warn "t3code.service changed on disk and awaits a daemon-reload; not reloading. Run systemctl --user daemon-reload when T3 may switch versions."
   elif systemctl --user daemon-reload; then
     msg_ok "systemd user manager reloaded"
