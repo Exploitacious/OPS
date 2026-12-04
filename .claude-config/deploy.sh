@@ -23,6 +23,8 @@
 #      `origin` remote commits locally and still runs the other stages)
 #   9. Check for the caveman + ponytail Claude Code plugins (report and offer, never remove)
 #  10. Seed the trust anchor
+#  11. Keep the nightly memory settle's units current where a rollout installed
+#      them (never installs, enables or starts them; opt-in by presence)
 #
 # Flags:
 #   --no-system   skip every step that writes outside $HOME (the root rc
@@ -48,7 +50,7 @@ NO_SYSTEM="${OPS_DEPLOY_NO_SYSTEM:-0}"
 for arg in "$@"; do
   case "$arg" in
     --no-system) NO_SYSTEM=1 ;;
-    -h|--help) sed -n '2,43p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help) sed -n '2,45p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "deploy.sh: unknown argument: $arg (try --help)" >&2; exit 2 ;;
   esac
 done
@@ -790,6 +792,53 @@ else
   msg_bad "Trust anchor could not be seeded in ${jf}; existing state was preserved."
   DEPLOY_FAILED="$DEPLOY_FAILED trust-anchor"
 fi
+
+# --- Nightly memory settle: keep an installed copy current (opt-in by presence) ---
+# The settle (memory-index --settle) archives what each memory pool's digest cannot
+# describe, committing in this checkout in local mode. A box runs it only after its
+# named rollout installs the two units and the local-mode drop-in, writes
+# ~/.config/ops/memory-settle.env and enables the timer (.claude-config/bin/README.md,
+# "Team box install (local mode)"). Deploy only brings files that are already
+# installed current, so a pull never starts the settle on a box by itself: it never
+# installs a first copy, never creates the env file, never enables or starts
+# anything, and runs no daemon-reload while t3code.service awaits one (the same
+# guard the rollout uses: a reload then arms T3's pending version switch).
+keep_memory_settle_units() {
+  local src="${CONFIG_DIR}/systemd" dest="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user" rel changed=0 present=0 need
+  for rel in memory-settle.service memory-settle.timer memory-settle.service.d/local-mode.conf; do
+    [[ -f "$dest/$rel" && ! -L "$dest/$rel" ]] || continue
+    present=1
+    if [[ ! -f "$src/$rel" ]]; then
+      msg_bad "Tracked unit missing: $src/$rel"; DEPLOY_FAILED="$DEPLOY_FAILED memory-settle"; continue
+    fi
+    cmp -s "$src/$rel" "$dest/$rel" && continue
+    if install -m 644 "$src/$rel" "$dest/$rel"; then msg_ok "Updated $rel"; changed=1
+    else msg_bad "Could not update $dest/$rel"; DEPLOY_FAILED="$DEPLOY_FAILED memory-settle"; fi
+  done
+  if [[ "$present" == 0 ]]; then
+    msg_ok "Nightly memory settle not installed on this box (opt-in; nothing to keep current)"
+    return 0
+  fi
+  if [[ "$changed" == 0 ]]; then
+    msg_ok "memory-settle units already current"
+    return 0
+  fi
+  if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment >/dev/null 2>&1; then
+    msg_warn "No systemd user manager here; run systemctl --user daemon-reload once there is one"
+    return 0
+  fi
+  need="$(systemctl --user show -p NeedDaemonReload --value t3code.service 2>/dev/null || true)"
+  if [[ "$need" == yes ]]; then
+    msg_warn "t3code.service changed on disk and awaits a daemon-reload; not reloading. Run systemctl --user daemon-reload when T3 may switch versions."
+  elif systemctl --user daemon-reload; then
+    msg_ok "systemd user manager reloaded"
+  else
+    msg_warn "daemon-reload failed; run: systemctl --user daemon-reload"
+  fi
+}
+echo ""
+c_yel "Checking the nightly memory settle units..."
+keep_memory_settle_units
 
 # --- T3 Code hosts: the headless browser (pointer only) ---
 # T3 Code's headless browser needs a one-time `sudo <t3 binary> browser setup`

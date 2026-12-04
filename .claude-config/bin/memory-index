@@ -55,13 +55,23 @@
 #   memory-index --hint [--cwd DIR] [--ops DIR]
 #                                 # UserPromptSubmit hook JSON on stdin; print at most
 #                                 # three "Relevant memory:" lines for a strong match
-#   memory-index --find [--cwd DIR] [--ops DIR] [--limit N] <words...>
-#                                 # the same scorer by hand: top matches with scores
+#   memory-index --find [--cwd DIR] [--ops DIR] [--pool DIR] [--limit N]
+#                       [--json] [--exclude PATH]... <words...>
+#                                 # one search over this pool, the root pool, both
+#                                 # archives and the CONTEXT/projects lessons
+#                                 # paragraphs (see "--find" below)
 #   memory-index --digest-fit <DIR>...
 #                                 # per pool: entries, described, by name only, not shown
+#   memory-index --digest-fit --cwd DIR [--ops DIR]
+#                                 # the same counts per source of the real combined digest
 #   memory-index --pool-for [--cwd DIR] [--ops DIR]
 #                                 # print the existing pool the digest uses for DIR;
 #                                 # exit 4 when there is none; creates nothing
+#   memory-index --settle [--dry-run] [<pool dir>...]
+#                                 # the nightly mover (see "Settle" below)
+#   memory-index --restore <name> [--pool <pool>] [--dry-run]
+#                                 # move an archived entry back to its live pool
+#   memory-index --health         # append one row to $STATE/memory-health.tsv
 #   memory-index -h | --help
 #
 # Exit codes:
@@ -71,16 +81,18 @@
 #      name:, or no frontmatter). The index is still emitted/written for the
 #      files that are fine; the offenders are reported on stderr. Lets a
 #      caller detect "backfill needed" without losing good lines.
+#   The 60-entry pool cap and its warning are gone (2026-12-04, with the
+#   nightly settle): the warning reached nobody (the hook discards stderr)
+#   and a pool at 60 already overflowed the digest. Where the settle runs it
+#   keeps each pool inside its digest; elsewhere the digest footer names the
+#   overflow.
 #   --digest always exits 0: it prints the digest or its one-line failure
-#   notice. --digest-fit exits 1 when a pool could not be measured.
+#   notice. --digest-fit exits 1 when a pool could not be measured. --find
+#   exits 0 with no rows for no match and non-zero when the search failed.
 #   --pool-for exits 0 with the pool on stdout, 4 when the directory has no
-#   pool, 1 for an unknown argument or an unusable host key file.
-#
-# A pool of more than POOL_CAP (60) entries is a WARN on stderr and nothing
-# else: the index is still written, the exit status does not change, and no
-# entry is ever removed. The digest can describe only about 40 entries in its
-# budget, so a larger pool loses descriptions at the tail; the warning names the
-# fix (prune the pool) and leaves the decision with the pool's owner.
+#   pool, 1 when the host key file is unusable.
+#   --settle and --restore: 0 for ok, noop and disabled, 1 for a failed run,
+#   2 for bad arguments, 75 when another mover holds the lock.
 #
 # Digest mode. hooks/memory-digest.sh prints this digest at SessionStart when
 # Claude Code's native auto-memory is off (the Stage-1 settings turn it off), so
@@ -97,6 +109,12 @@
 # thread rooted in a project repo never saw the root pool, which contradicts the
 # core's routing of generic gotchas there. Budget and order are documented at
 # DIGEST_CAP and digest_order below.
+#
+# The archive (2026-11-15). Each pool may hold <pool>/_archive/: entries the
+# nightly settle moved out byte-identically, same file format, indexed by
+# no index of its own (nothing reads one). Every reader here lists only <pool>/*.md files,
+# so the digest, the pool counts, --digest-fit and the live MEMORY.md never
+# see an archived entry; --find and --hint do (see their sections).
 
 import collections
 import json
@@ -111,11 +129,17 @@ import tempfile
 import time
 
 USAGE = ("usage: memory-index [--check] <DIR> | --digest [--cwd DIR] [--ops DIR] | "
-         "--hint [--cwd DIR] [--ops DIR] | --find [--cwd DIR] [--ops DIR] [--limit N] <words...> | "
-         "--pool-for [--cwd DIR] [--ops DIR]")
+         "--hint [--cwd DIR] [--ops DIR] | --find [--cwd DIR] [--ops DIR] [--pool DIR] "
+         "[--limit N] [--json] [--exclude PATH]... <words...> | --digest-fit <DIR>... | "
+         "--digest-fit --cwd DIR [--ops DIR] | --pool-for [--cwd DIR] [--ops DIR] | "
+         "--settle [--dry-run] [<pool dir>...] | "
+         "--restore <name> [--pool <pool>] [--dry-run] | --health")
 
 # The index line separator (see the header): an em dash between spaces.
 INDEX_SEP = " \u2014 "
+
+# The archive directory inside a pool (see the header).
+ARCHIVE_DIR = "_archive"
 
 # Fixed type precedence for grouping. Anything not listed sorts after these
 # (alphabetically by type), and type-less files sort dead last.
@@ -551,11 +575,17 @@ def find_pool(root, cfg, store, host):
     return (os.path.realpath(found[0]) if found else None), expected
 
 
-def load_pool(pool, src):
+def load_pool(pool, src, archived=False, mtime_from=None):
     """(entries, not_read). Entries are unsorted, each tagged with src ("this"
     for the directory's own pool, "root" for the OPS root pool);
     build_digest orders them across both pools. not_read counts the files past
-    DIGEST_MAX_FILES. Raises DigestError when the pool cannot be listed."""
+    DIGEST_MAX_FILES. Raises DigestError when the pool cannot be listed.
+    Only <pool>/*.md files are entries: the _archive/ directory is not one, so
+    the digest and every count leave archived entries out. archived marks the
+    entries of an archive directory (pool is then <pool>/_archive) for
+    --find and --hint. mtime_from names another copy of the same pool whose
+    file times stand in for these files' own: the settle reads a private
+    clone, whose checkout times are not the ones the session digest sees."""
     try:
         names = sorted(f for f in os.listdir(pool) if f.endswith(".md") and f != "MEMORY.md")
     except OSError as e:
@@ -569,15 +599,103 @@ def load_pool(pool, src):
             continue
         if not os.path.isfile(path):
             continue
+        mtime = st.st_mtime
+        if mtime_from:
+            try:
+                mtime = os.stat(os.path.join(mtime_from, fn)).st_mtime
+            except OSError:
+                pass  # no authoritative copy: this file's own time, as the digest would
         fm = parse_frontmatter(path, limit=FM_READ, errors="replace")
         entries.append({
             "stem": _CTRL.sub("?", fn[:-3]),
             "desc": clean(fm["description"]),
             "type": (fm["type"] or "").strip().lower(),
-            "when": recency(fm["modified"], st.st_mtime),
+            "when": recency(fm["modified"], mtime),
             "pinned": bool(fm["pinned"]),
             "src": src,
+            "arch": archived,
+            "path": path,
+            "fn": fn,
+            "modified": fm["modified"],
         })
+    return entries, max(0, len(names) - DIGEST_MAX_FILES)
+
+
+def load_archive(pool, src):
+    """(entries, not_read) of <pool>/_archive/, tagged archived; none when the
+    pool has no archive yet. An archive that exists but cannot be listed
+    raises, like a pool: a search that silently skipped it would look like no
+    match. The same DIGEST_MAX_FILES bound applies (about ten months of
+    arrivals at 2026-11's rate); callers report not_read, never drop it
+    silently."""
+    adir = os.path.join(pool, ARCHIVE_DIR)
+    if not os.path.lexists(adir):
+        return [], 0
+    if not os.path.isdir(adir):
+        raise DigestError(f"{adir} is not a directory")
+    try:
+        names = sorted(f for f in os.listdir(adir) if f.endswith(".md") and f != "MEMORY.md")
+    except OSError as e:
+        raise DigestError(f"cannot list {adir}: {e.strerror or e}") from None
+    # The archive only grows (about seven entries a day), and the hint reads it
+    # on every prompt, so each file's parsed frontmatter is kept in a cache
+    # beside the lessons cache and reused while the file's size and mtime are
+    # unchanged, with its name and description words; a stat costs a fraction
+    # of an open, a parse and a tokenize. Measured 2026-11-15 on a busy host:
+    # 600 archived entries added about 100 ms to the hint without it.
+    cpath = os.path.join(os.path.dirname(lessons_state_dir()), "memory-archive-index",
+                         claude_key(os.path.realpath(adir))[-200:] + ".json")
+    cache = {}
+    try:
+        with open(cpath, "r", encoding="utf-8") as fh:
+            c = json.load(fh)
+        if isinstance(c, dict) and c.get("v") == 1 and c.get("dir") == os.path.realpath(adir) \
+                and isinstance(c.get("files"), dict):
+            cache = c["files"]
+    except (OSError, ValueError):
+        cache = {}
+    fresh, changed, entries = {}, False, []
+    for fn in names[:DIGEST_MAX_FILES]:
+        path = os.path.join(adir, fn)
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        row = cache.get(fn)
+        if not (isinstance(row, list) and len(row) == 8 and row[0] == st.st_size and row[1] == st.st_mtime_ns
+                and isinstance(row[2], str) and isinstance(row[3], str) and isinstance(row[5], bool)
+                and (row[4] is None or isinstance(row[4], str))
+                and isinstance(row[6], list) and isinstance(row[7], list)):
+            fm = parse_frontmatter(path, limit=FM_READ, errors="replace")
+            desc = clean(fm["description"])
+            row = [st.st_size, st.st_mtime_ns, desc, (fm["type"] or "").strip().lower(), fm["modified"],
+                   bool(fm["pinned"]), sorted(set(tokens(_CTRL.sub("?", fn[:-3])))), sorted(set(tokens(desc)))]
+            changed = True
+        fresh[fn] = row
+        entries.append({
+            "stem": _CTRL.sub("?", fn[:-3]), "desc": row[2], "type": row[3],
+            "when": recency(row[4], st.st_mtime), "pinned": row[5], "src": src,
+            "arch": True, "path": path, "fn": fn, "modified": row[4],
+            "ntoks": set(row[6]), "dtoks": set(row[7]),
+        })
+    if changed or len(fresh) != len(cache):
+        try:
+            os.makedirs(os.path.dirname(cpath), mode=0o700, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".archive.", dir=os.path.dirname(cpath))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump({"v": 1, "dir": os.path.realpath(adir), "files": fresh}, fh)
+                os.replace(tmp, cpath)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        except OSError:
+            pass  # a speed-up only: the entries above were read from the files themselves
     return entries, max(0, len(names) - DIGEST_MAX_FILES)
 
 
@@ -676,10 +794,6 @@ def cwd_tokens(root):
 # entries, then feedback entries; a pinned entry past PIN_MAX is demoted to the
 # head of this tier, so no ruling drops silently. Tier 2 is everything else.
 PIN_MAX = 20
-# A pool holds at most this many entries: past it the digest cannot describe what
-# the pool holds. main() warns above it and changes nothing else (the index is
-# still written, the exit status stays 0 or 2, no entry is removed).
-POOL_CAP = 60
 # Characters held back for the by-name-only tail when descriptions do not all
 # fit, so that a long run of described entries cannot squeeze the tail to
 # nothing. About 35 names.
@@ -879,32 +993,57 @@ def build_digest(cwd, ops, pool_dir=None, root_dir=None):
     DIGEST_CAP, and per pool (pool, total, described, named, not shown), this
     directory's pool first. Raises DigestError (or anything unexpected)
     instead of returning a part."""
+    text, fit, _order, _k, _j, _s = digest_core(cwd, ops, pool_dir, root_dir)
+    return text, fit
+
+
+def root_cross(entries):
+    """The root pool's entries another directory's digest and hint see. The
+    root pool's project entries are OPS workstream state, so they stay out
+    of another project's digest; a pinned one is a ruling and stays."""
+    return [e for e in entries if e["type"] != "project" or e["pinned"]]
+
+
+def digest_core(cwd, ops, pool_dir=None, root_dir=None, loaded=None, show=None):
+    """build_digest's work, also returning the truncation order and its (k, j)
+    cut points, which the settle needs to see which own entries are described.
+    loaded = (this pool's entries, their not-read count, the root pool's
+    entries, theirs) replaces the pool reads, so the settle can measure the
+    digest a pool would give after a planned move without moving anything.
+    show = (pool path, root pool path) as the session sees them, when the
+    entries were read from another copy of the pools: the
+    header prints these, so its length, and with it the fit, is the session's."""
     pool, expected, rpool, rexpected, at_root, root, indexer = resolve_pools(
         cwd, ops, pool_dir, root_dir)
 
-    a_entries, a_over = load_pool(pool, "this") if pool else ([], 0)
     b_entries, b_total, b_over = [], 0, 0
-    if rpool and not at_root:
-        b_all, b_over = load_pool(rpool, "root")
-        b_total = len(b_all)
-        # The root pool's project entries are workstream state of the OPS copy
-        # itself, so they stay out of another project's digest; a pinned one is a
-        # ruling and stays.
-        b_entries = [e for e in b_all if e["type"] != "project" or e["pinned"]]
+    if loaded is None:
+        a_entries, a_over = load_pool(pool, "this") if pool else ([], 0)
+        if rpool and not at_root:
+            b_all, b_over = load_pool(rpool, "root")
+            b_total = len(b_all)
+            b_entries = root_cross(b_all)
+    else:
+        a_entries, a_over = list(loaded[0]), loaded[1]
+        if rpool and not at_root:
+            b_all, b_over = list(loaded[2]), loaded[3]
+            b_total = len(b_all)
+            b_entries = root_cross(b_all)
+    pool_shown, rpool_shown = show if show else (pool, rpool)
 
     head = [("OPS memory digest: the harness prints these pools' entries "
              "(descriptions first, names past the budget).")]
     if pool and a_entries:
-        head.append(f"Pool for this directory: {pool} ({len(a_entries) + a_over} entries; "
+        head.append(f"Pool for this directory: {pool_shown} ({len(a_entries) + a_over} entries; "
                     f"{index_note(pool)}). An entry is <pool>/<name>.md; read it before acting on it.")
     else:
-        where = f"{pool} is empty" if pool else expected
+        where = f"{pool_shown} is empty" if pool else expected
         head.append(f"No memory pool for this directory ({where}); do not create one. "
                     "Project lessons go to CONTEXT/projects/<project>-lessons.md, "
                     "generic gotchas to the OPS root pool.")
     if b_entries:
         head.append(f"OPS root pool, cross-project entries ({len(b_entries)} of "
-                    f"{b_total + b_over}; type project left out; [root] marks its lines): {rpool}")
+                    f"{b_total + b_over}; type project left out; [root] marks its lines): {rpool_shown}")
     head.append("Write: route first (core.md Memory). A pool entry is one fact per file "
                 "with frontmatter name, description (its line here), metadata.type (user, "
                 "feedback, project or reference) and metadata.modified (ISO time); "
@@ -920,18 +1059,22 @@ def build_digest(cwd, ops, pool_dir=None, root_dir=None):
 
     sections = []  # (label, pool, entries, overflow)
     if a_entries or a_over:
-        sections.append(("this pool", pool, a_entries, a_over))
+        sections.append(("this pool", pool_shown, a_entries, a_over))
     if b_entries or b_over:
-        sections.append(("root pool", rpool, b_entries, b_over))
+        sections.append(("root pool", rpool_shown, b_entries, b_over))
     order = order_entries(a_entries + b_entries, cwd_tokens(root))
     mark_root = not at_root
 
     def footer(rows):  # rows: (label, by name only, not shown, pool)
         bits = [f"{label} {named} by name only, {gone} not shown" for label, named, gone, _p in rows]
         idx = [f"{p}/MEMORY.md" for _l, _n, _g, p in rows]
+        # The settle is opt-in per box, so the footer names both cases: where it
+        # runs it archives the overflow each night; elsewhere the owner prunes.
         return (f"Over the {DIGEST_CAP:,}-character digest budget: {'; '.join(bits)}. "
                 f"Full index: {', '.join(idx)}. Find an entry not shown: {indexer} --find "
-                "<words>. Prune at closeout so entries keep their descriptions.")
+                "<words>. It also searches each pool's _archive/ and the CONTEXT/projects "
+                "lessons. Where the nightly settle runs it archives what this digest cannot "
+                "describe; elsewhere prune the pool when you choose.")
 
     over_any = any(o for _l, _p, _e, o in sections)
     k = j = len(order)
@@ -941,7 +1084,7 @@ def build_digest(cwd, ops, pool_dir=None, root_dir=None):
         k, j = fit_order(order, room, mark_root)
     blocks = render(order, k, j, mark_root)
 
-    rows, fit = [], []
+    rows, fit, srcs = [], [], []
     for label, p, entries, over in sections:
         src = "this" if label == "this pool" else "root"
         d = sum(1 for e in order[:k] if e["src"] == src)
@@ -949,6 +1092,7 @@ def build_digest(cwd, ops, pool_dir=None, root_dir=None):
         gone = sum(1 for e in order[j:] if e["src"] == src) + over
         rows.append((label, named, gone, p))
         fit.append((p, len(entries) + over, d, named, gone))
+        srcs.append(src)
     parts = [head_text]
     for b in blocks:
         parts += ["", "\n".join(b)]
@@ -957,7 +1101,7 @@ def build_digest(cwd, ops, pool_dir=None, root_dir=None):
     text = "\n".join(parts)
     if u16(text) > DIGEST_CAP:
         raise DigestError(f"assembled block is {u16(text)} characters, over {DIGEST_CAP}")
-    return text, fit
+    return text, fit, order, k, j, srcs
 
 
 def digest_main(cwd, ops):
@@ -985,9 +1129,10 @@ def pool_for_main(cwd, ops):
     MEMORY_INDEX_DIR hook, then resolve_pools: the repository's main checkout,
     so a worktree shares its pool, the profile's projects/<key>/memory and the
     host key), so a caller that rebuilds the index rebuilds the pool the digest
-    reads. Why it exists: session-end rebuilds this directory's index, and a
-    second copy of the lookup would drift from the digest's. Creates nothing.
-    Exit 4, not 2 or 3: 2 already means entries need backfill."""
+    reads. Why it exists (2026-11-17): session-end rebuilds this directory's
+    index, and a second copy of the lookup would drift from the digest's.
+    Creates nothing. Exit 4, not 2 or 3: 2 is backfill and 3 was the retired
+    pool cap."""
     ops = resolve_ops(ops)
     cwd = cwd or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
     try:
@@ -1023,6 +1168,25 @@ def digest_fit_main(pools):
             line = f"{p}\terror\t{clean(f'{type(e).__name__}: {e}')}"
         sys.stdout.write(line + "\n")
     return rc
+
+
+def digest_fit_cwd_main(cwd, ops):
+    """The counts of the digest a session in cwd really gets: this directory's
+    pool beside the root pool's cross-project section, one row per source,
+    "<this|root>\t<pool>\t<entries>\t<described>\t<by name only>\t<not shown>".
+    The standalone form above measures a pool alone (no root section) and
+    keeps its row shape for verify-ops. Exit 1, with one "error" row, when
+    the digest cannot be built."""
+    ops = resolve_ops(ops)
+    try:
+        _text, fit, _o, _k, _j, srcs = digest_core(cwd, ops, os.environ.get("MEMORY_INDEX_DIR"),
+                                                   os.environ.get("MEMORY_DIGEST_ROOT_DIR"))
+    except Exception as e:  # noqa: BLE001 - one error row, exit 1
+        sys.stdout.write(f"{cwd}\terror\t{clean(f'{type(e).__name__}: {e}')}\n")
+        return 1
+    for label, (p, total, described, named, gone) in zip(srcs, fit):
+        sys.stdout.write(f"{label}\t{p}\t{total}\t{described}\t{named}\t{gone}\n")
+    return 0
 
 
 # --- memory hint (UserPromptSubmit) and --find --------------------------------
@@ -1121,6 +1285,15 @@ def score_prompt(ptoks, cands):
     live = {t for t in set(ptoks) if 0 < df[t] <= limit}
     norm = math.log(1.0 + n)
     idf = {t: math.log(1.0 + n / df[t]) / norm for t in live}
+    # A lessons paragraph longer than the average one is scored down by
+    # 1 + 0.5 * log2(its words / the average): a long bulleted section matches
+    # many words of a long query by chance. Measured on the four dupes.md
+    # cases (2026-11-15): without it the break-glass correction ranked 5th
+    # behind three long procedure lists; with it each prior paragraph ranks
+    # first or second. Entries (pools, archives) are never scaled, so the
+    # hint, which reads no lessons, scores as it was calibrated.
+    lens = [len(e["ntoks"] | e["dtoks"]) for e in cands if e["src"] == "lessons"]
+    avg = (sum(lens) / len(lens)) if lens else 0.0
     rows = []
     for e in cands:
         in_name = live & e["ntoks"]
@@ -1130,6 +1303,10 @@ def score_prompt(ptoks, cands):
         sc = sum(idf[t] * (2.0 if t in in_name else 1.0) for t in matched)
         if e["pinned"]:
             sc *= 1.2
+        if e["src"] == "lessons" and avg:
+            size = len(e["ntoks"] | e["dtoks"])
+            if size > avg:
+                sc /= 1.0 + 0.5 * math.log2(size / avg)
         rows.append((sc, e, matched, in_name))
     rows.sort(key=lambda r: r[1]["stem"])
     rows.sort(key=lambda r: r[1]["when"], reverse=True)
@@ -1146,17 +1323,53 @@ def strong_matches(rows):
     return [r for r in ok if r[0] >= HINT_REL * ok[0][0]][:HINT_MAX]
 
 
-def candidates(cwd, ops):
+def candidates(cwd, ops, pool_dir=None, skipped=None):
     """This directory's pool and the root pool's cross-project entries, as
-    the digest reads them, tagged by pool. A missing pool contributes nothing."""
+    the digest reads them, tagged by pool, plus both pools' archives
+    (2026-11-15: an entry the settle archived must stay findable, or it is
+    written again). The root archive keeps the root pool's project
+    exclusion. A missing pool or archive contributes nothing. skipped, a
+    list, collects one note per archive past its read limit."""
     pool, _e, rpool, _re, at_root, _root, _ix = resolve_pools(
-        cwd, ops, os.environ.get("MEMORY_INDEX_DIR"), os.environ.get("MEMORY_DIGEST_ROOT_DIR"))
+        cwd, ops, pool_dir or os.environ.get("MEMORY_INDEX_DIR"),
+        os.environ.get("MEMORY_DIGEST_ROOT_DIR"))
+    return candidates_for(pool, rpool, at_root, skipped)
+
+
+def candidates_for(pool, rpool, at_root, skipped=None):
+    """candidates() for pools already resolved (the settle's duplicate count
+    scores entries of its clone with exactly this set)."""
     cands = []
-    if pool:
-        cands += load_pool(pool, "this")[0]
-    if rpool and not at_root:
-        cands += [e for e in load_pool(rpool, "root")[0] if e["type"] != "project" or e["pinned"]]
+    for p, src, keep in ((pool, "this", lambda es: es),
+                         (None if at_root else rpool, "root", root_cross)):
+        if not p:
+            continue
+        cands += keep(load_pool(p, src)[0])
+        arch, over = load_archive(p, src)
+        cands += keep(arch)
+        if over and skipped is not None:
+            skipped.append(f"{over} archived entries in {os.path.join(p, ARCHIVE_DIR)} "
+                           f"past the {DIGEST_MAX_FILES}-file read limit were not searched")
     return cands
+
+
+def display_ref(e):
+    """What a search row or a hint names an entry by. A live entry of this
+    directory's pool or the root pool keeps its name, as the digest prints it.
+    An archived entry and a lessons paragraph carry their path (a paragraph
+    with :line), so an archived name never reads as a live entry and two
+    pools' archives holding one name stay apart."""
+    if e["src"] == "lessons":
+        return f"{e['path']}:{e['line']}"
+    if e.get("arch"):
+        return os.path.realpath(e["path"])
+    return e["stem"]
+
+
+def source_of(e):
+    if e["src"] == "lessons":
+        return "lessons"
+    return "archive" if e.get("arch") else e["src"]
 
 
 def hint_log(msg):
@@ -1171,6 +1384,17 @@ def hint_log(msg):
             fh.write(time.strftime("%Y-%m-%dT%H:%M:%S%z") + "\t" + clean(msg)[:300] + "\n")
     except OSError:
         pass
+
+
+def hint_line(e):
+    """"Relevant memory: <ref>: <description>", at most HINT_LINE_CAP units.
+    Only the description is shortened: a cut reference (an archive path) is no
+    use to the reader, so a reference longer than the cap prints whole."""
+    head = f"Relevant memory: {display_ref(e)}"
+    if not e["desc"]:
+        return head
+    room = HINT_LINE_CAP - u16(head) - 2
+    return f"{head}: {cut_u16(e['desc'], max(room, 12))}"
 
 
 def hint_main(cwd, ops):
@@ -1191,12 +1415,15 @@ def hint_main(cwd, ops):
             return 0
         ops = resolve_ops(ops)
         cwd = cwd or os.environ.get("CLAUDE_PROJECT_DIR") or payload.get("cwd") or os.getcwd()
-        picks = strong_matches(score_prompt(ptoks, candidates(cwd, ops)))
+        skipped = []
+        # Lessons paragraphs stay out of the hint: its bar (HINT_MIN_SCORE) was
+        # set on pool entries alone, and thousands of paragraphs would move
+        # every idf weight (settle plan, part 1). --find reads them.
+        picks = strong_matches(score_prompt(ptoks, candidates(cwd, ops, skipped=skipped)))
+        for note in skipped:
+            hint_log(note)
         if picks:
-            lines = []
-            for _sc, e, _m, _n in picks:
-                s = f"Relevant memory: {e['stem']}: {e['desc']}" if e["desc"] else f"Relevant memory: {e['stem']}"
-                lines.append(cut_u16(s, HINT_LINE_CAP))
+            lines = [hint_line(e) for _sc, e, _m, _n in picks]
             sys.stdout.buffer.write(("\n".join(lines) + "\n").encode("utf-8", "replace"))
             sys.stdout.flush()
     except Exception as e:  # noqa: BLE001 - a hint must never fail a prompt; log and print nothing
@@ -1204,26 +1431,429 @@ def hint_main(cwd, ops):
     return 0
 
 
-def find_main(cwd, ops, words, limit):
-    """The scorer by hand: `--find <words>` prints the best-matching entries of
-    this directory's pool and the root pool, "score<TAB>pool<TAB>name<TAB>
-    description", best first, with no strong-match bar (one shared word is
-    enough). The way to find an entry the digest did not describe."""
+# --- lessons paragraphs (--find) -----------------------------------------------
+#
+# Where a prune sends a lesson, CONTEXT/projects/<project>-lessons.md and
+# similar files, nothing used to reach it: of the 21 newest root entries on
+# one long-lived box, 4 repeated a lesson already in those files and --find
+# found none.
+# So --find also scores the lessons files, one document per paragraph, not per
+# heading (a review found a correction 150 lines below its section's first
+# line, so a heading index would land on the recipe it corrects). A paragraph is a run of non-blank lines; a fenced code block is
+# part of its paragraph and its "#" lines are not headings. Each paragraph
+# carries the words of the heading it sits under as its "name" (doubled, like
+# an entry's name); its ref is path:line of its first line, so a hit lands on
+# the paragraph itself. Only the top level of CONTEXT/projects is read (the
+# archive/ history files are not, as the plan scoped it).
+LESSONS_DIR = os.path.join("CONTEXT", "projects")
+LESSONS_TEXT_CAP = 200
+LESSONS_CACHE_VERSION = 2
+_HEADING = re.compile(r"^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+def lessons_paragraphs(text):
+    """[(line, heading, body)] for one lessons file's text: line is the
+    1-based number of the paragraph's first body line, heading the text of
+    the heading above it ("" before any), body the paragraph's lines joined."""
+    out, heading, buf, start, fence = [], "", [], 0, None
+
+    def flush():
+        if buf:
+            out.append((start, heading, "\n".join(buf)))
+        buf.clear()
+
+    for n, line in enumerate(text.splitlines(), 1):
+        if fence:
+            buf.append(line)
+            m = _FENCE.match(line)
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence):
+                fence = None
+            continue
+        m = _FENCE.match(line)
+        if m:
+            if not buf:
+                start = n
+            buf.append(line)
+            fence = m.group(1)
+            continue
+        if not line.strip():
+            flush()
+            continue
+        h = _HEADING.match(line)
+        if h:
+            flush()
+            heading = h.group(2)
+            continue
+        if not buf:
+            start = n
+        buf.append(line)
+    flush()
+    return out
+
+
+def lessons_state_dir():
+    return os.path.join(os.environ.get("OPS_STATE_DIR")
+                        or os.path.join(os.path.expanduser("~"), ".local", "state", "ops"),
+                        "memory-lessons-index")
+
+
+def _lessons_cache_path(path):
+    return os.path.join(lessons_state_dir(), claude_key(path)[-200:] + ".json")
+
+
+def _lessons_cache_read(path, st):
+    """The cached paragraphs of path, or None when the cache is missing, from
+    another size or mtime, or malformed (then the file is parsed again)."""
+    try:
+        with open(_lessons_cache_path(path), "r", encoding="utf-8") as fh:
+            c = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not (isinstance(c, dict) and c.get("v") == LESSONS_CACHE_VERSION and c.get("path") == path
+            and c.get("size") == st.st_size and c.get("mtime_ns") == st.st_mtime_ns
+            and isinstance(c.get("paras"), list)):
+        return None
+    for p in c["paras"]:
+        if not (isinstance(p, list) and len(p) == 4 and isinstance(p[0], int)
+                and isinstance(p[1], list) and isinstance(p[2], list) and isinstance(p[3], str)):
+            return None
+    return c["paras"]
+
+
+def _lessons_cache_write(path, st, paras):
+    """Store one file's parsed paragraphs. The cache is only a speed-up (the
+    corpus measured about 3 MB, 0.4 s to tokenize on a busy host), so a
+    failure to write it costs the next search that time and nothing else;
+    the search result never depends on it."""
+    d = lessons_state_dir()
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".lessons.", dir=d)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"v": LESSONS_CACHE_VERSION, "path": path, "size": st.st_size,
+                           "mtime_ns": st.st_mtime_ns, "paras": paras}, fh)
+            os.replace(tmp, _lessons_cache_path(path))
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        pass  # a speed-up only (above); the next search parses the file again
+
+
+def load_lessons(ops):
+    """One document per lessons paragraph, shaped like a pool entry for
+    score_prompt. No CONTEXT/projects directory means no lessons (an OPS
+    checkout has none); one that cannot be listed, or a file that cannot be
+    read, raises: a search that skipped them would report "no match"."""
+    d = os.path.join(ops, LESSONS_DIR)
+    if not os.path.lexists(d):
+        return []
+    try:
+        names = sorted(f for f in os.listdir(d) if f.endswith(".md"))
+    except OSError as e:
+        raise DigestError(f"cannot list {d}: {e.strerror or e}") from None
+    docs = []
+    for fn in names:
+        path = os.path.realpath(os.path.join(d, fn))
+        try:
+            st = os.stat(path)
+        except OSError as e:
+            raise DigestError(f"cannot read {path}: {e.strerror or e}") from None
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        paras = _lessons_cache_read(path, st)
+        if paras is None:
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+            except OSError as e:
+                raise DigestError(f"cannot read {path}: {e.strerror or e}") from None
+            paras = []
+            for line, heading, body in lessons_paragraphs(text):
+                shown = clean(f"{heading}: {body}" if heading else body)
+                paras.append([line, sorted(set(tokens(heading))), sorted(set(tokens(body))),
+                              cut_u16(shown, LESSONS_TEXT_CAP)])
+            _lessons_cache_write(path, st, paras)
+        for line, htoks, btoks, shown in paras:
+            docs.append({"stem": f"{fn}:{line:07d}", "desc": shown, "type": "lessons",
+                         "when": (0, 0, 0, 0, 0, 0), "pinned": False, "src": "lessons",
+                         "arch": False, "path": path, "line": line,
+                         "ntoks": set(htoks), "dtoks": set(btoks)})
+    return docs
+
+
+def find_main(cwd, ops, words, limit, as_json=False, excludes=(), pool_dir=None):
+    """The scorer by hand: `--find <words>` scores this directory's pool, the
+    root pool, both pools' archives and the lessons paragraphs, and prints the
+    best matches with no strong-match bar (one shared word is enough), best
+    first: "score<TAB>source<TAB>ref<TAB>text", source one of this, root,
+    archive, lessons, ref the file's absolute path (a lessons paragraph adds
+    :line), score to one decimal. With --json, one JSON object per line:
+    score (unrounded), source, ref, path (canonical absolute path), line (a
+    number, or null for an entry), text and matched_words (the distinct
+    normalized words that matched). --exclude PATH drops that file before the
+    scoring and its word counts (a write-time duplicate check excludes the
+    entry it is checking; by path, since two pools may hold one name).
+    --pool DIR pins this directory's pool. No match prints nothing and exits
+    0; a search that could not read a pool, an archive or a lessons file
+    exits 1, never as an empty result."""
     ops = resolve_ops(ops)
     cwd = cwd or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
     try:
-        rows = score_prompt(tokens(" ".join(words)), candidates(cwd, ops))
+        skipped = []
+        cands = candidates(cwd, ops, pool_dir, skipped=skipped) + load_lessons(ops)
+        drop = {os.path.realpath(x) for x in excludes}
+        if drop:
+            cands = [e for e in cands if os.path.realpath(e["path"]) not in drop]
+        rows = score_prompt(tokens(" ".join(words)), cands)
     except Exception as e:  # noqa: BLE001 - report the failure, exit 1
         sys.stderr.write(f"memory-index: --find failed ({type(e).__name__}: {e})\n")
         return 1
-    for sc, e, _m, _n in rows[:limit]:
-        sys.stdout.write(f"{sc:.1f}\t{'root' if e['src'] == 'root' else 'this'}\t{e['stem']}\t{e['desc']}\n")
+    for note in skipped:
+        sys.stderr.write(f"memory-index: --find: {note}\n")
+    out = []
+    for sc, e, matched, _n in rows[:limit]:
+        path = os.path.realpath(e["path"])
+        line = e.get("line")
+        ref = f"{path}:{line}" if line else path
+        if as_json:
+            out.append(json.dumps({"score": sc, "source": source_of(e), "ref": ref, "path": path,
+                                   "line": line, "text": e["desc"],
+                                   "matched_words": sorted(matched)}, ensure_ascii=False))
+        else:
+            out.append(f"{sc:.1f}\t{source_of(e)}\t{tsv_field(ref)}\t{tsv_field(e['desc'])}")
+    if out:
+        sys.stdout.buffer.write(("\n".join(out) + "\n").encode("utf-8", "replace"))
     return 0
+
+
+def tsv_field(s):
+    """A display field with its separators escaped: a tab or newline in a path
+    or description must not split a row."""
+    return (s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")
+            .replace("\r", "\\r"))
+
+
+# --- the index writer, shared by write mode and the settle -------------------
+#
+# The settle's lock around the writer (2026-12-04, from the settle's review).
+# In local mode the nightly settle
+# rewrites a pool's MEMORY.md in the checkout sessions work in, and a
+# session's own regeneration (the SessionStart hook, `memory-index <pool>`)
+# could land between the settle's last check and its write and be
+# overwritten. Both are this code, so they serialize on the settle's own
+# lock ($STATE/memory-settle.lock, which the settle holds for its whole run):
+# the writer takes it when local mode is configured and the directory is in
+# that checkout's store. Held: it waits up to MEMORY_INDEX_SETTLE_WAIT seconds
+# (SETTLE_INDEX_WAIT) and then skips this regeneration with exit 0, since the
+# index is derived, the settle regenerates the pools it touched, the next
+# session start regenerates the rest, and a session start must never hang or
+# fail on the settle. With no local mode configured there is no settle on
+# this box (the template ships no other mode), so no lock is taken; the
+# settle's own writes go through this function while it already holds the
+# lock (a second flock on a new descriptor in the same process would wait on
+# itself). The writer takes
+# only this lock, never the checkout flock or git's index.lock, so it cannot
+# close a cycle with the settle (settle lock, then checkout flock, then
+# index.lock) or the team sync (checkout flock, then git).
+SETTLE_INDEX_WAIT = 5.0
+SETTLE_ENV_KEYS = ("MEMORY_SETTLE_MODE", "MEMORY_SETTLE_ROOT")
+_SETTLE_PLAIN = re.compile(r"^[ \t]*(MEMORY_SETTLE_MODE|MEMORY_SETTLE_ROOT)[ \t]*=[ \t]*"
+                           r"(?:\"([^\"\\$`']*)\"|'([^'\\$`\"]*)'|([^\"'\\$`]*?))[ \t]*$")
+
+
+class IndexBusy(Exception):
+    """The settle holds its lock for this pool's checkout; the write was skipped."""
+
+
+def settle_state_dir():
+    """The settle's state directory (its lock, status and journal)."""
+    return (os.environ.get("OPS_STATE_DIR")
+            or os.path.join(os.path.expanduser("~"), ".local", "state", "ops"))
+
+
+def settle_env_file():
+    return os.path.join(os.path.expanduser("~"), ".config", "ops", "memory-settle.env")
+
+
+def settle_env_values(path=None):
+    """{name: value} of MEMORY_SETTLE_MODE and MEMORY_SETTLE_ROOT in the
+    settle's env file, the last assignment winning; {} when there is no file
+    or it names neither. Raises ValueError, failing closed, when systemd and
+    this reader could read those names differently: an assignment with a
+    backslash, a "$" or backtick, a quote that does not wrap the whole value,
+    or any other form than NAME=value, and, once either name appears, any
+    line in the file that ends in a backslash (a continuation) or carries an
+    unbalanced quote (a value systemd would carry across lines). This is a
+    check, not a parser: plain single-line assignments are all it reads."""
+    path = path or settle_env_file()
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        return {}
+    except UnicodeError as e:
+        raise ValueError(f"{path} is not UTF-8 ({e})") from None
+    lines = text.splitlines()
+    live = [l for l in lines if l.strip() and l.lstrip()[0] not in "#;"]
+    ours = [l for l in live if any(k in l for k in SETTLE_ENV_KEYS)]
+    if not ours:
+        return {}
+    for l in lines:
+        if l.rstrip("\r").endswith("\\"):
+            raise ValueError(f"{path} has a line continued with a backslash; systemd and memory-index "
+                             "would read the settle's settings differently. Use plain NAME=value lines")
+    for l in live:
+        if l.count('"') % 2 or l.count("'") % 2:
+            raise ValueError(f"{path} has a line with an unbalanced quote ({l.strip()[:60]!r}); systemd "
+                             "could read it across lines. Use plain NAME=value lines")
+    vals = {}
+    for l in ours:
+        m = _SETTLE_PLAIN.match(l.rstrip("\r"))
+        if not m:
+            raise ValueError(f"{path}: {l.strip()[:80]!r} is not a plain NAME=value assignment the settle "
+                             "reads the same way systemd does (no backslash, $, backtick or partial quote)")
+        vals[m.group(1)] = next(g for g in m.groups()[1:] if g is not None)
+    return vals
+
+
+def settle_lock_for(directory):
+    """The settle lock file a write into directory must hold, or None: only
+    when the env file configures local mode and directory is in that
+    checkout's memory store. A session's environment cannot override the
+    settings the timer and other sessions use. An env file the settle would
+    refuse means no settle can run, so it asks for no lock."""
+    try:
+        filed = settle_env_values()
+    except (OSError, ValueError):
+        return None
+    root = filed.get("MEMORY_SETTLE_ROOT", "").strip()
+    if filed.get("MEMORY_SETTLE_MODE", "").strip() != "local" or not os.path.isabs(root):
+        return None
+    store = os.path.join(os.path.realpath(root), ".claude-memory")
+    d = os.path.realpath(directory)
+    if d != store and not d.startswith(store + os.sep):
+        return None
+    return os.path.join(settle_state_dir(), "memory-settle.lock")
+
+
+def take_settle_lock(path):
+    """The settle lock, open and flock-ed, or None after the bounded wait."""
+    import fcntl
+    try:
+        wait = float(os.environ.get("MEMORY_INDEX_SETTLE_WAIT", SETTLE_INDEX_WAIT))
+    except ValueError:
+        wait = SETTLE_INDEX_WAIT
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fh = open(path, "a+")
+    deadline = time.monotonic() + max(0.0, wait)
+    while True:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except BlockingIOError:
+            pass
+        if time.monotonic() >= deadline:
+            fh.close()
+            return None
+        time.sleep(0.1)
+
+
+def write_index(directory):
+    """Rewrite directory/MEMORY.md from its entries' frontmatter; (lines,
+    problems) as build_lines gives them.
+
+    Atomic write (WS-5 regen-race fix). Two SessionStart hooks from parallel
+    sessions sharing this memory dir (e.g. both launched from ~/OPS) can
+    regenerate MEMORY.md concurrently. A plain open(target, "w") truncates
+    first, so a reader, or the other writer, can observe a half-written or
+    empty index. Write a unique temp file in the SAME directory (so
+    os.replace stays on one filesystem and is atomic on POSIX), then replace
+    MEMORY.md with it: every observer sees either the old file or a complete
+    new one, never a torn one. The index is a pure function of the memory
+    files, so last-writer-wins is harmless: concurrent writers emit identical
+    bytes. In local mode it first takes the settle's lock (the section
+    header); raises IndexBusy, nothing written, when the settle holds it past
+    the wait."""
+    lockf = settle_lock_for(directory)
+    held = None
+    if lockf:
+        held = take_settle_lock(lockf)
+        if held is None:
+            raise IndexBusy(f"the nightly memory settle holds {lockf}")
+    try:
+        return _write_index_unlocked(directory)
+    finally:
+        if held is not None:
+            held.close()
+
+
+def _write_index_unlocked(directory):
+    lines, problems = build_lines(directory)
+    content = "\n".join(lines) + ("\n" if lines else "")
+    target = os.path.join(directory, "MEMORY.md")
+    fd, tmp = tempfile.mkstemp(prefix=".MEMORY.md.", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return lines, problems
+
+
+# --- the settle, restore and health commands -------------------------------------
+#
+# Their code is in memory_settle.py beside this file, loaded only for those
+# modes. Why not here: Python compiles a script on every run (no bytecode
+# cache for __main__), and this file runs on every prompt (--hint) and every
+# boot (--digest). Kept here, the mover's 1,300 lines tripled the compile time
+# (18 to 57 ms) and its imports added about 15 ms; measured 2026-11-15 on
+# T3-ALEX, the hint ran about 100 ms slower under load. The module is
+# executed with this file's names already in its namespace, so it uses
+# load_pool, digest_core and the rest unchanged; this file stays the one
+# entry point (memory-index --settle, --restore, --health).
+_SETTLE = None
+
+
+def settle_module():
+    global _SETTLE
+    if _SETTLE is None:
+        import types
+        from importlib.machinery import SourceFileLoader
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "memory_settle.py")
+        sys.dont_write_bytecode = True  # never a __pycache__ in the checkout
+        loader = SourceFileLoader("memory_settle", path)
+        mod = types.ModuleType("memory_settle")
+        mod.__file__ = path
+        mod.__dict__.update({k: v for k, v in globals().items() if not k.startswith("__")})
+        loader.exec_module(mod)
+        _SETTLE = mod
+    return _SETTLE
 
 
 def main(argv):
     check = False
     directory = None
+    if len(argv) > 2 and argv[1] == "--digest-fit" and argv[2] == "--cwd":
+        rest, opts = argv[2:], {"--cwd": None, "--ops": None}
+        while rest:
+            if rest[0] in opts and len(rest) > 1:
+                opts[rest[0]] = rest[1]
+                rest = rest[2:]
+            else:
+                sys.stderr.write(f"memory-index: unexpected digest-fit arg: {rest[0]}\n{USAGE}\n")
+                return 1
+        return digest_fit_cwd_main(opts["--cwd"], opts["--ops"])
     if len(argv) > 2 and argv[1] == "--digest-fit":
         return digest_fit_main(argv[2:])
     if len(argv) > 1 and argv[1] == "--pool-for":
@@ -1236,14 +1866,38 @@ def main(argv):
                 sys.stderr.write(f"memory-index: unexpected pool-for arg: {rest[0]}\n{USAGE}\n")
                 return 1
         return pool_for_main(opts["--cwd"], opts["--ops"])
+    if len(argv) > 1 and argv[1] in ("--settle", "--restore", "--health"):
+        mode, rest, ops = argv[1], list(argv[2:]), None
+        if "--ops" in rest:
+            i = rest.index("--ops")
+            if i + 1 >= len(rest):
+                sys.stderr.write(f"memory-index: --ops needs a directory\n{USAGE}\n")
+                return 2
+            ops = rest[i + 1]
+            del rest[i:i + 2]
+        ms = settle_module()
+        if mode == "--settle":
+            return ms.settle_main(rest, ops)
+        if mode == "--restore":
+            return ms.restore_main(rest, ops)
+        if rest:
+            sys.stderr.write(f"memory-index: unexpected health arg: {rest[0]}\n{USAGE}\n")
+            return 2
+        return ms.health_main(ops)
     if len(argv) > 1 and argv[1] in ("--digest", "--hint", "--find"):
         mode = argv[1]
-        opts = {"--cwd": None, "--ops": None, "--limit": "5"}
-        rest, words = argv[2:], []
+        opts = {"--cwd": None, "--ops": None, "--limit": "5", "--pool": None}
+        rest, words, excludes, as_json = argv[2:], [], [], False
         while rest:
-            if rest[0] in opts and len(rest) > 1:
+            if rest[0] in opts and len(rest) > 1 and (mode == "--find" or rest[0] in ("--cwd", "--ops")):
                 opts[rest[0]] = rest[1]
                 rest = rest[2:]
+            elif mode == "--find" and rest[0] == "--exclude" and len(rest) > 1:
+                excludes.append(rest[1])
+                rest = rest[2:]
+            elif mode == "--find" and rest[0] == "--json":
+                as_json = True
+                rest = rest[1:]
             elif mode == "--find" and not rest[0].startswith("--"):
                 words.append(rest[0])
                 rest = rest[1:]
@@ -1257,15 +1911,20 @@ def main(argv):
         if not words or not opts["--limit"].isdigit():
             sys.stderr.write(f"memory-index: --find needs words and a numeric --limit\n{USAGE}\n")
             return 1
-        return find_main(opts["--cwd"], opts["--ops"], words, int(opts["--limit"]))
+        return find_main(opts["--cwd"], opts["--ops"], words, int(opts["--limit"]),
+                         as_json=as_json, excludes=excludes, pool_dir=opts["--pool"])
     for arg in argv[1:]:
         if arg in ("-h", "--help"):
             print(USAGE)
-            print("  --check   print the generated index to stdout; write nothing")
-            print("  --digest  print the memory digest (--cwd, --ops); write nothing")
-            print("  --hint    UserPromptSubmit payload on stdin: print up to three relevant entries")
-            print("  --find    score the pools against <words>; print the best matches")
-            print("  --pool-for  print the existing pool the digest uses (--cwd, --ops); exit 4 for none")
+            print("  --check       print the generated index to stdout; write nothing")
+            print("  --digest      print the SessionStart memory digest (--cwd, --ops); write nothing")
+            print("  --hint        UserPromptSubmit payload on stdin: print up to three relevant entries")
+            print("  --find        score the pools, their archives and the lessons against <words>")
+            print("  --digest-fit  per pool (or per source, with --cwd): entries, described, named, not shown")
+            print("  --pool-for    print the existing pool the digest uses (--cwd, --ops); exit 4 for none")
+            print("  --settle      archive what each pool's digest cannot describe (--dry-run: print only)")
+            print("  --restore     move an archived entry back to its live pool")
+            print("  --health      append tonight's row to $STATE/memory-health.tsv")
             return 0
         elif arg == "--check":
             check = True
@@ -1285,36 +1944,20 @@ def main(argv):
         sys.stderr.write(f"memory-index: not a directory: {directory}\n")
         return 1
 
-    lines, problems = build_lines(directory)
-    content = "\n".join(lines) + ("\n" if lines else "")
-
     if check:
-        sys.stdout.write(content)
+        lines, problems = build_lines(directory)
+        sys.stdout.write("\n".join(lines) + ("\n" if lines else ""))
     else:
-        target = os.path.join(directory, "MEMORY.md")
-        # Atomic write (a regen-race fix). Two SessionStart hooks from
-        # parallel sessions sharing this memory dir (e.g. both launched from
-        # ~/OPS) can regenerate MEMORY.md concurrently. A plain
-        # open(target, "w") truncates first, so a reader (or the other writer)
-        # can observe a half-written or empty index. Write a unique temp file
-        # in the SAME directory (so os.replace stays on one filesystem and is
-        # atomic on POSIX), then replace MEMORY.md with it: every observer sees
-        # either the old file or a complete new one, never a torn one. The
-        # index is a pure function of the memory files, so last-writer-wins is
-        # harmless: concurrent writers emit identical bytes.
-        fd, tmp = tempfile.mkstemp(prefix=".MEMORY.md.", dir=directory)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(content)
-            os.replace(tmp, target)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+            lines, problems = write_index(directory)
+        except IndexBusy as e:
+            # Derived file: the next session start regenerates it. A session
+            # start never waits longer than the bound or fails on the settle.
+            sys.stderr.write(f"[memory-index] skipped {os.path.join(directory, 'MEMORY.md')}: {e}; "
+                             "the next session start regenerates it\n")
+            return 0
         sys.stderr.write(
-            f"[memory-index] wrote {len(lines)} line(s) -> {target}\n"
+            f"[memory-index] wrote {len(lines)} line(s) -> {os.path.join(directory, 'MEMORY.md')}\n"
         )
 
     pins = count_pinned(directory)
@@ -1330,14 +1973,6 @@ def main(argv):
         )
         for fn, reason in problems:
             sys.stderr.write(f"  - {fn}: {reason}\n")
-    if len(lines) > POOL_CAP:
-        # A WARN and nothing else (the pool is the owner's): the index above is
-        # already written, the exit status is untouched, and nothing is removed.
-        sys.stderr.write(
-            f"[memory-index] WARN: {len(lines)} entries in {directory}, over the {POOL_CAP}-entry "
-            "pool cap the digest is sized for; entries past its budget lose their descriptions. "
-            "Prune the pool (fold, merge or delete entries) when you choose to; nothing was removed\n"
-        )
     return 2 if problems else 0
 
 

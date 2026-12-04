@@ -4,7 +4,7 @@
 # SessionStart matcher check (18), the boot checks (1b root instructions, 5
 # citations, 16 the always-loaded core, 17 retired hooks, 21 and 21b the
 # identity layer), the identity-exclusion check (23), the sandbox guards (24),
-# dangling memory links (25), the memory digest fit and pool cap (6, 6b), and
+# dangling memory links (25), the memory digest fit and the settle (6, 6b), and
 # the skill index and size checks (9, 9b), and the secrets scan exits (8) pass the shipped tree
 # against current Stage-1-shaped settings, and fail on each class they exist to
 # catch. It also pins the shipped .gitattributes rule that merges pool
@@ -469,10 +469,7 @@ mkdir -p "$OPS/SKILLS/unindexed-local-skill"
 run check_skills_index
 chk "real unindexed skill dir -> WARN naming it" "$([ "$WARNS" = 1 ] && printf '%s' "$OUT" | grep -q 'unindexed-local-skill'; echo $?)"
 
-# 27. Memory pool entry cap (6b): WARN only, never FAIL (a pool is the
-# Operator's content). The shipped memory-index counts the entries, so the cap
-# and the --check exit codes come from the real indexer, never a stub, except
-# where a broken indexer is the case under test.
+# Fixture pools for the digest-fit cases below; the shipped memory-index reads them.
 mk_pool() {  # pool_name n_entries
   local d="$OPS/.claude-memory/$1" i
   mkdir -p "$d"
@@ -485,37 +482,133 @@ cap_case() {
   mkdir -p "$OPS/.claude-config/bin" "$OPS/.claude-memory"
   cp "$SRC_OPS/.claude-config/bin/memory-index" "$OPS/.claude-config/bin/memory-index"
 }
-cap_case cap-none
-run check_memory_pool_cap
-chk "no pools -> OK" "$([ "$FAILS" = 0 ] && [ "$WARNS" = 0 ] && printf '%s' "$OUT" | grep -q 'no memory pools to cap'; echo $?)"
-cap_case cap-at
-mk_pool host-a-home-op-OPS 60; mk_pool host-a-home-op-OPS-PROJECTS-ExampleOrg-app 3
-run check_memory_pool_cap
-chk "a pool at exactly 60 entries -> OK naming the cap and pool count" \
-  "$([ "$FAILS" = 0 ] && [ "$WARNS" = 0 ] && printf '%s' "$OUT" | grep -qF 'within the 60-entry cap (2 pools)'; echo $?)"
-cap_case cap-over
-mk_pool host-a-home-op-OPS 61
-run check_memory_pool_cap
-chk "a pool at 61 entries -> WARN naming pool and count, no FAIL" \
-  "$([ "$FAILS" = 0 ] && [ "$WARNS" = 1 ] && printf '%s' "$OUT" | grep -qF 'host-a-home-op-OPS(61)'; echo $?)"
-mk_pool host-b-home-op-OPS 65
-run check_memory_pool_cap
-chk "two pools over the cap -> one WARN naming both" \
-  "$([ "$FAILS" = 0 ] && [ "$WARNS" = 1 ] && printf '%s' "$OUT" | grep -qF 'host-a-home-op-OPS(61)' && printf '%s' "$OUT" | grep -qF 'host-b-home-op-OPS(65)'; echo $?)"
-cap_case cap-backfill
-mk_pool host-a-home-op-OPS 3
-printf 'no frontmatter\n' > "$OPS/.claude-memory/host-a-home-op-OPS/bad.md"
-run check_memory_pool_cap
-chk "an entry needing a backfill is not a cap finding -> OK" "$([ "$FAILS" = 0 ] && [ "$WARNS" = 0 ]; echo $?)"
-cap_case cap-broken
-mk_pool host-a-home-op-OPS 3
-printf '#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n' > "$OPS/.claude-config/bin/memory-index"
-run check_memory_pool_cap
-chk "an indexer that cannot read a pool -> FAIL, never a pass" \
-  "$([ "$FAILS" = 1 ] && printf '%s' "$OUT" | grep -qF 'host-a-home-op-OPS(exit 1)'; echo $?)"
-rm -f "$OPS/.claude-config/bin/memory-index"
-run check_memory_pool_cap
-chk "memory-index missing -> FAIL" "$([ "$FAILS" = 1 ] && printf '%s' "$OUT" | grep -q 'memory-index missing'; echo $?)"
+# 27. The memory settle runs (6b). The case's HOME holds the opt-in env file; OPS_STATE_DIR holds
+# the status file. Each verdict is exactly one OK or one FAIL line, and every FAIL names the two
+# repair commands (the point of the check is that its red line is actionable).
+# ms_status <result> <success-hours-ago|null> [attempt-hours-ago]: a schema 1 status file. The attempt
+# defaults to the success time, or to 1 hour ago when there is no success.
+ms_status() {
+  python3 - "$MS_ST" "$1" "$2" "${3:-$2}" <<'PY'
+import datetime as dt, json, sys
+path, result, success, attempt = sys.argv[1:5]
+now = dt.datetime.now(dt.timezone.utc)
+ago = lambda h: (now - dt.timedelta(hours=float(h))).isoformat()
+if attempt == "null":
+    attempt = "1"
+json.dump({"schema": 1, "box": "fixture", "last_attempt_at": ago(attempt), "last_attempt_result": result,
+           "last_success_at": None if success == "null" else ago(success), "commit": "0123abc",
+           "pending_delivery": False, "error": None, "pools": {}}, open(path, "w"))
+PY
+}
+# ms_farm: a box that opted in, last run an ok 2 hours ago.
+ms_farm() {
+  HOME="$WORK/ms-farm"; rm -rf "${HOME:?}"; MS_STATE="$HOME/ms-state"; MS_ENV="$HOME/.config/ops/memory-settle.env"; MS_ST="$MS_STATE/memory-settle-status.json"
+  mkdir -p "$MS_STATE" "$HOME/.config/ops"
+  printf '# memory-settle.env
+MEMORY_SETTLE_OWNER=1
+' > "$MS_ENV"; ms_status ok 2
+}
+ms_out() { OPS_STATE_DIR="$MS_STATE" run check_memory_settle; printf '%s' "$OUT"; }
+# ms_expect <ok|fail> <label> <substring>: exactly one line of that class, none other, naming the substring.
+# Every FAIL must also name both repair commands (the point of the check is that its red line is actionable).
+ms_expect() {
+  local out; OPS_STATE_DIR="$MS_STATE" run check_memory_settle; out="$OUT"
+  case "$1" in ok) [ "$OKS" = 1 ] && [ "$WARNS" = 0 ] && [ "$FAILS" = 0 ] ;; *) [ "$OKS" = 0 ] && [ "$WARNS" = 0 ] && [ "$FAILS" = 1 ] ;; esac
+  local one=$?
+  chk "memory_settle: $2" "$([ "$one" = 0 ] && printf '%s' "$out" | grep -qF -- "$3" \
+    && { [ "$1" = ok ] || { printf '%s' "$out" | grep -qF 'systemctl --user status memory-settle.service' \
+                             && printf '%s' "$out" | grep -qF 'memory-index --settle --dry-run'; }; }; echo $?)"
+}
+# ms_snap: every file's path, size and mtime under the farm and the fake HOME, so a write of any kind shows.
+ms_snap() { find "$HOME" -printf '%p %s %T@\n' 2>/dev/null | sort | sha256sum; }
+hrs_ago() { date -d "$1 hours ago" +%Y%m%d%H%M.%S; }
+
+# Healthy: success under 48 hours with a latest attempt that did not fail. A noop (nothing past the
+# digest fit) and a protected-only run are successes too.
+ms_farm; ms_expect ok "an ok run 2 hours ago passes" "last success 2.0 h ago"
+ms_farm; ms_status noop 2; ms_expect ok "a noop run is a success" "latest attempt noop"
+ms_farm; ms_status ok 40; ms_expect ok "a success 40 hours ago is inside the 48 hour limit" "last success 40.0 h ago"
+ms_farm; ms_status ok 40 1; ms_expect ok "an ok attempt an hour ago after an older success" "limit 48 h"
+ms_farm; python3 - "$MS_ST" <<'PY'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p)); d["last_success_at"] = d["last_success_at"].replace("+00:00", "Z"); json.dump(d, open(p, "w"))
+PY
+ms_expect ok "a timestamp ending in Z is read" "last success"
+
+# The mover is broken. Each names the two repair commands.
+ms_farm; ms_status ok 56; ms_expect fail "a success 56 hours ago is stale" "over the 48 h limit"
+ms_farm; ms_status failed 2; ms_expect fail "a failed latest attempt after a recent success" "FAILED"
+ms_farm; ms_status failed 20 1
+python3 - "$MS_ST" <<'PY'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p)); d["error"] = "push rejected: non-fast-forward"; d["pending_delivery"] = True; json.dump(d, open(p, "w"))
+PY
+ms_expect fail "a failed attempt names its error and the pending delivery" "push rejected: non-fast-forward"
+out="$(ms_out)"; chk "memory_settle: a failed attempt with a commit pending says so" "$(printf '%s' "$out" | grep -qF 'pending delivery'; echo $?)"
+ms_farm; ms_status noop null; ms_expect fail "no success ever recorded" "no successful settle is recorded"
+ms_farm; ms_status disabled null 70; ms_expect fail "a disabled result over 48 hours old does not hide a dead timer (no success)" "no successful settle is recorded"
+ms_farm; ms_status disabled 70 60; ms_expect fail "a disabled result over 48 hours old does not hide a dead timer (stale success)" "over the 48 h limit"
+
+# Unreadable or malformed status: a FAIL, never a calm pass.
+ms_farm; printf '{not json' > "$MS_ST"; ms_expect fail "a status file that is not JSON" "unreadable or malformed"
+ms_farm; : > "$MS_ST"; ms_expect fail "an empty status file" "unreadable or malformed"
+ms_farm; printf '[]' > "$MS_ST"; ms_expect fail "a JSON array" "not a JSON object"
+ms_farm; rm -f "$MS_ST"; mkdir "$MS_ST"; ms_expect fail "a directory where the status file should be" "unreadable or malformed"
+ms_farm; python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["schema"]=2; json.dump(d, open(sys.argv[1],"w"))' "$MS_ST"
+ms_expect fail "an unknown schema" "schema is 2"
+ms_farm; python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); del d["schema"]; json.dump(d, open(sys.argv[1],"w"))' "$MS_ST"
+ms_expect fail "a missing schema" "schema is None"
+ms_farm; python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["last_attempt_result"]="weird"; json.dump(d, open(sys.argv[1],"w"))' "$MS_ST"
+ms_expect fail "an unknown result" "last_attempt_result is 'weird'"
+ms_farm; python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); del d["last_attempt_result"]; json.dump(d, open(sys.argv[1],"w"))' "$MS_ST"
+ms_expect fail "a missing result" "last_attempt_result is None"
+ms_farm; python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["last_success_at"]="yesterday"; json.dump(d, open(sys.argv[1],"w"))' "$MS_ST"
+ms_expect fail "a success timestamp that is not ISO 8601" "last_success_at is not ISO 8601"
+ms_farm; python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["last_success_at"]=d["last_success_at"][:19]; json.dump(d, open(sys.argv[1],"w"))' "$MS_ST"
+ms_expect fail "a success timestamp with no timezone" "last_success_at has no timezone offset"
+ms_farm; python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); del d["last_attempt_at"]; json.dump(d, open(sys.argv[1],"w"))' "$MS_ST"
+ms_expect fail "a missing attempt timestamp" "last_attempt_at is not a timestamp string"
+ms_farm; python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["last_success_at"]=7; json.dump(d, open(sys.argv[1],"w"))' "$MS_ST"
+ms_expect fail "a success timestamp that is a number" "last_success_at is not a timestamp string"
+ms_farm; ms_status ok -30; ms_expect fail "a success timestamp 30 hours in the future" "in the future"
+
+# Opted in but no run recorded: a grace of 48 hours from the opt-in (the env file's last edit), then a FAIL.
+ms_farm; rm -f "$MS_ST"; ms_expect ok "no run yet, opted in just now: the first run is due" "no settle run is recorded yet"
+ms_farm; rm -f "$MS_ST"; touch -t "$(hrs_ago 30)" "$MS_ENV"; ms_expect ok "no run yet, opted in 30 hours ago: still inside the grace" "no settle run is recorded yet"
+ms_farm; rm -f "$MS_ST"; touch -t "$(hrs_ago 70)" "$MS_ENV"; ms_expect fail "no run yet, opted in 70 hours ago: the timer never ran" "no settle run is recorded"
+
+# Not opted in, not installed, or turned off: a SKIP that stays quiet whatever the status file says,
+# so a box that never installed the settle never nags.
+ms_farm; rm -f "$MS_ENV"; ms_expect ok "no env file is a SKIP" "SKIP (no "
+ms_farm; rm -f "$MS_ENV"; ms_status failed 100; ms_expect ok "no env file stays a SKIP over a failed, stale status" "SKIP (no "
+ms_farm; printf 'MEMORY_SETTLE_OWNER=0\n' > "$MS_ENV"; ms_status failed 100; ms_expect ok "an env file that does not opt in is a SKIP over a failed, stale status" "SKIP (this box did not opt in"
+ms_farm; : > "$MS_ENV"; rm -f "$MS_ST"; ms_expect ok "an empty env file is not an opt-in" "SKIP (this box did not opt in"
+ms_farm; printf 'MEMORY_SETTLE_OWNER=1\nMEMORY_SETTLE_OWNER=0\n' > "$MS_ENV"; ms_expect ok "the last assignment wins, as systemd.exec says for an EnvironmentFile (0 after 1)" "SKIP (this box did not opt in"
+ms_farm; printf 'MEMORY_SETTLE_OWNER=0\nMEMORY_SETTLE_OWNER=1\n' > "$MS_ENV"; ms_expect ok "the last assignment wins, as systemd.exec says for an EnvironmentFile (1 after 0)" "last success"
+ms_farm; printf '#MEMORY_SETTLE_OWNER=0\n  MEMORY_SETTLE_OWNER=1\n' > "$MS_ENV"; ms_expect ok "a commented line is ignored and a leading space is allowed" "last success"
+ms_farm; printf 'MEMORY_SETTLE_OWNER="1"\n' > "$MS_ENV"; ms_expect ok "double quotes around 1 are an opt-in" "last success"
+ms_farm; printf 'MEMORY_SETTLE_OWNER=1\r\n' > "$MS_ENV"; ms_expect ok "CRLF line endings are an opt-in" "last success"
+ms_farm; printf 'MEMORY_SETTLE_OWNER=1 # owner\n' > "$MS_ENV"; ms_expect ok "an inline comment stays in the value (systemd.exec keeps interior text verbatim), so it is not an opt-in" "SKIP (this box did not opt in"
+ms_farm; printf 'export MEMORY_SETTLE_OWNER=1\n' > "$MS_ENV"; ms_expect ok "only a bare NAME=value line counts, so an export line is not an opt-in" "SKIP (this box did not opt in"
+ms_farm; printf 'MEMORY_SETTLE_OWNER=1\nMEMORY_SETTLE=0\n' > "$MS_ENV"; ms_status failed 100; ms_expect ok "MEMORY_SETTLE=0 turns it off: a SKIP over a failed status" "SKIP (turned off on purpose"
+ms_farm; printf 'MEMORY_SETTLE_OWNER=1\n#MEMORY_SETTLE=0\n' > "$MS_ENV"; ms_expect ok "a commented MEMORY_SETTLE=0 does not turn it off" "last success"
+ms_farm; printf 'MEMORY_SETTLE_OWNER=1\nMEMORY_SETTLE=0\nMEMORY_SETTLE=1\n' > "$MS_ENV"; ms_expect ok "MEMORY_SETTLE set back to 1 later is not off" "last success"
+ms_farm; ms_status disabled 2; ms_expect ok "a recent disabled result is a SKIP" "recorded the result disabled"
+ms_farm; rm -f "$MS_ENV"; mkdir "$MS_ENV"; ms_expect fail "a directory in place of the env file cannot be read" "cannot read"
+if [ "$(id -u)" != 0 ]; then
+  ms_farm; chmod 000 "$MS_ENV"; ms_expect fail "an unreadable env file is a FAIL, not a guess" "cannot read"; chmod 644 "$MS_ENV"
+fi
+
+# The check only reads: no state file, nothing touched, in every verdict.
+for variant in ok stale failed malformed optout; do
+  ms_farm
+  case "$variant" in
+    stale) ms_status ok 90 ;; failed) ms_status failed 2 ;; malformed) printf 'x' > "$MS_ST" ;;
+    optout) printf 'MEMORY_SETTLE_OWNER=0\n' > "$MS_ENV" ;;
+  esac
+  before="$(ms_snap)"; ms_out >/dev/null; after="$(ms_snap)"
+  chk "memory_settle: the $variant verdict writes nothing (it only reads)" "$([ "$before" = "$after" ]; echo $?)"
+done
 
 # 28. Memory digest fit (6). A stub memory-index with --digest-fit prints the
 # fit line each fixture pool carries in fit.txt; one without it keeps the native
@@ -570,7 +663,7 @@ chk "no --digest-fit: MEMORY.md over 24KB -> WARN (the native-load check)" \
   "$([ "$FAILS" = 0 ] && [ "$WARNS" = 1 ] && printf '%s' "$OUT" | grep -q 'over 24KB'; echo $?)"
 cap_case fit-shipped
 mk_pool host-a-home-op-OPS 3
-memory_checks() { check_memory_indexes; check_memory_pool_cap; }
+memory_checks() { check_memory_indexes; check_memory_settle; }
 run memory_checks
 chk "the shipped memory-index on a small pool -> no FAIL, no WARN" "$([ "$FAILS" = 0 ] && [ "$WARNS" = 0 ]; echo $?)"
 

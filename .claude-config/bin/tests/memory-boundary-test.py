@@ -92,10 +92,12 @@ class DigestBoundaryTests(unittest.TestCase):
         self.assertNotIn("alice", words)
         self.assertNotIn("ops", words)
 
-    def test_the_pool_cap_warns_and_never_fails(self):
-        self.assertEqual(MEMORY["POOL_CAP"], 60)
+    def test_a_large_pool_has_no_cap(self):
+        # The 60-entry warning went with the nightly settle (2026-12-04): a large
+        # pool writes its whole index, exits 0 and prints nothing on stderr.
+        self.assertNotIn("POOL_CAP", MEMORY)
         with tempfile.TemporaryDirectory(prefix="memory-cap-") as pool:
-            for i in range(MEMORY["POOL_CAP"] + 1):
+            for i in range(61):
                 Path(pool, f"entry-{i:03d}.md").write_text(
                     f"---\nname: entry-{i:03d}\ndescription: entry {i}\nmetadata:\n  type: feedback\n---\n"
                 )
@@ -104,8 +106,8 @@ class DigestBoundaryTests(unittest.TestCase):
                 capture_output=True, text=True, check=False,
             )
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn("WARN", run.stderr)
-        self.assertEqual(len(run.stdout.splitlines()), MEMORY["POOL_CAP"] + 1)
+        self.assertEqual(run.stderr, "")
+        self.assertEqual(len(run.stdout.splitlines()), 61)
 
 
 @unittest.skipUnless(HINT_HOOK.is_file(), "hooks/memory-hint.sh is not in this copy")

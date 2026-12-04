@@ -87,8 +87,10 @@ pool directory is gone (run `memory-init`). The memory checks measure what a
 session loads: check 6 runs `memory-index --digest-fit` on every pool and
 WARNs when a pool's entries lose their descriptions in the 9,000-character
 digest (with an older indexer it falls back to the 24 KB `MEMORY.md` check),
-and 6b WARNs on a pool over 60 entries; both FAIL only when the indexer cannot
-run or cannot read a pool, because a pool's size is its owner's call. Check 9b
+and FAILs only when the indexer cannot run or cannot read a pool, because a
+pool's size is its owner's call. Check 6b reads the nightly memory settle's
+status file where the settle is installed (a SKIP everywhere else; "The nightly
+memory settle" below). Check 9b
 WARNs on a `SKILL.md` over 16 KB or with a line over 1,500 characters, skipping
 synced and symlinked skills. Check 5 reads a tracker project number
 (`P` plus 8 digits, a dot, 4 digits) as an ID, not a principle citation. Check
@@ -522,20 +524,140 @@ frontmatter for three more jobs, all read-only:
   network, tens of milliseconds. It stays silent for a message the harness sent
   (slash commands, compaction summaries, batons, scheduled wakes, task
   notifications, notes from other agents, quote replies) and for a lane.
-  `memory-index --find <words>` is the same scorer by hand: the best matches
-  with their scores, no strong-match bar, the way to find an entry the digest
-  did not describe.
+  It also reads both pools' `_archive/` (an archived hit shows its path).
+  `memory-index --find <words>` is the same scorer by hand over this pool, the
+  root pool, both archives and the `CONTEXT/projects/*.md` lessons paragraphs
+  (one row per match: score, source, ref, text; `--json`, `--exclude PATH`,
+  `--pool DIR`), the way to find an entry the digest did not describe.
 - `--check <dir>` exits 2 when a file has neither `title:` nor `name:` (an entry
   with only `name:`, the pool entry format, is labelled by it, Title Cased).
-  A pool of more than 60 entries is a WARN on stderr and nothing else: the
-  index is still written, the exit status does not change and no entry is
-  removed, because a pool is its owner's. Past about 40 entries the digest can no
-  longer describe every one, so the tail loses its descriptions; pruning the
-  pool (fold, merge or delete entries) is the fix, whenever you choose it. More
-  than 20 pinned entries warns the same way.
+  A pool has no entry cap (its 60-entry warning went with the settle, 2026-12-04):
+  past about 40 entries the digest can no longer describe every one, so the
+  tail loses its descriptions. Where the nightly settle runs it archives that
+  tail each night; elsewhere pruning the pool (fold, merge or delete entries) is
+  the fix, whenever you choose it. More than 20 pinned entries is a WARN on
+  stderr.
 
-Tests: `tests/memory-index-test.sh`, `tests/memory-digest-test.sh`,
-`tests/memory-boundary-test.py`, `tests/memory-init-test.sh` (conflicting pools
+### The nightly memory settle
+
+```
+memory-index --settle [--dry-run] [<pool dir>...]
+memory-index --restore <name> [--pool <pool dir>] [--dry-run]
+memory-index --health
+```
+
+Why: a pool fills faster than anyone prunes it, and a prune that needs the
+owner's sign-off reaches the owner as work. The settle is a nightly mover that
+archives and never deletes. It is opt-in per box and off until a box's named
+rollout installs it (below); nothing in a template update turns it on.
+
+- **The move.** For each non-empty live pool, while any of the pool's own entries
+  is listed by name only or not shown in the digest (the same count as
+  `--digest-fit <pool>`), the lowest-ranked eligible entry in digest order goes to
+  `<pool>/_archive/<name>.md` byte for byte, and the fit is recomputed. A described
+  entry is never moved. Never moved at all: a pinned entry, `type: user`, one with
+  no valid `metadata.modified`, one changed in the last 48 hours (the later of
+  `metadata.modified` and its last git content change), one untracked, staged or
+  modified in the checkout, one whose destination is occupied, and a path that
+  escapes the pool. The archive has no `MEMORY.md`; the digest, `--digest-fit` and
+  the counts never list it, and `--find` and `--hint` read it.
+- **Local mode, the only mode.** Selected by configuration, never by whether a
+  remote exists: `MEMORY_SETTLE_MODE=local` and `MEMORY_SETTLE_ROOT=<absolute path
+  of the box's harness checkout>` in `~/.config/ops/memory-settle.env`.
+  `memory-index` reads the file itself, so `--settle`, `--dry-run`, `--restore` and
+  `--health` run by hand pick the same checkout as the timer; where the environment
+  also sets them (systemd passes the file's lines that way) they must match the
+  file. No mode line, any other value, an empty one, a missing or relative root, a
+  root that is not the top of its checkout, or an `--ops` naming another checkout is
+  refused. So is any form of the two names that systemd and a hand run could read
+  differently (a backslash, `$`, backtick or partial quote, `export`, a continued
+  line). The run commits in that checkout on whatever branch is checked out and
+  never fetches, adds a remote or pushes.
+- **Its write path.** The settle lock, then an `flock` on the checkout directory
+  (the lock a box sync takes); recovery of a stopped run from its journal; a refusal
+  on a detached or unborn HEAD, a merge, rebase, cherry-pick, revert, bisect or
+  sequencer in progress, unmerged entries, a split or sparse index, an executable
+  `pre-commit`, `prepare-commit-msg`, `commit-msg`, `pre-merge-commit` or
+  `post-commit` hook (`core.hooksPath` honoured; the dry run lists it under "would
+  refuse"), or an `index.lock` that stays past `MEMORY_SETTLE_INDEX_WAIT` (10 s).
+  Every path it can touch is captured from HEAD, the index, the worktree and `git
+  status`, and a dirty or colliding one is refused. The commit is HEAD's tree plus
+  exactly the run's paths, built in a temporary index, so the owner's staged files
+  never ride along. Holding git's `index.lock` with SIGTERM, SIGINT and SIGHUP
+  deferred, it reads every capture again, moves the files, moves the branch by
+  compare-and-swap from the captured HEAD (a commit that landed meanwhile makes the
+  run roll back) and updates the index entries of its own paths only. The commit is
+  plumbing (`commit-tree` and `update-ref`), which runs no commit hook, hence the
+  hook refusal above: hooks are never bypassed. Exit 75 when either lock is held.
+  Lock order: the settle lock, the checkout `flock`, git's `index.lock`.
+- **The index writer and the settle.** `memory-index <pool>` and the SessionStart
+  hook take the settle lock around their write when local mode is configured and the
+  pool is in `MEMORY_SETTLE_ROOT`'s store, so a session cannot rewrite `MEMORY.md`
+  between the settle's last check and its write. Held: it waits up to
+  `MEMORY_INDEX_SETTLE_WAIT` seconds (default 5), then skips that regeneration with
+  one `[memory-index] skipped ...` line on stderr and exit 0; the next session start
+  regenerates it. Known limit: the lock file is in the state directory, so a timer
+  and a session started with different `OPS_STATE_DIR` values use two locks; before
+  enabling the settle on a box, confirm nothing there sets a state directory override.
+- **`--dry-run`** reads the configured checkout read-only, prints every proposed
+  move, every protection reason, the fit counts and what an apply run would refuse,
+  and writes nothing.
+- **Status files**, in `${OPS_STATE_DIR:-~/.local/state/ops}`:
+  `memory-settle-status.json` (schema 1: `last_attempt_at`, `last_attempt_result`
+  of `ok`, `noop`, `failed` or `disabled`, `last_success_at`, `commit`, `error`, and
+  per pool counts); the exit status is 0 for `ok`, `noop` and `disabled`.
+  `memory-health.tsv` gets one row per run and `memory-dupes.jsonl` the refs, never
+  the bodies, of new entries that look like repeats of something already on disk.
+- **Code.** The mover is `bin/memory_settle.py`, which `memory-index` imports only
+  for `--settle`, `--restore` and `--health`. `bin/memory-backfill-modified
+  [--apply] <pool dir>...` lists (by default) or writes the missing
+  `metadata.modified` stamps from each entry's last git content change; run it once
+  before the first settle, since an entry with no stamp is never moved.
+- **Team box install (local mode).** The units `systemd/memory-settle.{service,timer}`
+  (a `Type=oneshot` service bounded by `TimeoutStartSec=30min` whose result is the
+  mover's exit status; the timer daily at 03:10 with `Persistent=true`) plus the
+  drop-in `systemd/memory-settle.service.d/local-mode.conf`, which runs the unit only
+  when `MEMORY_SETTLE_OWNER=1`, `MEMORY_SETTLE_MODE=local` and an absolute
+  `MEMORY_SETTLE_ROOT` are all set, as `/usr/bin/env python3
+  ${MEMORY_SETTLE_ROOT}/.claude-config/bin/memory-index --settle`. Opt-in by
+  presence: `deploy.sh` keeps installed copies current and never installs a first
+  one, never creates the env file and never enables anything. The named rollout,
+  per box: confirm no state directory override; `install -D -m 600
+  .claude-config/systemd/memory-settle.env ~/.config/ops/memory-settle.env`, set
+  `MEMORY_SETTLE_OWNER=1` and `MEMORY_SETTLE_ROOT` in it; run
+  `memory-backfill-modified` on each pool and commit what it stamps; `install -D -m
+  644` the two units and the drop-in under `~/.config/systemd/user/`; `systemctl
+  --user daemon-reload` (not while `t3code.service` awaits one); read back
+  `systemctl --user show -p ExecStart -p ExecCondition memory-settle.service`; run
+  `memory-index --settle --dry-run`; start the service once and read its status
+  file; then `systemctl --user enable --now memory-settle.timer` and read the next
+  run in `systemctl --user list-timers memory-settle.timer`.
+- **Turning it off.** Pause the mover but keep the timer: `MEMORY_SETTLE=0` in the
+  env file (a run records `disabled`, exits 0, and the gate SKIPs). Stop it:
+  `systemctl --user disable --now memory-settle.timer`, then set
+  `MEMORY_SETTLE_OWNER=0` so the gate SKIPs instead of failing on a stale status;
+  remove the units and the drop-in and reload to take it off the box. Without the
+  timer nothing is archived and the digest drops entries to names only again, but
+  nothing is lost.
+- **When it fails.** Read `systemctl --user status memory-settle.service`, then the
+  status file's `error`, then `memory-index --settle --dry-run` (it writes nothing).
+- **Restore an archived entry.** `memory-index --restore <name> [--pool <pool
+  dir>]` moves it back through the same checked write path. By hand: `git mv
+  <pool>/_archive/<name>.md <pool>/<name>.md`, add `metadata.pinned: true` if it
+  must stay in the digest, run `memory-index <pool>` and commit. `git revert
+  <commit>` undoes a whole settle commit.
+
+Tests: `tests/memory-settle-test.py` (the mover in local mode, sandboxed, with
+throwaway repositories and an outside sentinel: selection, every never-moved
+class, the write path with and without `origin`, refusals, the compare-and-swap,
+a killed run before and after its commit, restore, status, health and the
+backfill), `tests/memory-settle-timer-test.sh` (the units, the drop-in, the env
+template and `deploy.sh`'s keep step against a temp HOME, nothing started), and
+the check 6b cases in `verify-ops-selftest.sh`.
+
+Tests of the index, digest, hint and pools: `tests/memory-index-test.sh`,
+`tests/memory-digest-test.sh`, `tests/memory-boundary-test.py`,
+`tests/memory-init-test.sh` (conflicting pools
 and the push gate), `tests/memory-init-hostkey-test.sh` (the host key flags and
 which cwds get a pool), `tests/memory-host-key-rule-test.sh` and
 `tests/memory-init-windows-test.ps1`. The hint hook's own suite is
@@ -744,8 +866,13 @@ the path, GET only). On protocol 2 the answers are translated to
 the protocol-1 shape callers read, every V2 key kept beside it, and an HTML or
 non-JSON answer exits 6 instead of passing as data. Writes on protocol 2 are one
 `orchestration.dispatchCommand` over a WebSocket (`lib/t3_ws.py`): `send <id>
-<text>`, `compact <id>` (an exact `/compact`, printing the message id it minted),
-`stop <id>`, `settle <id>` (only when the thread is idle, its queued runs, pending
+<text>`, `compact <id> [--arm-record FILE]` (an exact `/compact`, printing the
+message id it minted; with the armed cycle's `arm-<key>.json` it first rechecks the
+thread on the `/bounded` read the dispatch already makes, through the lib op
+`compact-arm-check`: an owner message or another run after the arming, or an
+active run, exits 9 with the reason on stdout and sends nothing, and an answer or
+record it cannot check exits 6; protocol 1 reads the thread afresh just before its
+POST), `stop <id>`, `settle <id>` (only when the thread is idle, its queued runs, pending
 requests and background work included; else exit 9), `settle-when-idle <id>
 [--timeout SEC]` (a detached waiter that logs to
 `$OPS_STATE_DIR/t3-settle-when-idle.log`, default `~/.local/state/ops`), and
