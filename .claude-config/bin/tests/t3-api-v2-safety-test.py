@@ -254,6 +254,78 @@ class CompactEvidenceTests(unittest.TestCase):
         self.assertEqual(api.compact_evidence(bounded, "t", "compact-message")[0], "completed")
 
 
+class CompactArmGuardTests(unittest.TestCase):
+    """compact-arm-check: the armed compactor's last look before /compact (compact-cycle.sh
+    ARMED BY REST-STOP). The owner's message or another run after the arming, or a run still
+    active, stands it down; an answer it cannot check raises, so nothing is sent."""
+    ARM = {"thread": "t", "armed_at": "2026-12-02T15:00:00Z", "armed_turn": "armed-run"}
+
+    def v2(self, messages=(), runs=()):
+        return {"projection": {"thread": {"id": "t"}, "messages": list(messages), "runs": list(runs)}}
+
+    def v1(self, messages=(), **thread):
+        return {"thread": dict({"id": "t", "messages": list(messages), "latestTurn": None}, **thread)}
+
+    def test_a_clean_v2_thread_is_not_superseded(self):
+        answer = self.v2([{"id": "u", "role": "user", "creationSource": "web", "createdAt": "2026-12-02T14:59:00Z"}],
+                         [{"id": "r0", "status": "completed", "requestedAt": "2026-12-02T14:59:00Z"}])
+        self.assertIsNone(api.compact_arm_guard(answer, "t", self.ARM, "2"))
+
+    def test_a_harness_message_after_the_arming_is_not_the_owner(self):
+        for src in ("server", "mcp"):
+            answer = self.v2([{"id": "h", "role": "user", "creationSource": src, "createdAt": "2026-12-02T15:00:05Z"}])
+            self.assertIsNone(api.compact_arm_guard(answer, "t", self.ARM, "2"), src)
+
+    def test_the_owner_typing_after_the_arming_stands_it_down_on_both_protocols(self):
+        late = {"id": "late", "role": "user", "creationSource": "web", "createdAt": "2026-12-02T15:00:01Z"}
+        self.assertIn("the owner typed after the arming: message late", api.compact_arm_guard(self.v2([late]), "t", self.ARM, "2"))
+        # V1 threads carry no creationSource: any user message counts as the owner's.
+        v1_late = {k: v for k, v in late.items() if k != "creationSource"}
+        self.assertIn("the owner typed after the arming", api.compact_arm_guard(self.v1([v1_late]), "t", self.ARM, "1"))
+
+    def test_an_unreadable_time_reads_as_a_change(self):
+        bad_msg = {"id": "u", "role": "user", "creationSource": "web", "createdAt": "yesterday"}
+        self.assertIn("unreadable createdAt", api.compact_arm_guard(self.v2([bad_msg]), "t", self.ARM, "2"))
+        bad_run = {"id": "r", "status": "completed", "requestedAt": "2026-12-02T14:00:00Z", "startedAt": 12}
+        self.assertIn("unreadable startedAt", api.compact_arm_guard(self.v2(runs=[bad_run]), "t", self.ARM, "2"))
+
+    def test_a_run_after_the_arming_stands_it_down_but_the_arming_turn_does_not(self):
+        armed = {"id": "armed-run", "status": "completed", "startedAt": "2026-12-02T15:00:02Z"}
+        self.assertIsNone(api.compact_arm_guard(self.v2(runs=[armed]), "t", self.ARM, "2"))
+        late = {"id": "late-run", "status": "queued", "requestedAt": "2026-12-02T15:00:01Z"}
+        self.assertIn("another run started after the arming: late-run",
+                      api.compact_arm_guard(self.v2(runs=[armed, late]), "t", self.ARM, "2"))
+
+    def test_validation_started_at_wins_over_armed_at(self):
+        arm = dict(self.ARM, validation_started_at="2026-12-02T15:00:10Z")
+        msg = {"id": "u", "role": "user", "creationSource": "web", "createdAt": "2026-12-02T15:00:05Z"}
+        self.assertIsNone(api.compact_arm_guard(self.v2([msg]), "t", arm, "2"))
+
+    def test_an_active_run_or_a_question_card_stands_it_down(self):
+        running = {"id": "armed-run", "status": "running", "startedAt": "2026-12-02T14:59:00Z"}
+        self.assertEqual(api.compact_arm_guard(self.v2(runs=[running]), "t", self.ARM, "2"), "the thread has an active run")
+        self.assertEqual(api.compact_arm_guard(self.v1(session={"activeTurnId": "turn-x"}), "t", self.ARM, "1"),
+                         "the thread has an active run")
+        self.assertEqual(api.compact_arm_guard(self.v1(hasPendingUserInput=True), "t", self.ARM, "1"),
+                         "the thread has a pending question card")
+        self.assertIsNone(api.compact_arm_guard(self.v1(session={"activeTurnId": None}), "t", self.ARM, "1"))
+
+    def test_an_answer_or_record_it_cannot_check_raises(self):
+        cases = (
+            ({"thread": {"id": "other", "messages": []}}, self.ARM, "1"),
+            ({"thread": {"id": "t"}}, self.ARM, "1"),
+            ({"projection": {"thread": {"id": "other"}, "messages": [], "runs": []}}, self.ARM, "2"),
+            (self.v2(), dict(self.ARM, thread="other"), "2"),
+            (self.v2(), dict(self.ARM, armed_at="not a time"), "2"),
+            (self.v2(), {"thread": "t"}, "2"),
+            ({"thread": {"id": "t", "messages": []}}, self.ARM, "1"),   # neither runs nor latestTurn
+        )
+        for answer, arm, proto in cases:
+            with self.subTest(answer=answer, arm=arm, proto=proto):
+                with self.assertRaises(api.ShapeError):
+                    api.compact_arm_guard(answer, "t", arm, proto)
+
+
 class TransportBaseTests(unittest.TestCase):
     def test_a_non_origin_base_never_dispatches_at_the_root_route(self):
         for base in ("http://127.0.0.1:1/other-server", "http://127.0.0.1:1?server=other",

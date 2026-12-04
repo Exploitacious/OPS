@@ -30,7 +30,7 @@ HARD_PATTERNS=(
   'gitlab-pat|glpat-[A-Za-z0-9_-]{20,}'
   'private-key-block|-----BEGIN [A-Z ]*PRIVATE KEY-----'
   'jwt|eyJ[A-Za-z0-9_-]{15,}\.eyJ[A-Za-z0-9_-]{10,}'
-  'age-secret-key|AGE-SECRET-KEY-1[A-Z0-9]{20,}'
+  'age-secret-key|AGE-SECRET-KEY-(PQ-)?1[A-Z0-9]{20,}'
   # Flag-form credentials (CLI flags carrying a literal password inline).
   # Values starting with < or $ are placeholders/vars, deliberately unmatched.
   'sshpass-flag-password|sshpass[[:space:]]+-p[[:space:]]*["'"'"'`]?[^<$"'"'"'`[:space:]][^[:space:]]{5,}'

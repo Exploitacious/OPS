@@ -256,6 +256,47 @@ o="$(mirror_run)"; rc=$?
 [ "$rc" = 0 ] && [ -z "$o" ] && [ ! -e "$ST/memory-hint.log" ] \
   && ok "an indexer with no --hint: nothing printed, exit 0 and no log line" || bad "indexer without --hint" "rc=$rc o=$o log=$(cat "$ST/memory-hint.log" 2>&1)"
 
+# 9. the archives: an entry the nightly settle archived is still
+# hinted, from this pool's archive and the root's, under its archive path (not a
+# name that reads as a live entry); the root archive keeps the root's project
+# exclusion; lessons paragraphs never reach the hint (--find reads them).
+AP="$T/arch-pool"; AR="$T/arch-root"; mkdir -p "$AP/_archive" "$AR/_archive" "$CW/CONTEXT/projects"
+for n in 1 2 3 4 5 6 7 8; do
+  entry "$AP" "reference-apfill-$n" reference "Unrelated note $n about badges kiosks and docks" "2026-09-0${n}T10:00:00Z"
+  entry "$AR" "reference-arfill-$n" reference "General note $n about monitors routers and modems" "2026-08-0${n}T10:00:00Z"
+done
+entry "$AP/_archive" feedback-print-spooler-laser-stall feedback "Restart the print spooler service after a laser driver push stalls the queue" 2026-09-20T10:00:00Z
+entry "$AR/_archive" reference-firewall-split-tunnel-vpn reference "Firewall mobile VPN split tunnel needs the allowed subnets listed per user group" 2026-09-21T10:00:00Z
+entry "$AR/_archive" project-quokka-migration-cutover project "Quokka migration workstream cutover list and the quokka freeze window" 2026-09-22T10:00:00Z
+longd="Restart the walrus gateway firmware after a walrus rollback, $(python3 -I -c 'print("then check the walrus logs again and again " * 8)')"
+entry "$AP/_archive" reference-walrus-gateway-rollback-firmware reference "$longd" 2026-09-23T10:00:00Z
+printf '## Narwhal tusk\n\nNarwhal tusk calibration: hold the narwhal tusk sensor for ten seconds.\n' > "$CW/CONTEXT/projects/zz-narwhal-lessons.md"
+ahint() { hint "$1" MEMORY_INDEX_DIR="$AP" MEMORY_DIGEST_ROOT_DIR="$AR"; }
+APR="$(cd "$AP" && pwd -P)"; ARR="$(cd "$AR" && pwd -P)"
+out="$(ahint "the print spooler is stalled again after the laser driver push, restart the spooler service?")"
+# (A long temp path leaves the description little room: only its start is checked.)
+[[ "$out" == "Relevant memory: $APR/_archive/feedback-print-spooler-laser-stall.md: Re"* ]] \
+  && ok "archive: this pool's archived entry is hinted under its archive path" || bad "this-pool archive hint" "$out"
+out="$(ahint "how do I set the firewall mobile VPN split tunnel allowed subnets for a user group")"
+[[ "$out" == *"Relevant memory: $ARR/_archive/reference-firewall-split-tunnel-vpn.md: Fi"* ]] \
+  && ok "archive: the root pool's archived entry is hinted under its archive path" || bad "root archive hint" "$out"
+out="$(ahint "what is on the quokka migration cutover list and when is the quokka freeze window")"
+! grep -q 'quokka' <<< "$out" && ok "archive: the root archive's type project entry is not hinted from a project cwd" \
+  || bad "root archive project entry hinted" "$out"
+out="$(ahint "walrus gateway firmware rollback, restart the walrus gateway and check the walrus logs")"
+wpre="Relevant memory: $APR/_archive/reference-walrus-gateway-rollback-firmware.md: "
+if [[ "$out" == "$wpre"* ]] && [[ "$out" == *"..." ]] \
+   && { [ "$(printf '%s' "$out" | wc -m)" -le 200 ] || [ "${#wpre}" -gt 186 ]; }; then
+  ok "a long description is cut to the 200-character line; the archive path stays whole"
+else bad "line cut" "$out"; fi
+out="$(ahint "narwhal tusk calibration, how long do I hold the narwhal tusk sensor")"
+fnd="$(env HOME="$T/home" OPS_DIR="$CW" MEMORY_DIGEST_HOST="$HOST" OPS_STATE_DIR="$ST" MEMORY_INDEX_DIR="$AP" MEMORY_DIGEST_ROOT_DIR="$AR" \
+  python3 -I "$HERE/../memory-index" --find --ops "$CW" --cwd "$PROJ" narwhal tusk calibration sensor)"
+if [ -z "$out" ] && grep -q $'\tlessons\t.*zz-narwhal-lessons.md:3\t' <<< "$fnd"; then
+  ok "lessons: a strong lessons paragraph is never hinted (--find finds it)"
+else bad "lessons in the hint" "hint=$out find=$fnd"; fi
+rm -f "$CW/CONTEXT/projects/zz-narwhal-lessons.md"
+
 # 11. each entry once per session (the same few entries otherwise repeat on every prompt).
 # RED PROOF: the previous hook printed the same line
 # for the same session every time, so the second and third checks below fail on it.

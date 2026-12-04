@@ -283,6 +283,15 @@ In order:
     `$HOME`; idempotent; merges into the existing file without touching other
     keys. A second profile via `CLAUDE_CONFIG_DIR` is not covered
     automatically.
+11. **Keep the nightly memory settle current where it is installed.** The
+    settle (`memory-index --settle`) archives what each memory pool's digest
+    cannot describe, committing in this checkout. It is off until a box's
+    named rollout installs its units, the local-mode drop-in and
+    `~/.config/ops/memory-settle.env` and enables the timer
+    (`.claude-config/bin/README.md`, "The nightly memory settle"). Deploy only
+    brings copies that are already installed current: it never installs a
+    first one, never creates the env file and never enables or starts the
+    timer, so an update never starts the settle on a box by itself.
 
 On a host where a T3 Code runtime is present, deploy ends with a pointer to the
 one-time browser setup ("T3 Code hosts" below); it never runs it.
@@ -504,7 +513,8 @@ Stage 2 deploy scripts.
   settings carry.
 
 - **Destructive-tool tests run in a sandbox:** every suite that runs a tool
-  that deletes or moves files (branch-gc, pre-compact, memory-init, deploy, session-end)
+  that deletes or moves files (branch-gc, pre-compact, memory-init, deploy, session-end,
+  the memory settle)
   refuses to start outside `.claude-config/bin/sandbox-run`,
   which needs `bwrap` (bubblewrap; `apt install bubblewrap`).
   `verify-ops.sh` check 24 fails a suite that names one of those tools

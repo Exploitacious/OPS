@@ -182,37 +182,143 @@ _memory_index_native_size() {
   [ -z "$over" ] && ok "all memory indexes under 24KB" || warn "memory index over 24KB limit (entries truncate; prune the pool):$over"
 }
 
-# 6b. Memory pool entry cap. A pool past POOL_CAP entries (memory-index; 60 when
-# it names none) holds more than the digest can describe, so the rest arrive by
-# name only or not at all. WARN only, never FAIL: a pool is the Operator's
-# content, and this gate never caps, prunes or blocks it; the warning offers
-# the prune. memory-index --check prints the generated index, one line
-# per entry, which is the count here; it exits 0 or 2 (an entry needs a name:
-# or title: backfill, not this check's finding), and its own cap is a stderr
-# WARN, never an exit code. Any other exit is a FAIL, as is a missing
-# memory-index: the index and digest hooks run the same tool, so a pool it
-# cannot read is a broken memory load, not a pool under the cap.
-check_memory_pool_cap() {
-  local idx="$OPS/.claude-config/bin/memory-index" py pool name out rc n cap over="" errs="" seen=0
-  [ -f "$idx" ] || { fail "memory-index missing: cannot count memory pool entries, and the memory hooks have nothing to run"; return; }
-  py="$(hook_python 2>/dev/null)" || { warn "no Python 3: cannot count memory pool entries"; return; }
-  cap="$(sed -n 's/^POOL_CAP = \([0-9][0-9]*\).*/\1/p' "$idx" | head -n 1)"; cap="${cap:-60}"
-  for pool in "$OPS/.claude-memory"/*/; do
-    [ -d "$pool" ] || continue
-    pool="${pool%/}"; name="${pool##*/}"; seen=$((seen + 1))
-    out="$("$py" -I "$idx" --check "$pool" 2>/dev/null)"; rc=$?
-    case "$rc" in
-      0|2)
-        n="$(printf '%s\n' "$out" | grep -c .)"
-        [ "$n" -gt "$cap" ] && over="$over $name($n)" ;;
-      *) errs="$errs $name(exit $rc)" ;;
-    esac
-  done
-  [ -z "$errs" ] || fail "memory pool entries could not be counted (memory-index --check failed):$errs"
-  [ -z "$over" ] || warn "memory pool over the ${cap}-entry cap (the digest names or drops the rest; prune the pool when you choose):$over"
-  if [ -z "$errs$over" ]; then
-    if [ "$seen" -eq 0 ]; then ok "no memory pools to cap"; else ok "every memory pool is within the ${cap}-entry cap ($seen pools)"; fi
+# 6b. The memory settle runs. The nightly mover, memory-index --settle
+# (memory-settle.timer, 03:10, installed per box by its named rollout), is what keeps
+# every pool's entries described at boot without anyone pruning; it replaced the
+# 60-entry pool cap warning that was the old 6b. A mover that dies would let the pools
+# overflow again silently, so this is the one check that says the mover itself is
+# broken. It reads only two files: the env file ~/.config/ops/memory-settle.env and the
+# status file ${OPS_STATE_DIR:-~/.local/state/ops}/memory-settle-status.json that every
+# run writes (schema 1: last_attempt_at, last_attempt_result of ok, noop, failed or
+# disabled, last_success_at, error, pending_delivery). It judges run status, never a
+# systemd success and never a file's mtime, with one exception named below.
+#   SKIP (an OK line that says SKIP): no env file (the settle is not installed here, the
+#     default on every box until its rollout), the env file's MEMORY_SETTLE_OWNER is not 1
+#     (this box did not opt in), MEMORY_SETTLE is 0 there (turned off on purpose), or the
+#     last run recorded "disabled" in the last 48 hours. A SKIP never fails and never nags.
+#   OK: a success (ok, or noop, a night with nothing past the digest fit) under 48 hours
+#     old and a latest attempt that did not fail. Protected-only and no-op runs are
+#     successes. Opted in with no run recorded yet is OK for 48 hours after the env file
+#     was last edited (the opt-in time; the first run follows the opt-in by a night at
+#     most), then a FAIL: that is the one use of an mtime.
+#   FAIL: a latest attempt of failed (even with a recent success), no success recorded, a
+#     success older than 48 hours (a timer that stopped, or a box that stayed off for two
+#     nights), a status file that is missing after the grace, unreadable, not JSON, schema
+#     other than 1, or with a field the check reads missing or malformed, and an
+#     unreadable env file. Every FAIL names the two repair commands and the off switch.
+# It only reads: a red line here is one this box's own mover earned.
+check_memory_settle() {
+  local envf="$HOME/.config/ops/memory-settle.env" st="${OPS_STATE_DIR:-$HOME/.local/state/ops}/memory-settle-status.json"
+  local shown="$envf" line name val owner="" off="" verdict kind msg repair
+  case "$envf" in "$HOME"/*) shown="~${envf#"$HOME"}" ;; esac
+  repair="run systemctl --user status memory-settle.service, then memory-index --settle --dry-run (it writes nothing); to stop it on purpose set MEMORY_SETTLE=0 in $shown"
+  if [ ! -e "$envf" ] && [ ! -L "$envf" ]; then
+    ok "memory settle: SKIP (no $shown: the nightly settle is not installed or not opted in on this box)"; return
   fi
+  if [ ! -f "$envf" ] || [ ! -r "$envf" ]; then
+    fail "memory settle: cannot read $shown (not a readable regular file), so whether this box opted in is unknown; fix or remove it, then $repair"; return
+  fi
+  # The same last-assignment-wins read systemd gives an EnvironmentFile, with the
+  # surrounding quotes it accepts removed; comment lines are skipped.
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*(MEMORY_SETTLE_OWNER|MEMORY_SETTLE)=(.*)$ ]] || continue
+    name="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[2]}"
+    val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"
+    case "$val" in \"*\") val="${val#\"}"; val="${val%\"}" ;; \'*\') val="${val#\'}"; val="${val%\'}" ;; esac
+    if [ "$name" = MEMORY_SETTLE_OWNER ]; then owner="$val"; else off="$val"; fi
+  done < "$envf"
+  if [ "$owner" != 1 ]; then
+    ok "memory settle: SKIP (this box did not opt in: MEMORY_SETTLE_OWNER is not 1 in $shown)"; return
+  fi
+  if [ "$off" = 0 ]; then
+    ok "memory settle: SKIP (turned off on purpose: MEMORY_SETTLE=0 in $shown)"; return
+  fi
+  if ! verdict="$(timeout 10 python3 -I - "$st" "$envf" 2>&1 <<'PY'
+import datetime as dt
+import json
+import os
+import sys
+import time
+
+LIMIT_H = 48
+FUTURE_S = 300
+
+
+def stamp(raw, name):
+    if not isinstance(raw, str):
+        raise ValueError(name + " is not a timestamp string")
+    try:
+        t = dt.datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
+    except ValueError:
+        raise ValueError(name + " is not ISO 8601: " + raw[:40])
+    if t.tzinfo is None:
+        raise ValueError(name + " has no timezone offset")
+    return t.timestamp()
+
+
+def say(kind, message):
+    print(kind + "\t" + " ".join(str(message).split()))
+    sys.exit(0)
+
+
+path, envf = sys.argv[1], sys.argv[2]
+now = time.time()
+try:
+    with open(path, encoding="utf-8") as fh:
+        s = json.load(fh)
+except FileNotFoundError:
+    # Opted in but no run recorded: the opt-in time is the env file's last edit.
+    waited = (now - os.path.getmtime(envf)) / 3600
+    if waited <= LIMIT_H:
+        say("ok", "opted in %.1f h ago and no settle run is recorded yet; the first run is due, and this fails after %d h" % (max(waited, 0.0), LIMIT_H))
+    say("fail", "opted in %.1f h ago and no settle run is recorded at %s, so the timer never ran or the mover never wrote its status" % (waited, path))
+except (OSError, ValueError) as exc:
+    say("bad", exc)
+try:
+    if not isinstance(s, dict):
+        raise ValueError("not a JSON object")
+    if s.get("schema") != 1:
+        raise ValueError("schema is %r and this check reads 1" % (s.get("schema"),))
+    result = s.get("last_attempt_result")
+    if result not in ("ok", "noop", "failed", "disabled"):
+        raise ValueError("last_attempt_result is %r, not ok, noop, failed or disabled" % (result,))
+    attempt = stamp(s.get("last_attempt_at"), "last_attempt_at")
+    raw_success = s.get("last_success_at")
+    success = None if raw_success is None else stamp(raw_success, "last_success_at")
+    for label, t in (("last_attempt_at", attempt), ("last_success_at", success)):
+        if t is not None and t - now > FUTURE_S:
+            raise ValueError(label + " is in the future")
+except (ValueError, TypeError) as exc:
+    say("bad", exc)
+when = s["last_attempt_at"]
+if result == "disabled" and (now - attempt) / 3600 <= LIMIT_H:
+    say("skip", "the last settle run, %s, recorded the result disabled" % when)
+if result == "failed":
+    detail = ""
+    if s.get("error"):
+        detail += ": " + str(s["error"])[:200]
+    if s.get("pending_delivery"):
+        detail += " (a commit is pending delivery: %s)" % json.dumps(s["pending_delivery"])[:60]
+    say("fail", "the latest settle attempt FAILED at %s%s" % (when, detail))
+if success is None:
+    say("fail", "no successful settle is recorded (the latest attempt, %s, was %s)" % (when, result))
+age = (now - success) / 3600
+if age > LIMIT_H:
+    say("fail", "the last successful settle was %.1f h ago (%s), over the %d h limit; the latest attempt was %s at %s" % (age, s["last_success_at"], LIMIT_H, result, when))
+say("ok", "last success %.1f h ago (%s), limit %d h; latest attempt %s at %s" % (age, s["last_success_at"], LIMIT_H, result, when))
+PY
+)"; then
+    fail "memory settle: the status reader failed (${verdict:-no output}) on $st; $repair"; return
+  fi
+  kind="${verdict%%$'\t'*}"; msg="${verdict#*$'\t'}"
+  case "$kind" in
+    ok)   ok "memory settle: $msg" ;;
+    skip) ok "memory settle: SKIP ($msg)" ;;
+    fail) fail "memory settle: $msg; $repair" ;;
+    bad)  fail "memory settle: the status file $st is unreadable or malformed ($msg); $repair" ;;
+    *)    fail "memory settle: the status reader returned an unexpected result ($verdict); $repair" ;;
+  esac
 }
 
 # 7. NOTES/ root holds only the MASTER/ vault.
@@ -850,11 +956,19 @@ check_identity_exclusion() {
 #   session-end       starts branch-gc --apply on the thread's repos and moves
 #                     the thread's billing stamps into an archive
 #   grabit            recursively clears/removes its environment-selected staging dir
+#   memory_settle.py  moves memory entries into and out of <pool>/_archive/ and
+#                     commits them in the owner's checkout (memory-index --settle,
+#                     --restore)
+#   memory-backfill-modified  rewrites memory entries in place (--apply)
+#   desk              `desk lapse` and `desk keep` move rows between the owner's rulings
+#                     file and its archive, swap both in and commit them, and a recovery
+#                     run removes a new archive it made; `desk commit-review` and
+#                     `desk undo` rewrite and commit the owner's rulings the same way
 # Not listed, by the same rule: session-briefing.sh (reads only),
 # daily-sync.sh (commits and pulls its own checkout; its gc stage is branch-gc,
 # reached only through a stub in the suites that cover it), and tools that
 # replace only their own output or state file.
-OPS_DESTRUCTIVE_TOOLS=(branch-gc pre-compact.sh memory-init deploy.sh session-end grabit)
+OPS_DESTRUCTIVE_TOOLS=(branch-gc pre-compact.sh memory-init deploy.sh session-end grabit memory_settle.py memory-backfill-modified desk)
 # Suites that must carry the guard although the name check cannot see why. The three
 # T3 suites: t3-api.sh and compact-cycle.sh delete nothing, but they send messages into
 # and settle threads on a real T3 server, and the box that runs a suite usually runs one
@@ -866,12 +980,21 @@ OPS_DESTRUCTIVE_TOOLS=(branch-gc pre-compact.sh memory-init deploy.sh session-en
 # a refactor that builds the name at run time must not drop its guard.
 # rest-stop-test.py runs the real compact-cycle.sh worker against a fake t3-api.sh and
 # renames batons under its run dir, so it is listed for the same reason as the T3 suites.
+# The two memory settle suites run the real mover (through memory-index, which names
+# memory_settle.py only at run time) and deploy's unit step against throwaway trees, so a
+# refactor that stops naming the tool must not drop their guard. The three desk suites run the
+# real desk, which rewrites and commits an owner's rulings in fixture repositories, for the same reason.
 OPS_SANDBOX_SUITES=(
   .claude-config/bin/tests/t3-api-test.sh
   .claude-config/bin/tests/t3-api-v2-safety-test.py
   .claude-config/bin/tests/compact-cycle-t3-test.sh
   .claude-config/bin/tests/session-end-test.py
   .claude-config/bin/tests/rest-stop-test.py
+  .claude-config/bin/tests/memory-settle-test.py
+  .claude-config/bin/tests/memory-settle-timer-test.sh
+  .claude-config/bin/tests/desk-test.py
+  .claude-config/bin/tests/desk-lapse-test.py
+  .claude-config/bin/tests/desk-review-test.py
 )
 check_sandbox_guards() {
   local b="$OPS/.claude-config/bin" f miss="" out rc summary v t py
@@ -924,7 +1047,7 @@ main() {
   check_linerefs
   check_citations
   check_memory_indexes
-  check_memory_pool_cap
+  check_memory_settle
   check_notes_root
   check_secrets
   check_skills_index

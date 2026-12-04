@@ -1,0 +1,3737 @@
+#!/usr/bin/env python3
+"""desk: a read-only check of the AI context on this box. It reports only what it can prove is wrong.
+
+Usage:
+  desk                 scan, print readable text, refresh the cache
+  desk --json          scan, print the full record as JSON, refresh the cache
+  desk --counts        scan, print bounded integer counts and a coverage word only; never writes the cache
+  desk --line          print the cached one-line briefing text (nothing when there is nothing to show);
+                       never scans
+  desk --root PATH --state-dir PATH --pin SHA --cache FILE --no-cache --mode owner|team
+                       overrides (tests and the weekly collector use them)
+  desk lapse           move each setup ruling past its review date to CONTEXT/standing-orders-archive.md,
+                       in one commit of those two files, and leave a one-time notice for the briefing
+  desk keep DATE AREA  keep the ruling with that identity: an active setup row becomes a preference; a
+                       lapsed one comes back from the archive as a preference. Twice is a no-op.
+  (lapse and keep take --root and --state-dir too; see "Writes" below)
+  desk review [--json] [--all]   at most ten of the owner's rulings to keep, narrow or retire; read-only
+  desk commit-review [--file F]  apply the owner's answers (JSON, stdin by default) in one checked commit
+  desk undo            reverse the latest commit-review commit while no path it wrote has changed since
+  (the owner review, clean desk piece D: see its block at the end of this file and bin/README.md)
+
+What it proves (each only when the evidence is exact):
+  stale_core        a core file (CONTEXT/core.md, foreman.md, how-i-work.md) that differs from the pinned
+                    template version and whose bytes equal either an older template version or one older
+                    version with one later template commit's patch replayed on it: nothing the owner wrote
+                    is in it, so the template can replace it. A readable difference with no such match is
+                    reported as `unresolved_core` (an owner edit is possible) and is never a defect.
+  dead_references   in the always-loaded files: an exact retired model id in an active instruction, a required
+                    literal repo path that does not exist, a required skill that is not installed.
+  rulings           rows of CONTEXT/standing-orders.md with a Kind column: a row with no valid kind, a setup
+                    row past its review date still in the table.
+  duplicate_pools   two memory pool directories whose entries are byte-identical file for file. Local only.
+  worth_a_look      a separate list, never a defect: a ruling that says it overrides a core default and is
+                    older than the last template change to that file.
+  size              bytes per always-loaded file and the total. A measurement, never a finding.
+Coverage that could not be read is listed under `unread` and the one-line text says so; it is never "clean".
+
+Two boxes, one file. The owner's box (marker file .claude-config/ops-port-ref, state dir
+~/.local/state/cowork) has no stale-core check: that tree is where the template comes from. A team box
+(root ~/OPS, state dir ${OPS_STATE_DIR:-~/.local/state/ops}) reads its template pin from
+.claude-config/ops-upstream-ref (`last_synced=`); DESK_PIN or --pin supplies a controller's effective pin.
+
+Template history is read from objects already in the checkout. desk never fetches, never adds a remote and
+never takes an object by URL: an absent object is `unread`. The replay proof runs in a throwaway directory
+with its own empty git config, with no link to the checkout.
+
+The scan writes one file, desk-last.json in the state dir (atomic rename), and temp files outside the
+checkout. Exit codes: 0 the scan finished (coverage may be incomplete: read `unread`); 1 the scan itself
+could not run (the cache is left as it was); 2 usage.
+
+Writes (lapse and keep; clean desk piece C). The only commands that change the checkout, and only
+CONTEXT/standing-orders.md and CONTEXT/standing-orders-archive.md, through CheckedWrite: the team sync's
+flock on the checkout directory, refusal on any dirty, staged, symlinked or unparseable file, an operation
+in progress, a detached or unborn HEAD or an executable commit hook, atomic replacement with a re-read
+before each rename under git's index.lock, a journal in the state dir that the next run uses to finish or
+undo an interrupted write, and a plumbing commit of exactly the planned bytes (commit-tree on the captured
+HEAD, update-ref with it as the expected old value); the owner's index changes only for those paths. A row is in force through its review
+date and lapses on the first run after it (the same rule as the scan's setup_overdue). A table with no
+Kind column is never judged and never touched. Exit codes: 0 done or nothing to do; 1 refused or failed
+with nothing changed (or with the reason it could not be undone named); 2 usage.
+
+Later pieces add subcommands through COMMANDS and reuse parse_rulings_table() and CheckedWrite.
+"""
+import argparse
+import base64
+import datetime
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+SCHEMA = 1
+CACHE_NAME = "desk-last.json"
+CACHE_MAX_AGE = 8 * 86400            # the briefing shows nothing from a cache older than this
+CORE_PATHS = ("CONTEXT/core.md", "CONTEXT/foreman.md", "CONTEXT/how-i-work.md")
+KINDS = ("setup", "preference", "guardrail")
+ZERO = "0" * 40
+REGULAR_MODES = ("100644", "100755")
+GIT_TIMEOUT = 60
+MAX_HISTORY = 120                    # template commits per core file the replay will consider
+MAX_REPLAYS = 4000                   # patch applications per core file
+MAX_FILE_BYTES = 4 * 1024 * 1024
+MAX_UNREAD = 40                      # unread entries kept in the record; the count stays exact
+MIN_POOL_ENTRIES = 2                 # a pool this small is not worth calling a duplicate of another
+MAX_POOL_ENTRIES = 20000
+MAX_IMPORT_DEPTH = 5
+ACTIVE_REL = "CONTEXT/standing-orders.md"
+ARCHIVE_REL = "CONTEXT/standing-orders-archive.md"
+NOTICE_NAME = "desk-lapse-notice.json"   # the pending-notice receipt; never the scan cache (a scan cannot erase it)
+SHOWN_NAME = "desk-lapse-shown"          # event ids the briefing has shown, one per line; only the briefing appends
+JOURNAL_NAME = "desk-write-journal.json" # an unfinished write's before and after bytes, for the next run to undo
+LAPSED_RECENT_DAYS = 7                   # counts.rulings_lapsed_recent: the weekly collector's report period
+NOTICE_KEEP_DAYS = 30                    # receipt events older than this are dropped (shown or not)
+LOCK_WAIT = 30                           # seconds to wait for the team sync's flock on the checkout
+# ponytail: no size threshold yet. The plan sets it from the first fleet measurements before release;
+# until then size is reported, never judged. Set DESK_SIZE_THRESHOLD (bytes) to see the report path.
+SIZE_THRESHOLD = None
+
+# The retired and banned model ids come from CONTEXT/model-roles.md (its Retired and Banned rows). A box with
+# no model-roles.md (the older layouts) uses this copy, taken from those rows on 2026-12-04, and says so in
+# its coverage notes.
+BUILTIN_RETIRED = ("claude-sonnet-5", "claude-opus-4-8", "claude-opus-5")
+BUILTIN_HAIKU_ALLOWED = ("claude-haiku-5-5",)
+
+# Words that make a mention indeterminate, so it is skipped instead of flagged. Precision over recall: the
+# check reports only what it can prove, so any sign that a mention is conditional, an example, historical or
+# a ban keeps it out.
+OPTIONAL_RE = re.compile(
+    r"\b(optional(?:ly)?|exists?|existing|present|available|unavailable|missing|absent|fall(?:s|ing)? ?back|"
+    r"fallback|failing that|e\.g\.|i\.e\.|for example|for instance|such as|examples?|placeholders?|samples?|"
+    r"draft|pending|proposed|planned|future|when built|once built|to be built)\b|"
+    # "when the Operator keeps one", "if you use it", "where a box has one": a condition on the path's existence
+    r"\b(?:if|when|whenever|where|unless)\b[^|]*?\b(?:keeps?|kept|has|have|having|uses?|runs?|wants?|chooses?|"
+    r"needs?|maintains?|owns?|configured|installed|enabled|set up|writes?|creates?|created|there (?:is|are))\b", re.I)
+HISTORICAL_RE = re.compile(
+    r"\b(was|were|formerly|previously|used to|until|retired|removed|replaced|replaces|superseded|supersedes|"
+    r"deprecated|legacy|older|obsolete|no longer|historical(?:ly)?|moved to|renamed|dropped|old)\b", re.I)
+NEGATION_RE = re.compile(
+    r"\b(banned?|bans|never|not|nothing may|nothing|instead|tripwire|forbidden|avoid|except|must not|do not|"
+    r"don't|doesn't|isn't|aren't|without)\b|n't\b", re.I)
+PLACEHOLDER_RE = re.compile(r"[<>*{}$?|\\]|\.\.\.|YYYY|NNN|\bXXX\b|<[^>]*>")
+ABBREV_RE = re.compile(r"\b(e\.g\.|i\.e\.|vs\.|etc\.|cf\.|approx\.)", re.I)
+# Directories whose contents are made on demand or cloned later; a missing file under one is not a dead path.
+ON_DEMAND_PREFIXES = ("CONTEXT/projects/", "NOTES/", "DELIVERABLES/", "PROJECTS/", "ARCHIVE/", ".claude-memory/",
+                      ".claude-handoffs/", "SKILLS/_")
+CHECKED_HOME_PREFIXES = ("~/COWORK/", "~/OPS/")
+CHECKED_ROOT_PREFIXES = ("CONTEXT/", "SKILLS/", ".claude-config/")
+OLD_LAYOUT_CONTEXT = ("about-me.md", "brand-voice.md", "operating-doctrine.md", "foreman-charter.md")
+
+
+class ScanError(Exception):
+    """The scan itself cannot run. The cache keeps its previous content."""
+
+
+class GitUnavailable(Exception):
+    """A git read failed (no git, a timeout, a bad object); the caller records `unread`."""
+
+
+# ---------------------------------------------------------------------------------------------------
+# small helpers
+
+def today():
+    forced = os.environ.get("DESK_TODAY")
+    if forced:
+        return datetime.date.fromisoformat(forced)
+    return datetime.date.today()
+
+
+def read_bytes(path):
+    with open(path, "rb") as fh:
+        data = fh.read(MAX_FILE_BYTES + 1)
+    if len(data) > MAX_FILE_BYTES:
+        raise OSError("file larger than %d bytes" % MAX_FILE_BYTES)
+    return data
+
+
+def read_text(path):
+    return read_bytes(path).decode("utf-8", errors="replace")
+
+
+def blob_oid(data):
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def inside(path, parent):
+    path = os.path.realpath(path)
+    parent = os.path.realpath(parent)
+    return path == parent or path.startswith(parent + os.sep)
+
+
+def parse_date(text):
+    try:
+        return datetime.date.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def clip(text, n):
+    text = " ".join(str(text).split())
+    return text if len(text) <= n else text[: n - 1] + "..."
+
+
+# ---------------------------------------------------------------------------------------------------
+# context: where this scan runs
+
+class Ctx:
+    def __init__(self, root, mode, state_dir, pin, pin_source):
+        self.root = os.path.realpath(root)
+        self.home = os.path.expanduser("~")
+        self.mode = mode
+        self.state_dir = state_dir
+        self.pin = pin
+        self.pin_source = pin_source
+        self.unread = []
+        self.notes = []
+        self.skipped = {"optional": 0, "historical": 0, "placeholder": 0, "negated": 0}
+        self.broken_links = []           # dead symlinks in a rules folder; check_dead_references reports them
+        self._git_facts = None
+        self._history = {}
+
+    def add_unread(self, check, subject, reason):
+        self.unread.append({"check": check, "subject": subject, "reason": reason})
+
+    def note(self, text):
+        if text not in self.notes:
+            self.notes.append(text)
+
+    def disp(self, path):
+        """A path for the record: relative to the harness root, else ~-relative, else absolute."""
+        for p in (os.path.abspath(path), os.path.realpath(path)):
+            if p == self.root or p.startswith(self.root + os.sep):
+                return os.path.relpath(p, self.root)
+        for p in (os.path.abspath(path), os.path.realpath(path)):
+            if p.startswith(self.home + os.sep):
+                return "~/" + os.path.relpath(p, self.home)
+        return path
+
+
+def git(ctx, args):
+    """Run a read-only git command in the checkout. Optional locks off so nothing refreshes the index."""
+    env = dict(os.environ)
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
+        env.pop(key, None)
+    env.update({"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C", "GIT_PAGER": "cat"})
+    cmd = ["git", "-c", "core.fsmonitor=false", "-C", ctx.root] + list(args)
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=GIT_TIMEOUT, env=env)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GitUnavailable("git did not run: %s" % exc)
+    return proc.returncode, proc.stdout, proc.stderr.decode("utf-8", errors="replace")
+
+
+def git_facts(ctx):
+    """(shallow, object_format_is_sha1): whether the checkout's history is complete enough to prove from."""
+    if ctx._git_facts is None:
+        rc, out, err = git(ctx, ["rev-parse", "--is-shallow-repository", "--show-object-format"])
+        if rc != 0:
+            raise GitUnavailable("not a git checkout: %s" % clip(err, 120))
+        words = out.decode().split()
+        ctx._git_facts = (words[:1] == ["true"], words[1:2] == ["sha1"])
+    return ctx._git_facts
+
+
+def tmp_git(args, cwd, stdin=None):
+    """git in a throwaway directory: its own empty config, no repository, no network."""
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C", "GIT_CONFIG_GLOBAL": os.devnull,
+           "GIT_CONFIG_SYSTEM": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
+           "HOME": cwd}
+    cmd = ["git", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "-c", "diff.mnemonicPrefix=false",
+           "-c", "diff.noprefix=false", "-c", "apply.whitespace=nowarn"] + list(args)
+    try:
+        proc = subprocess.run(cmd, cwd=cwd, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=GIT_TIMEOUT, env=env)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GitUnavailable("git did not run: %s" % exc)
+    return proc.returncode, proc.stdout
+
+
+# ---------------------------------------------------------------------------------------------------
+# mode, layout and pin
+
+def detect_mode(root):
+    """The owner's box carries .claude-config/ops-port-ref (the port's receipt); no team box does."""
+    marker = os.path.join(root, ".claude-config", "ops-port-ref")
+    return "owner" if os.path.isfile(marker) else "team"
+
+
+def default_state_dir(mode):
+    home = os.path.expanduser("~")
+    if mode == "owner":
+        return os.environ.get("COWORK_STATE_DIR") or os.path.join(home, ".local", "state", "cowork")
+    return os.environ.get("OPS_STATE_DIR") or os.path.join(home, ".local", "state", "ops")
+
+
+def read_pin(root):
+    """last_synced from .claude-config/ops-upstream-ref, or None."""
+    path = os.path.join(root, ".claude-config", "ops-upstream-ref")
+    try:
+        text = read_text(path)
+    except OSError:
+        return None
+    for line in text.splitlines():
+        key, _, value = line.strip().partition("=")
+        if key == "last_synced" and re.fullmatch(r"[0-9a-f]{40}", value.strip()):
+            return value.strip()
+    return None
+
+
+def detect_layout(root, mode):
+    ctxdir = os.path.join(root, "CONTEXT")
+    has = lambda name: os.path.isfile(os.path.join(ctxdir, name))
+    if mode == "owner":
+        return "owner"
+    if has("core.md") and has("standing-orders.md"):
+        return "standing-orders"
+    if has("core.md") and has("working-preferences.md"):
+        return "working-preferences"
+    if has("core.md"):
+        return "unknown"
+    if has("working-preferences.md"):
+        return "fork"
+    return "unknown"
+
+
+# ---------------------------------------------------------------------------------------------------
+# prose scanning: units, sentences, references
+
+class Unit:
+    """A paragraph, list item, heading or table row outside fences and comments, with its line numbers."""
+
+    def __init__(self):
+        self.lines = []
+
+    def add(self, no, text):
+        self.lines.append((no, text))
+
+    @property
+    def text(self):
+        return " ".join(t.strip() for _, t in self.lines)
+
+    def line_at(self, offset):
+        pos = 0
+        for no, t in self.lines:
+            pos += len(t.strip()) + 1
+            if offset < pos:
+                return no
+        return self.lines[-1][0]
+
+
+FENCE_RE = re.compile(r"^\s*(```|~~~)")
+BLOCK_START_RE = re.compile(r"^(#{1,6}\s|[-*+]\s|\d+[.)]\s)")
+
+
+def prose_units(text):
+    """Split markdown into units, dropping fenced code (examples) and HTML comments."""
+    units, cur = [], None
+    in_fence, fence_tok, in_comment = False, None, False
+
+    def flush():
+        nonlocal cur
+        if cur is not None and cur.lines:
+            units.append(cur)
+        cur = None
+
+    for no, raw in enumerate(text.split("\n"), 1):
+        line = raw.rstrip("\r")
+        m = FENCE_RE.match(line)
+        if in_fence:
+            if m and m.group(1) == fence_tok:
+                in_fence = False
+            continue
+        if m:
+            flush()
+            in_fence, fence_tok = True, m.group(1)
+            continue
+        s = line
+        if in_comment:
+            end = s.find("-->")
+            if end < 0:
+                continue
+            s, in_comment = s[end + 3:], False
+        while True:
+            start = s.find("<!--")
+            if start < 0:
+                break
+            end = s.find("-->", start + 4)
+            if end < 0:
+                s, in_comment = s[:start], True
+                break
+            s = s[:start] + " " + s[end + 3:]
+        stripped = s.strip()
+        if not stripped:
+            flush()
+            continue
+        if stripped.startswith("|"):
+            flush()
+            cur = Unit()
+            cur.add(no, s)
+            flush()
+            continue
+        if BLOCK_START_RE.match(stripped):
+            flush()
+            cur = Unit()
+            cur.add(no, s)
+            if stripped.startswith("#"):
+                flush()
+            continue
+        if cur is None:
+            cur = Unit()
+        cur.add(no, s)
+    flush()
+    return units
+
+
+def sentence_spans(text):
+    """(start, end) of each sentence in a unit's text. Abbreviation and code-span periods do not split."""
+    masked = ABBREV_RE.sub(lambda m: m.group(0).replace(".", "\x00"), text)
+    masked = re.sub(r"`[^`\n]*`", lambda m: m.group(0).replace(".", "\x00"), masked)
+    spans, start = [], 0
+    for m in re.finditer(r"(?<=[.!?])\s+(?=[A-Z`\[(*\"'])", masked):
+        spans.append((start, m.start()))
+        start = m.end()
+    spans.append((start, len(text)))
+    return spans
+
+
+def sentence_of(text, offset):
+    for s, e in sentence_spans(text):
+        if s <= offset < max(e, s + 1):
+            return text[s:e]
+    return text
+
+
+def conditional_reason(sentence, negation=False):
+    """Why a mention is indeterminate (optional, example, historical, negated), or None.
+    Inline code is blanked first: a path or id that happens to contain a trigger word ("missing-doc.md")
+    says nothing about the sentence around it."""
+    sentence = re.sub(r"`[^`\n]*`", " CODE ", sentence)
+    sentence = re.sub(r"\]\([^)\n]*\)", "] ", sentence)           # a link's target is a path, not prose
+    if OPTIONAL_RE.search(sentence):
+        return "optional"
+    if HISTORICAL_RE.search(sentence):
+        return "historical"
+    if negation and NEGATION_RE.search(sentence):
+        return "negated"
+    return None
+
+
+CODE_SPAN_RE = re.compile(r"`([^`\n]+)`")
+LINK_RE = re.compile(r"\[[^\]\n]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+IMPORT_RE = re.compile(r"(?<![\w@`/.-])@((?:~/|\.{1,2}/|/)[^\s`)\]>\"']*[\w])")
+SKILL_RE = re.compile(r"`([a-z0-9][a-z0-9:_-]*)`\s+skills?\b|\bskills?\s+`([a-z0-9][a-z0-9:_-]*)`")
+FILE_LIKE_RE = re.compile(r"^[\w.\-~/]+$")
+
+
+def clean_ref(tok):
+    t = tok.strip()
+    t = re.sub(r"#.*$", "", t)
+    t = re.sub(r":\d+(-\d+)?$", "", t)
+    return t.rstrip(".,;:")
+
+
+def checkable_path(ctx, token, base_dir, from_link):
+    """The absolute path a reference names when this check may judge it, else None."""
+    t = clean_ref(token)
+    if not t or " " in t or not FILE_LIKE_RE.match(t) or PLACEHOLDER_RE.search(t) or t.endswith("/"):
+        return None
+    if t.startswith("~/"):
+        if not t.startswith(CHECKED_HOME_PREFIXES):
+            return None
+        return os.path.join(ctx.home, t[2:])
+    if t.startswith(CHECKED_ROOT_PREFIXES):
+        if t.startswith(ON_DEMAND_PREFIXES):
+            return None
+        return os.path.join(ctx.root, t)
+    if from_link and not re.match(r"^[a-z][a-z0-9+.-]*:", t) and not t.startswith("/") and "." in os.path.basename(t):
+        return os.path.normpath(os.path.join(base_dir, t))
+    return None
+
+
+# ---------------------------------------------------------------------------------------------------
+# the always-loaded set
+
+def global_config_dirs(ctx):
+    dirs = []
+    primary = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(ctx.home, ".claude")
+    for d in (primary, os.path.join(ctx.home, ".claude-personal")):
+        if os.path.isdir(d) and d not in dirs:
+            dirs.append(d)
+    return dirs
+
+
+def collect_always_loaded(ctx, layout):
+    """[{path, role}] for every file a session loads at start, following real @imports."""
+    entries, seen = [], set()
+
+    def add(path, role):
+        real = os.path.realpath(path)
+        if real in seen:
+            return None
+        seen.add(real)
+        entry = {"path": path, "real": real, "role": role}
+        entries.append(entry)
+        return entry
+
+    for d in global_config_dirs(ctx):
+        p = os.path.join(d, "CLAUDE.md")
+        if os.path.isfile(p):
+            add(p, "global")
+    ctxdir = os.path.join(ctx.root, "CONTEXT")
+    repo = [("CLAUDE.md", "repo"), ("AGENTS.md", "repo"), ("CONTEXT/core.md", "core"),
+            ("CONTEXT/foreman.md", "core")]
+    if layout == "standing-orders":
+        repo.append(("CONTEXT/standing-orders.md", "rulings"))
+    if layout in ("working-preferences", "fork"):
+        repo.append(("CONTEXT/working-preferences.md", "rulings"))
+        repo.extend(("CONTEXT/" + n, "older-layout") for n in OLD_LAYOUT_CONTEXT)
+    for rel, role in repo:
+        p = os.path.join(ctx.root, rel)
+        if os.path.isfile(p):
+            add(p, role)
+    # After the repo files, so a rules link to CONTEXT/core.md (how a team box loads its core) keeps the
+    # core role when the two resolve to one file.
+    collect_rules(ctx, add)
+    # follow imports (depth-limited, cycle-safe) from every file added so far
+    frontier = [(e, 0) for e in list(entries)]
+    while frontier:
+        entry, depth = frontier.pop(0)
+        try:
+            text = read_text(entry["real"])
+        except OSError as exc:
+            entry["unreadable"] = str(exc)
+            ctx.add_unread("always_loaded", ctx.disp(entry["path"]), "cannot read: %s" % clip(exc, 80))
+            continue
+        entry["text"] = text
+        for unit in prose_units(text):
+            utext = unit.text
+            for m in IMPORT_RE.finditer(utext):
+                raw = m.group(1)
+                if PLACEHOLDER_RE.search(raw):
+                    continue
+                base = os.path.dirname(entry["real"])
+                target = os.path.expanduser(raw) if raw.startswith("~/") else (
+                    raw if raw.startswith("/") else os.path.normpath(os.path.join(base, raw)))
+                if os.path.isfile(target):
+                    if depth + 1 <= MAX_IMPORT_DEPTH:
+                        new = add(target, "import")
+                        if new is not None:
+                            frontier.append((new, depth + 1))
+                    continue
+                fb = import_fallback(ctx, raw, text)
+                if fb:
+                    ctx.note("import %s in %s is unresolved; the file names a fallback that exists (%s)" %
+                             (raw, ctx.disp(entry["path"]), fb))
+                else:
+                    ctx.add_unread("always_loaded", ctx.disp(entry["path"]),
+                                   "import %s does not resolve and the file names no fallback" % raw)
+    return entries
+
+
+def collect_rules(ctx, add):
+    """Every file under <config>/rules/, which Claude Code loads at start like CLAUDE.md. A team box loads
+    its core through ~/.claude/rules/ops-core.md -> ~/OPS/CONTEXT/core.md, so a link whose target is gone
+    means a session starts without that file: a dead reference, never a silent skip (one such link was
+    found on a team box on 2026-11-16). A folder that cannot be listed is unread."""
+    for d in global_config_dirs(ctx):
+        rules = os.path.join(d, "rules")
+        if not os.path.lexists(rules):
+            continue
+        if not os.path.isdir(rules):
+            ctx.add_unread("always_loaded", ctx.disp(rules), "the rules path is not a readable directory")
+            continue
+        walk_errors = []
+        for dirpath, dirnames, filenames in os.walk(rules, onerror=walk_errors.append):
+            if dirpath[len(rules):].count(os.sep) >= 3:
+                dirnames[:] = []
+            dirnames.sort()
+            for name in sorted(filenames + [n for n in dirnames if os.path.islink(os.path.join(dirpath, n))]):
+                p = os.path.join(dirpath, name)
+                if os.path.islink(p) and not os.path.exists(p):
+                    try:
+                        target = os.readlink(p)
+                    except OSError as exc:
+                        target = "unreadable link: %s" % clip(exc, 60)
+                    # the link's own path, not ctx.disp's realpath form (that would name the missing target)
+                    shown = ("~/" + os.path.relpath(p, ctx.home)) if p.startswith(ctx.home + os.sep) else p
+                    ctx.broken_links.append({"kind": "broken_link", "file": shown, "line": 0, "ref": target,
+                                             "context": "a rules link whose target does not exist"})
+                elif name.endswith(".md") and os.path.isfile(p):
+                    add(p, "rules")
+        for exc in walk_errors:
+            ctx.add_unread("always_loaded", ctx.disp(getattr(exc, "filename", None) or rules),
+                           "cannot list the rules folder: %s" % clip(exc, 80))
+
+
+def import_fallback(ctx, raw, text):
+    """The other harness alias of an unresolved ~/COWORK or ~/OPS import, when the file names it and it exists."""
+    for alias in ("~/COWORK/", "~/OPS/"):
+        if raw.startswith(alias):
+            tail = raw[len(alias):]
+            for other in ("~/COWORK/", "~/OPS/"):
+                cand = other + tail
+                if other != alias and cand in text and os.path.isfile(os.path.join(ctx.home, cand[2:])):
+                    return cand
+    return None
+
+
+# ---------------------------------------------------------------------------------------------------
+# size
+
+def check_size(ctx, entries):
+    files, total = [], 0
+    for e in entries:
+        try:
+            n = os.stat(e["real"]).st_size
+        except OSError:
+            continue
+        files.append({"path": ctx.disp(e["path"]), "bytes": n, "role": e["role"]})
+        total += n
+    threshold = SIZE_THRESHOLD
+    forced = os.environ.get("DESK_SIZE_THRESHOLD")
+    if forced and forced.isdigit():
+        threshold = int(forced)
+    return {"files": files, "total": total, "threshold": threshold,
+            "over_threshold": (total > threshold) if threshold else None}
+
+
+# ---------------------------------------------------------------------------------------------------
+# dead references
+
+def load_retired_models(ctx):
+    """(exact_ids, haiku_allowed, source) from model-roles.md's Retired and Banned rows, else the built-in copy."""
+    path = os.path.join(ctx.root, "CONTEXT", "model-roles.md")
+    if not os.path.isfile(path):
+        ctx.note("retired model ids: built-in list (this box has no CONTEXT/model-roles.md)")
+        return set(BUILTIN_RETIRED), set(BUILTIN_HAIKU_ALLOWED), "builtin"
+    try:
+        text = read_text(path)
+    except OSError as exc:
+        ctx.add_unread("dead_references", ctx.disp(path), "cannot read the retired model list: %s" % clip(exc, 80))
+        return set(), set(), "unreadable"
+    exact, allowed, found = set(), set(), False
+    for line in text.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) < 3 or not line.lstrip().startswith("|"):
+            continue
+        label = cells[0].replace("*", "").strip().lower()
+        if label not in ("retired", "banned"):
+            continue
+        found = True
+        for segment in cells[2].split(";"):
+            ids = re.findall(r"`([^`]+)`", segment)
+            if re.search(r"every haiku", segment, re.I):
+                allowed.update(i for i in ids)
+            else:
+                exact.update(i for i in ids if i.startswith("claude-"))
+    if not found:
+        ctx.add_unread("dead_references", ctx.disp(path), "no Retired or Banned row found in model-roles.md")
+        return set(BUILTIN_RETIRED), set(BUILTIN_HAIKU_ALLOWED), "builtin"
+    return exact, allowed, "model-roles.md"
+
+
+def model_patterns(exact):
+    pats = []
+    for mid in sorted(exact):
+        pats.append((mid, re.compile(r"(?<![A-Za-z0-9_.\-])" + re.escape(mid) + r"(?![A-Za-z0-9_]|-[A-Za-z0-9]|\.[0-9])")))
+    return pats
+
+
+HAIKU_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.\-])((?:anthropic\.|opencode/)?claude-[A-Za-z0-9._-]*haiku[A-Za-z0-9._:-]*)")
+
+
+def skill_lookup(ctx):
+    """Names of the skills a session can see, or None when the lookup could not be read."""
+    names, readable = set(), True
+    roots = [os.path.join(ctx.root, "SKILLS")] + [os.path.join(d, "skills") for d in global_config_dirs(ctx)]
+    for r in roots:
+        if not os.path.isdir(r):
+            continue
+        try:
+            for name in os.listdir(r):
+                skill_md = os.path.join(r, name, "SKILL.md")
+                if os.path.isfile(skill_md):
+                    names.add(name)
+                    try:
+                        for line in read_text(skill_md).splitlines()[:30]:
+                            if line.startswith("name:"):
+                                names.add(line.split(":", 1)[1].strip().strip("\"'"))
+                    except OSError:
+                        pass
+        except OSError:
+            readable = False
+    for d in global_config_dirs(ctx):
+        plug = os.path.join(d, "plugins")
+        if not os.path.isdir(plug):
+            continue
+        for dirpath, dirnames, filenames in os.walk(plug):
+            depth = dirpath[len(plug):].count(os.sep)
+            if depth > 6:
+                dirnames[:] = []
+                continue
+            if "SKILL.md" in filenames:
+                names.add(os.path.basename(dirpath))
+    return names if readable else None
+
+
+def check_dead_references(ctx, entries):
+    findings = []
+    exact, haiku_allowed, source = load_retired_models(ctx)
+    pats = model_patterns(exact)
+    skills = skill_lookup(ctx)
+    scanned = 0
+    for entry in entries:
+        text = entry.get("text")
+        if text is None:
+            continue
+        scanned += 1
+        base_dir = os.path.dirname(entry["real"])
+        shown = ctx.disp(entry["path"])
+        for unit in prose_units(text):
+            utext = unit.text
+            # retired model ids
+            hits = []
+            for mid, rx in pats:
+                hits.extend((m.start(), mid) for m in rx.finditer(utext))
+            for m in HAIKU_TOKEN_RE.finditer(utext):
+                tok = m.group(1).rstrip(".-")
+                if tok not in haiku_allowed:
+                    hits.append((m.start(), tok))
+            for off, mid in hits:
+                sentence = sentence_of(utext, off)
+                why = conditional_reason(sentence, negation=True)
+                if why:
+                    ctx.skipped["negated" if why == "negated" else why] += 1
+                    continue
+                findings.append({"kind": "retired_model", "file": shown, "line": unit.line_at(off), "ref": mid,
+                                 "context": clip(sentence, 160)})
+            # literal paths
+            refs = [(m.start(1), m.group(1), False) for m in CODE_SPAN_RE.finditer(utext)]
+            refs += [(m.start(1), m.group(1), True) for m in LINK_RE.finditer(utext)]
+            for off, tok, from_link in refs:
+                target = checkable_path(ctx, tok, base_dir, from_link)
+                if target is None or os.path.lexists(target):
+                    continue
+                sentence = sentence_of(utext, off)
+                why = conditional_reason(sentence)
+                if why:
+                    ctx.skipped[why] += 1
+                    continue
+                findings.append({"kind": "missing_path", "file": shown, "line": unit.line_at(off),
+                                 "ref": clean_ref(tok), "context": clip(sentence, 160)})
+            # required skills
+            if skills is not None:
+                for m in SKILL_RE.finditer(utext):
+                    slug = m.group(1) or m.group(2)
+                    if PLACEHOLDER_RE.search(slug):
+                        continue
+                    leaf = slug.split(":")[-1]
+                    if slug in skills or leaf in skills:
+                        continue
+                    sentence = sentence_of(utext, m.start())
+                    why = conditional_reason(sentence)
+                    if why:
+                        ctx.skipped[why] += 1
+                        continue
+                    findings.append({"kind": "missing_skill", "file": shown, "line": unit.line_at(m.start()),
+                                     "ref": slug, "context": clip(sentence, 160)})
+    if skills is None:
+        ctx.add_unread("dead_references", "skills", "the installed skill directories could not be read")
+    findings.extend(ctx.broken_links)
+    # one finding per (file, kind, ref, line)
+    seen, unique = set(), []
+    for f in findings:
+        key = (f["file"], f["kind"], f["ref"], f["line"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(f)
+    return unique, {"files_scanned": scanned, "model_list": source, "skills_known": None if skills is None else len(skills)}
+
+
+# ---------------------------------------------------------------------------------------------------
+# template history and the stale-core proof
+
+def template_history(ctx, rel):
+    """Newest-first list of template changes to rel in the pin's ancestry. Raises GitUnavailable when
+    the history cannot be read completely (the caller records `unread`, never a guess)."""
+    if rel in ctx._history:
+        return ctx._history[rel]
+    require_pin(ctx)
+    rc, out, err = git(ctx, ["log", "--raw", "--no-abbrev", "--no-renames", "--root", "-m",
+                             "--format=%x01%H %ct", ctx.pin, "--", rel])
+    if rc != 0:
+        raise GitUnavailable("history read failed: %s" % clip(err, 120))
+    changes = []
+    for chunk in out.decode("utf-8", errors="replace").split("\x01"):
+        lines = chunk.splitlines()
+        if not lines:
+            continue
+        head = lines[0].split()
+        if len(head) != 2:
+            continue
+        commit, ct = head[0], int(head[1])
+        for line in lines[1:]:
+            if not line.startswith(":"):
+                continue
+            meta, _, path = line.partition("\t")
+            f = meta[1:].split()
+            if len(f) < 5 or path != rel:
+                continue
+            changes.append({"commit": commit, "ct": ct, "mode_old": f[0], "mode_new": f[1],
+                            "old": f[2], "new": f[3], "status": f[4][0]})
+    if len(changes) > MAX_HISTORY:
+        raise GitUnavailable("more than %d template changes to read" % MAX_HISTORY)
+    ctx._history[rel] = changes
+    return changes
+
+
+def cat_blob(ctx, oid):
+    rc, out, err = git(ctx, ["cat-file", "blob", oid])
+    if rc != 0:
+        raise GitUnavailable("object %s unreadable: %s" % (oid[:12], clip(err, 80)))
+    return out
+
+
+def prove_no_owner_edit(ctx, rel, local, pinned_oid, changes):
+    """Exact proof that `local` holds nothing but template material, or None.
+
+    Case 1: the local bytes are an older template version of the file.
+    Case 2: the local bytes are an older version with exactly one later template commit's
+            parent-to-child patch for this file replayed on it (the 2026-12-02 shape: a template
+            change copied in by hand onto a box that was behind).
+    Anything else (a line no template version holds, two separate patches needed, an unreadable
+    history) proves nothing and the caller does not call the file stale.
+    """
+    local_oid = blob_oid(local)
+    for c in changes:
+        if c["new"] != ZERO and c["new"] == local_oid:
+            return {"match": "older_version", "template_commit": c["commit"]}
+    if inside(tempfile.gettempdir(), ctx.root):
+        raise GitUnavailable("the temp directory is inside the checkout; nothing is written there")
+    work = tempfile.mkdtemp(prefix="desk-proof-")
+    try:
+        replays = 0
+        blobs = {}
+
+        def blob(oid):
+            if oid not in blobs:
+                blobs[oid] = cat_blob(ctx, oid)
+            return blobs[oid]
+
+        for i, c in enumerate(changes):
+            if (c["status"] != "M" or c["old"] == ZERO or c["new"] == ZERO or c["old"] == c["new"]
+                    or c["mode_old"] not in REGULAR_MODES or c["mode_new"] not in REGULAR_MODES):
+                continue
+            for d in ("a", "b"):
+                os.makedirs(os.path.join(work, d), exist_ok=True)
+            with open(os.path.join(work, "a", "f"), "wb") as fh:
+                fh.write(blob(c["old"]))
+            with open(os.path.join(work, "b", "f"), "wb") as fh:
+                fh.write(blob(c["new"]))
+            rc, patch = tmp_git(["diff", "--no-index", "--no-color", "--no-ext-diff", "-U3", "--", "a/f", "b/f"], work)
+            if rc not in (0, 1):
+                raise GitUnavailable("could not build the template patch")
+            if not patch.strip():
+                continue                      # an empty patch proves nothing
+            patch_file = os.path.join(work, "p.diff")
+            with open(patch_file, "wb") as fh:
+                fh.write(patch)
+            older = []
+            for j in range(i + 1, len(changes)):
+                oid = changes[j]["new"]
+                if oid != ZERO and oid not in (c["old"], c["new"]) and oid not in older:
+                    older.append(oid)
+            for oid in older:
+                replays += 1
+                if replays > MAX_REPLAYS:
+                    raise GitUnavailable("replay limit reached")
+                target = os.path.join(work, "t")
+                os.makedirs(target, exist_ok=True)
+                tf = os.path.join(target, "f")
+                with open(tf, "wb") as fh:
+                    fh.write(blob(oid))
+                rc, _out = tmp_git(["apply", "-p2", "--whitespace=nowarn", patch_file], target)
+                if rc == 0:
+                    with open(tf, "rb") as fh:
+                        result = fh.read()
+                    if result == local:
+                        base = next((x["commit"] for x in changes if x["new"] == oid), None)
+                        return {"match": "rebuild", "template_commit": c["commit"], "base_commit": base}
+        return None
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def require_pin(ctx):
+    """Raise GitUnavailable unless the pinned template commit can be read from this checkout."""
+    shallow, sha1 = git_facts(ctx)
+    if shallow:
+        raise GitUnavailable("shallow checkout: the template history is incomplete")
+    if not sha1:
+        raise GitUnavailable("the checkout does not use sha1 objects")
+    rc, _o, _e = git(ctx, ["cat-file", "-e", ctx.pin + "^{commit}"])
+    if rc != 0:
+        raise GitUnavailable("the pinned template commit is not in this checkout (desk never fetches)")
+
+
+def check_core(ctx, layout):
+    """Per core path: {path, state, ...}. States: current, stale, unresolved, not_applicable, unread."""
+    results = []
+    for rel in CORE_PATHS:
+        res = {"path": rel, "state": "unread"}
+        results.append(res)
+        if ctx.mode == "owner":
+            res.update(state="not_applicable", reason="this is the template's source tree")
+            continue
+        local_path = os.path.join(ctx.root, rel)
+        if not os.path.lexists(local_path):
+            res.update(state="not_applicable", reason="the file is not on this box")
+            continue
+        try:
+            if os.path.islink(local_path) or not os.path.isfile(local_path):
+                raise GitUnavailable("not a regular file")
+            if not ctx.pin:
+                raise GitUnavailable("no template pin (.claude-config/ops-upstream-ref has no last_synced)")
+            rc, _o, _e = git(ctx, ["ls-files", "--error-unmatch", "-z", "--", rel])
+            if rc != 0:
+                raise GitUnavailable("not tracked by the checkout")
+            local = read_bytes(local_path)
+            require_pin(ctx)
+            rc, tree, err = git(ctx, ["ls-tree", "-z", ctx.pin, "--", rel])
+            if rc != 0:
+                raise GitUnavailable("the pinned template tree is unreadable: %s" % clip(err, 100))
+            if not tree.strip():
+                res.update(state="not_applicable", reason="the pinned template has no such file")
+                continue
+            pinned_oid = tree.decode("utf-8", errors="replace").split("\t")[0].split()[2]
+            if blob_oid(local) == pinned_oid:
+                res.update(state="current")
+                continue
+            changes = template_history(ctx, rel)
+            if changes:
+                res["last_template_change"] = datetime.datetime.fromtimestamp(
+                    changes[0]["ct"], datetime.timezone.utc).strftime("%Y-%m-%d")
+            proof = prove_no_owner_edit(ctx, rel, local, pinned_oid, changes)
+            if proof:
+                res.update(state="stale", **proof)
+            else:
+                res.update(state="unresolved", reason="differs from the pinned template with no exact match "
+                                                       "to template material")
+        except (GitUnavailable, OSError) as exc:
+            res.update(state="unread", reason=clip(exc, 160))
+            ctx.add_unread("stale_core", rel, clip(exc, 160))
+    return results
+
+
+# ---------------------------------------------------------------------------------------------------
+# rulings
+
+def split_cells(line):
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|") and not s.endswith("\\|"):
+        s = s[:-1]
+    return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", s)]
+
+
+def parse_rulings_table(text):
+    """The first markdown table whose header starts with a date column.
+
+    Returns None when there is none, else {header, columns, rows, first_line, last_line}. columns maps
+    date, area, text and kind (None when the table has no Kind column) to cell indexes. Each row is
+    {line, cells, raw}. Fenced code and comments are not tables. Pieces that move or edit rows reuse this.
+    """
+    lines = text.split("\n")
+    in_fence, fence_tok, in_comment = False, None, False
+    i, n = 0, len(lines)
+    visible = []
+    for no, raw in enumerate(lines, 1):
+        line = raw.rstrip("\r")
+        m = FENCE_RE.match(line)
+        if in_fence:
+            if m and m.group(1) == fence_tok:
+                in_fence = False
+            visible.append(None)
+            continue
+        if m:
+            in_fence, fence_tok = True, m.group(1)
+            visible.append(None)
+            continue
+        if in_comment:
+            if "-->" in line:
+                in_comment = False
+            visible.append(None)
+            continue
+        if "<!--" in line and "-->" not in line:
+            in_comment = True
+            visible.append(None)
+            continue
+        visible.append(line)
+    while i < n - 1:
+        head, sep = visible[i], visible[i + 1]
+        if (head and sep and head.lstrip().startswith("|") and re.fullmatch(r"\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*", sep)):
+            header = split_cells(head)
+            if header and "date" in header[0].lower():
+                cols = {"date": 0, "area": 1 if len(header) > 1 else None, "text": 2 if len(header) > 2 else None, "kind": None}
+                for idx, name in enumerate(header):
+                    if name.strip().lower() == "kind":
+                        cols["kind"] = idx
+                rows, j = [], i + 2
+                while j < n and visible[j] and visible[j].lstrip().startswith("|"):
+                    rows.append({"line": j + 1, "cells": split_cells(visible[j]), "raw": visible[j]})
+                    j += 1
+                return {"header": header, "columns": cols, "rows": rows, "first_line": i + 1, "last_line": j}
+        i += 1
+    return None
+
+
+def row_cell(table, row, name):
+    idx = table["columns"].get(name)
+    if idx is None or idx >= len(row["cells"]):
+        return ""
+    return row["cells"][idx]
+
+
+def is_example_row(table, row):
+    return "YYYY" in row_cell(table, row, "date") or row_cell(table, row, "area").upper().startswith("EXAMPLE")
+
+
+CORE_MENTION = {"CONTEXT/core.md": re.compile(r"\bcore(?:\.md)?\b", re.I),
+                "CONTEXT/foreman.md": re.compile(r"\bforeman(?:\.md)?\b", re.I),
+                "CONTEXT/how-i-work.md": re.compile(r"how-i-work", re.I)}
+REVIEW_RE = re.compile(r"review by (\d{4}-\d{2}-\d{2})", re.I)
+# The Kind cell: one kind word, and for setup its review date in the same cell ("setup, review by
+# 2026-12-18"), so `desk keep` can drop the date without touching the ruling's text.
+KIND_CELL_RE = re.compile(r"[`*_\s]*(setup|preference|guardrail)[`*_]*(?:[\s,;:(-]*review by\s+(\d{4}-\d{2}-\d{2})"
+                          r"\s*\)?)?[\s.]*", re.I)
+
+
+def parse_kind(cell):
+    """(kind, review date text or None) from a Kind cell, or (None, None) when it names no valid kind."""
+    m = KIND_CELL_RE.fullmatch(cell or "")
+    if not m:
+        return None, None
+    return m.group(1).lower(), m.group(2)
+
+
+def setup_review(table, row):
+    """The review date of a setup row: the one in its Kind cell, else (piece A's first form) a
+    `review by` date anywhere in the row. None when there is none or it is not a real date."""
+    _kind, in_cell = parse_kind(row_cell(table, row, "kind"))
+    if in_cell:
+        return parse_date(in_cell)
+    m = REVIEW_RE.search(row["raw"])
+    return parse_date(m.group(1)) if m else None
+
+
+def setup_due(review, on):
+    """The one boundary rule, shared by the scan and `desk lapse`: a setup row is in force through its
+    review date and lapses on the first day after it. "review by" gives the owner the whole date to say
+    keep, and the scan already called a row overdue only after that date."""
+    return review is not None and on > review
+
+
+def identity(date, area):
+    """A ruling's identity: its date cell and its area cell, whitespace collapsed and case folded."""
+    return (str(date).strip(), " ".join(str(area).split()).casefold())
+
+
+def check_rulings(ctx, layout):
+    """{status, table, no_kind, setup_overdue, candidates} for CONTEXT/standing-orders.md."""
+    res = {"status": "not_applicable", "reason": "", "rows": 0, "no_kind": [], "setup_overdue": [], "candidates": [],
+           "lapsed_recent": 0}
+    if layout == "standing-orders":
+        res["lapsed_recent"] = count_lapsed_recent(ctx)
+    if layout == "owner":
+        res["reason"] = "the owner's rulings are indexed in how-i-work.md, which is a different table"
+        return res
+    if layout in ("working-preferences", "fork"):
+        res["reason"] = "the older preferences layout has no rulings table"
+        return res
+    if layout == "unknown":
+        res.update(status="unread", reason="layout not recognized")
+        ctx.add_unread("rulings", "CONTEXT", "layout not recognized (no standing-orders.md or working-preferences.md)")
+        return res
+    path = os.path.join(ctx.root, "CONTEXT", "standing-orders.md")
+    try:
+        text = read_text(path)
+    except OSError as exc:
+        res.update(status="unread", reason="cannot read: %s" % clip(exc, 80))
+        ctx.add_unread("rulings", "CONTEXT/standing-orders.md", res["reason"])
+        return res
+    table = parse_rulings_table(text)
+    if table is None:
+        res.update(status="unread", reason="no rulings table found")
+        ctx.add_unread("rulings", "CONTEXT/standing-orders.md", res["reason"])
+        return res
+    res["table"] = {"header": table["header"], "has_kind_column": table["columns"]["kind"] is not None}
+    rows = [r for r in table["rows"] if not is_example_row(table, r)]
+    res["rows"] = len(rows)
+    res["status"] = "checked" if table["columns"]["kind"] is not None else "unmigrated"
+    if res["status"] == "unmigrated":
+        res["reason"] = "the table has no Kind column yet, so rows are not judged"
+    for r in rows:
+        shown = {"line": r["line"], "date": row_cell(table, r, "date"), "area": clip(row_cell(table, r, "area"), 80)}
+        if table["columns"]["kind"] is not None:
+            kind, _review = parse_kind(row_cell(table, r, "kind"))
+            if kind is None:
+                res["no_kind"].append(dict(shown, kind=row_cell(table, r, "kind").strip("` *").lower()))
+            elif kind == "setup":
+                review = setup_review(table, r)
+                if review is None:
+                    ctx.add_unread("rulings", "CONTEXT/standing-orders.md line %d" % r["line"],
+                                   "a setup ruling with no review date")
+                elif setup_due(review, today()):
+                    res["setup_overdue"].append(dict(shown, review_by=review.isoformat()))
+        body = r["raw"]
+        if re.search(r"overrid", body, re.I):
+            files = [p for p, rx in CORE_MENTION.items() if rx.search(body)]
+            if files:
+                res["candidates"].append(dict(shown, files=files))
+    return res
+
+
+def count_lapsed_recent(ctx):
+    """Archive entries with reason `lapsed` moved in the last LAPSED_RECENT_DAYS days, restored or not and
+    whether or not the owner saw the notice: the archive is the durable record, the notice is not."""
+    path = os.path.join(ctx.root, ARCHIVE_REL)
+    if not os.path.lexists(path):
+        return 0
+    try:
+        if os.path.islink(path) or not os.path.isfile(path):
+            raise OSError("not a regular file")
+        entries = parse_archive(read_bytes(path).decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ArchiveError) as exc:
+        ctx.add_unread("rulings", ARCHIVE_REL, "cannot count lapsed rulings: %s" % clip(exc, 100))
+        return 0
+    on = today()
+    n = 0
+    for e in entries:
+        moved = parse_date(e["moved"])
+        if e["reason"] == "lapsed" and moved is not None and 0 <= (on - moved).days < LAPSED_RECENT_DAYS:
+            n += 1
+    return n
+
+
+def check_worth_a_look(ctx, rulings, core_results):
+    """Rulings that override a core default and predate the last template change to that file."""
+    out = []
+    for cand in rulings.get("candidates", []):
+        ruling_date = parse_date(cand["date"])
+        if ruling_date is None:
+            continue
+        for rel in cand["files"]:
+            changed = None
+            for res in core_results:
+                if res["path"] == rel and res.get("last_template_change"):
+                    changed = res["last_template_change"]
+            if changed is None:
+                if ctx.mode == "owner" or not ctx.pin:
+                    continue
+                try:
+                    hist = template_history(ctx, rel)
+                except GitUnavailable as exc:
+                    ctx.add_unread("worth_a_look", rel, "template history unavailable: %s" % clip(exc, 100))
+                    continue
+                if not hist:
+                    continue
+                changed = datetime.datetime.fromtimestamp(hist[0]["ct"], datetime.timezone.utc).strftime("%Y-%m-%d")
+            cdate = parse_date(changed)
+            if cdate and ruling_date < cdate:
+                out.append({"file": "CONTEXT/standing-orders.md", "line": cand["line"], "ruling_date": cand["date"],
+                            "area": cand["area"], "overrides": rel, "template_changed": changed})
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------
+# duplicate memory pools
+
+def pool_dirs(ctx):
+    dirs = []
+    store = os.path.join(ctx.root, ".claude-memory")
+    if os.path.isdir(store):
+        for name in sorted(os.listdir(store)):
+            p = os.path.join(store, name)
+            if os.path.isdir(p) and not os.path.islink(p) and not name.startswith("_"):
+                dirs.append(p)
+    for cfg in global_config_dirs(ctx):
+        proj = os.path.join(cfg, "projects")
+        if not os.path.isdir(proj):
+            continue
+        for name in sorted(os.listdir(proj)):
+            p = os.path.join(proj, name, "memory")
+            if os.path.isdir(p) and not os.path.islink(p):
+                dirs.append(p)
+    return dirs
+
+
+def check_duplicate_pools(ctx):
+    fingerprints, seen_real, scanned = {}, set(), 0
+    for p in pool_dirs(ctx):
+        real = os.path.realpath(p)
+        if real in seen_real:
+            continue
+        seen_real.add(real)
+        try:
+            names = sorted(n for n in os.listdir(p) if n.endswith(".md") and n != "MEMORY.md"
+                           and os.path.isfile(os.path.join(p, n)))
+            if len(names) > MAX_POOL_ENTRIES:
+                raise OSError("more than %d entries" % MAX_POOL_ENTRIES)
+            h = hashlib.sha256()
+            for n in names:
+                h.update(n.encode() + b"\0" + hashlib.sha256(read_bytes(os.path.join(p, n))).digest())
+        except OSError as exc:
+            ctx.add_unread("duplicate_pools", ctx.disp(p), "cannot read the pool: %s" % clip(exc, 80))
+            continue
+        scanned += 1
+        if len(names) >= MIN_POOL_ENTRIES:
+            fingerprints.setdefault(h.hexdigest(), []).append((ctx.disp(p), len(names)))
+    dupes = [{"pools": [x[0] for x in group], "entries": group[0][1]}
+             for group in fingerprints.values() if len(group) > 1]
+    return dupes, {"pools_scanned": scanned}
+
+
+# ---------------------------------------------------------------------------------------------------
+# the scan, the record, the line
+
+def guarded(ctx, check, subject, fn, default):
+    """Run one check; a crash inside it is recorded as unread coverage, not hidden and not fatal."""
+    try:
+        return fn()
+    except Exception as exc:  # noqa: BLE001 - the record names it; the scan continues with the other checks
+        ctx.add_unread(check, subject, "check failed: %s: %s" % (type(exc).__name__, clip(exc, 100)))
+        return default
+
+
+def scan(root, mode=None, state_dir=None, pin=None):
+    if not os.path.isdir(root):
+        raise ScanError("harness root is not a directory: %s" % root)
+    if not (os.path.isdir(os.path.join(root, "CONTEXT")) or os.path.isdir(os.path.join(root, ".claude-config"))):
+        raise ScanError("not a harness root (no CONTEXT or .claude-config): %s" % root)
+    root = os.path.realpath(root)
+    mode = mode or detect_mode(root)
+    pin_source = "none"
+    if mode == "team":
+        env_pin = pin or os.environ.get("DESK_PIN")
+        if env_pin:
+            if not re.fullmatch(r"[0-9a-f]{40}", env_pin):
+                raise ScanError("the supplied pin is not a 40-character commit id")
+            pin, pin_source = env_pin, "supplied"
+        else:
+            pin = read_pin(root)
+            pin_source = "ops-upstream-ref" if pin else "none"
+    else:
+        pin = None
+    state_dir = state_dir or default_state_dir(mode)
+    ctx = Ctx(root, mode, state_dir, pin, pin_source)
+    layout = detect_layout(root, mode)
+    now = datetime.datetime.now().astimezone()
+
+    entries = guarded(ctx, "always_loaded", "files", lambda: collect_always_loaded(ctx, layout), [])
+    core = guarded(ctx, "stale_core", "core files", lambda: check_core(ctx, layout), [])
+    dead, dead_cov = guarded(ctx, "dead_references", "files", lambda: check_dead_references(ctx, entries), ([], {}))
+    rulings = guarded(ctx, "rulings", "standing orders", lambda: check_rulings(ctx, layout),
+                      {"status": "unread", "rows": 0, "no_kind": [], "setup_overdue": [], "candidates": [],
+                       "lapsed_recent": 0})
+    worth = guarded(ctx, "worth_a_look", "rulings", lambda: check_worth_a_look(ctx, rulings, core), [])
+    dupes, dupe_cov = guarded(ctx, "duplicate_pools", "memory", lambda: check_duplicate_pools(ctx), ([], {}))
+    size = guarded(ctx, "size", "files", lambda: check_size(ctx, entries),
+                   {"files": [], "total": 0, "threshold": None, "over_threshold": None})
+
+    findings = {
+        "stale_core": [{k: v for k, v in r.items() if k != "state"} for r in core if r["state"] == "stale"],
+        "unresolved_core": [{"path": r["path"], "reason": r.get("reason", "")} for r in core if r["state"] == "unresolved"],
+        "dead_references": dead,
+        "rulings": {"no_kind": rulings.get("no_kind", []), "setup_overdue": rulings.get("setup_overdue", [])},
+        "duplicate_pools": dupes,
+    }
+    counts = {
+        "stale_core": len(findings["stale_core"]),
+        "dead_references": len(dead),
+        "rulings_no_kind": len(findings["rulings"]["no_kind"]),
+        "rulings_setup_overdue": len(findings["rulings"]["setup_overdue"]),
+        "duplicate_pools": len(dupes),
+        "unresolved_core": len(findings["unresolved_core"]),
+        "worth_a_look": len(worth),
+        # not a defect: setup rulings the box's lapse moved in the last 7 days (the weekly line counts them)
+        "rulings_lapsed_recent": rulings.get("lapsed_recent", 0),
+    }
+    unread_total = len(ctx.unread)
+    coverage = {
+        "status": "complete" if unread_total == 0 else "incomplete",
+        "unread_count": unread_total,
+        "unread": ctx.unread[:MAX_UNREAD],
+        "roster": "not checked",
+        "checks": {
+            "stale_core": summarize_core_status(core, mode),
+            "dead_references": dead_cov,
+            "rulings": {"status": rulings.get("status"), "reason": rulings.get("reason", ""),
+                        "rows": rulings.get("rows", 0)},
+            "duplicate_pools": dupe_cov,
+        },
+        "notes": ctx.notes,
+        "indeterminate_skipped": ctx.skipped,
+    }
+    rec = {
+        "schema": SCHEMA, "tool": "desk",
+        "scanned_at": now.isoformat(timespec="seconds"), "scanned_epoch": int(now.timestamp()),
+        "root": root, "mode": mode, "layout": layout,
+        "pin": {"sha": pin, "source": pin_source},
+        "findings": findings, "worth_a_look": worth, "core": core, "size": size,
+        "coverage": coverage, "counts": counts,
+    }
+    rec["line"] = build_line(rec)
+    return rec
+
+
+def summarize_core_status(core, mode):
+    if mode == "owner":
+        return "not_applicable"
+    states = {r["state"] for r in core}
+    if "unread" in states:
+        return "partial" if states - {"unread"} else "unread"
+    if states <= {"not_applicable"}:
+        return "not_applicable"
+    return "checked"
+
+
+def plural(n, one, many=None):
+    return "%d %s" % (n, one if n == 1 else (many or one + "s"))
+
+
+def build_line(rec):
+    """The one-line briefing text: findings other than memory, and incomplete coverage, never 'clean'."""
+    c, parts = rec["counts"], []
+    if c["stale_core"]:
+        parts.append("%s behind the template with no local edit" % plural(c["stale_core"], "core file"))
+    if c["dead_references"]:
+        parts.append("%s in always-loaded files" % plural(c["dead_references"], "dead reference"))
+    if c["rulings_setup_overdue"]:
+        parts.append("%s past its review date" % plural(c["rulings_setup_overdue"], "setup ruling"))
+    if c["rulings_no_kind"]:
+        parts.append("%s with no kind" % plural(c["rulings_no_kind"], "ruling"))
+    unread = rec["coverage"]["unread_count"]
+    if not parts and not unread:
+        return ""
+    if parts:
+        text = "; ".join(parts)
+        if unread:
+            text += "; %s not checked" % plural(unread, "area")
+        return text + ". Run desk for the list."
+    return "%s not checked, so this is not a clean result. Run desk for details." % plural(unread, "area")
+
+
+def format_text(rec):
+    out = []
+    add = out.append
+    add("desk: %s box, layout %s, root %s" % (rec["mode"], rec["layout"], rec["root"]))
+    if rec["mode"] == "team":
+        pin = rec["pin"]
+        add("template pin: %s (%s)" % (pin["sha"] or "none", pin["source"]))
+    add("scanned %s" % rec["scanned_at"])
+    f = rec["findings"]
+    add("")
+    add("Core files")
+    if rec["mode"] == "owner":
+        add("  not applicable: this tree is where the template comes from")
+    for r in rec["core"]:
+        if rec["mode"] == "owner":
+            continue
+        extra = ""
+        if r["state"] == "stale":
+            extra = " (matches %s%s)" % (r["match"].replace("_", " "), ", template commit " + r["template_commit"][:12])
+        elif r.get("reason"):
+            extra = " (%s)" % r["reason"]
+        add("  %-24s %s%s" % (r["path"], r["state"], extra))
+    if f["stale_core"]:
+        add("  -> %s behind the template with no local edit: the template can replace them."
+            % plural(len(f["stale_core"]), "file"))
+    if f["unresolved_core"]:
+        add("  note: %s differ from the template and cannot be matched to template material; an owner edit is possible"
+            % plural(len(f["unresolved_core"]), "file"))
+    add("")
+    add("Dead references in always-loaded files: %d" % len(f["dead_references"]))
+    for d in f["dead_references"]:
+        add("  %s:%d  %s  %s" % (d["file"], d["line"], d["kind"].replace("_", " "), d["ref"]))
+    add("")
+    r = f["rulings"]
+    cov = rec["coverage"]["checks"]["rulings"]
+    add("Rulings: %s%s" % (cov["status"], " (%s)" % cov["reason"] if cov.get("reason") else ""))
+    for row in r["no_kind"]:
+        add("  line %d  no valid kind  %s" % (row["line"], row["area"]))
+    for row in r["setup_overdue"]:
+        add("  line %d  setup ruling past review (%s)  %s" % (row["line"], row["review_by"], row["area"]))
+    if rec["counts"].get("rulings_lapsed_recent"):
+        add("  %s lapsed in the last %d days (%s; desk keep DATE AREA restores one)"
+            % (plural(rec["counts"]["rulings_lapsed_recent"], "setup ruling"), LAPSED_RECENT_DAYS, ARCHIVE_REL))
+    add("")
+    add("Always-loaded size: %d bytes in %d files" % (rec["size"]["total"], len(rec["size"]["files"])))
+    for s in sorted(rec["size"]["files"], key=lambda x: -x["bytes"])[:8]:
+        add("  %7d  %s" % (s["bytes"], s["path"]))
+    if rec["size"].get("over_threshold"):
+        add("  over the reporting threshold of %d bytes" % rec["size"]["threshold"])
+    add("")
+    add("Memory (local only, never in the briefing): %d duplicate pool group(s)" % len(f["duplicate_pools"]))
+    for d in f["duplicate_pools"]:
+        add("  %d identical entries in: %s" % (d["entries"], ", ".join(d["pools"])))
+    if rec["worth_a_look"]:
+        add("")
+        add("Worth a look (not a defect): rulings that override a core default and predate the template's last change")
+        for w in rec["worth_a_look"]:
+            add("  line %d  %s  overrides %s, template changed %s" % (w["line"], w["area"], w["overrides"], w["template_changed"]))
+    add("")
+    cv = rec["coverage"]
+    if cv["unread_count"]:
+        add("NOT CHECKED (%d): this is not a clean result" % cv["unread_count"])
+        for u in cv["unread"]:
+            add("  %s: %s: %s" % (u["check"], u["subject"], u["reason"]))
+        if cv["unread_count"] > len(cv["unread"]):
+            add("  and %d more" % (cv["unread_count"] - len(cv["unread"])))
+    for n in cv["notes"]:
+        add("note: %s" % n)
+    add("roster: %s" % cv["roster"])
+    add("")
+    add("Result: " + (rec["line"] or "nothing provably wrong in what was read."))
+    return "\n".join(out) + "\n"
+
+
+# The weekly collector reads these from both the record and this view; a key in one and not the other
+# reports zero without saying so, so the record's counts and this list change together.
+COUNTS_VIEW_KEYS = ("stale_core", "dead_references", "rulings_setup_overdue", "rulings_lapsed_recent")
+
+
+def counts_view(rec):
+    """Bounded integers and a coverage word: what the weekly collector may carry off a box."""
+    cap = lambda n: min(int(n), 9999)
+    c = rec["counts"]
+    return {"schema": SCHEMA, "scanned_epoch": rec["scanned_epoch"], "pin": rec["pin"]["sha"],
+            "coverage": rec["coverage"]["status"], "unread": cap(rec["coverage"]["unread_count"]),
+            "counts": {k: cap(c.get(k, 0)) for k in COUNTS_VIEW_KEYS}}
+
+
+# ---------------------------------------------------------------------------------------------------
+# the cache
+
+def cache_path(state_dir, explicit=None):
+    return explicit or os.path.join(state_dir, CACHE_NAME)
+
+
+def write_cache(rec, path, root):
+    """Atomic: a temp file beside the target, fsync, rename. Never inside the checkout."""
+    directory = os.path.dirname(os.path.abspath(path))
+    if inside(directory, root):
+        raise ScanError("refusing to write the cache inside the checkout: %s" % path)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".desk-last.", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(rec, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def cached_line(path, root):
+    """The cached briefing text, or '' (absent, unreadable, another root's, older than 8 days, nothing to show)."""
+    try:
+        with open(path, "r") as fh:
+            rec = json.load(fh)
+        if rec.get("schema") != SCHEMA or os.path.realpath(rec.get("root", "")) != os.path.realpath(root):
+            return ""
+        if time.time() - int(rec["scanned_epoch"]) > CACHE_MAX_AGE:
+            return ""
+        return str(rec.get("line", "")).replace("\n", " ").strip()
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+
+
+# ---------------------------------------------------------------------------------------------------
+# the archive: rulings moved out of the active table, each with its original row byte for byte
+
+ARCHIVE_HEADER = (
+    "# Standing orders archive\n"
+    "\n"
+    "Rulings moved out of [standing-orders.md](standing-orders.md) by `desk`. Nothing in this file is loaded\n"
+    "into a session and nothing here is in force. Each entry keeps the original row byte for byte, the date it\n"
+    "moved and why. `desk keep <date> <area>` brings a lapsed setup ruling back as a preference.\n"
+)
+ENTRY_FIELD_RE = re.compile(r"- (Reason|Moved|Restored): ?(.*?)\r?")
+ROW_FENCE = "~~~text"        # a row starts with "|", so it can never close a tilde fence
+
+
+class ArchiveError(Exception):
+    """The archive file has an entry desk cannot read; nothing that needs it is done."""
+
+
+def parse_archive(text):
+    """Entries of the archive: a `### ` section with a `- Reason:` line, a `- Moved:` line and the original
+    row in a ~~~text fence. A `### ` section with no Reason line is the owner's own note and is skipped.
+    Each entry: {line, reason, moved, moved_index, restored, row, date, area}; row is the exact original
+    line (a trailing carriage return included), date and area its first two cells."""
+    lines = text.split("\n")
+    starts = [i for i, line in enumerate(lines) if line.startswith("### ")]
+    entries = []
+    for k, start in enumerate(starts):
+        end = starts[k + 1] if k + 1 < len(starts) else len(lines)
+        fields, row, j = {}, None, start + 1
+        while j < end:
+            line = lines[j]
+            m = ENTRY_FIELD_RE.fullmatch(line)
+            if m and row is None:
+                key = m.group(1).lower()
+                if key in fields:
+                    raise ArchiveError("the entry at line %d has two %s lines" % (start + 1, m.group(1)))
+                fields[key] = (j, m.group(2).strip())
+            elif line.rstrip("\r") == ROW_FENCE and row is None:
+                if j + 2 < end and lines[j + 2].rstrip("\r") == "~~~" and lines[j + 1].lstrip().startswith("|"):
+                    row = lines[j + 1]
+                    j += 2
+                else:
+                    raise ArchiveError("the entry at line %d does not hold exactly one fenced table row" % (start + 1))
+            j += 1
+        if "reason" not in fields:
+            continue
+        if row is None or "moved" not in fields or parse_date(fields["moved"][1]) is None:
+            raise ArchiveError("the entry at line %d has no original row or no valid Moved date" % (start + 1))
+        cells = split_cells(row.rstrip("\r"))
+        if len(cells) < 2:
+            raise ArchiveError("the entry at line %d holds a row with no area cell" % (start + 1))
+        entries.append({"line": start + 1, "reason": fields["reason"][1], "moved": fields["moved"][1],
+                        "moved_index": fields["moved"][0], "restored": fields.get("restored", (None, None))[1],
+                        "row": row, "date": cells[0], "area": cells[1]})
+    return entries
+
+
+def format_entry(row, moved, reason):
+    cells = split_cells(row.rstrip("\r"))
+    return "\n### %s | %s\n\n- Reason: %s\n- Moved: %s\n- Original row:\n\n%s\n%s\n~~~\n" % (
+        cells[0], cells[1], reason, moved, ROW_FENCE, row)
+
+
+def append_entries(archive_text, entries_text):
+    """The archive with new entries at its end. Existing bytes are kept as they are; a new archive starts
+    with the header."""
+    base = ARCHIVE_HEADER if archive_text is None else archive_text
+    if base and not base.endswith("\n"):
+        base += "\n"
+    return base + "".join(entries_text)
+
+
+def replace_cell(line, idx, new):
+    """line with the content of cell idx replaced by new, keeping the cell's own padding, every other byte
+    of the line and a trailing carriage return. None when the line has no such cell."""
+    eol = "\r" if line.endswith("\r") else ""
+    body = line[:-1] if eol else line
+    bars = [m.start() for m in re.finditer(r"(?<!\\)\|", body)]
+    if not bars or body[:bars[0]].strip():
+        return None
+    # cell idx sits between bar idx and bar idx+1, or runs to the end of the line with no closing bar
+    if idx + 1 < len(bars):
+        lo, hi = bars[idx] + 1, bars[idx + 1]
+    elif idx + 1 == len(bars) and body[bars[idx] + 1:].strip():
+        lo, hi = bars[idx] + 1, len(body)
+    else:
+        return None
+    cell = body[lo:hi]
+    lead = cell[:len(cell) - len(cell.lstrip())] or " "
+    trail = cell[len(cell.rstrip()):] or " "
+    return body[:lo] + lead + new + trail + body[hi:] + eol
+
+
+# ---------------------------------------------------------------------------------------------------
+# CheckedWrite: the one way desk changes files in the checkout (lapse and keep now; the owner review next)
+
+class Refused(Exception):
+    """A check said no. Nothing in the checkout was changed."""
+
+
+class WriteFailed(Exception):
+    """A write or its commit failed. The message says whether the files are back as they were."""
+
+
+class SwapIncomplete(WriteFailed):
+    """A replacement failed after the exchange. Keep the journal and the earlier writes for recovery."""
+
+
+def rgit(root, args, extra_env=None, stdin=None, timeout=GIT_TIMEOUT, raw_output=False):
+    """git in the checkout, for the write path: the owner's own config and hooks apply."""
+    env = dict(os.environ)
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"):
+        env.pop(key, None)
+    env.update({"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C", "GIT_PAGER": "cat"})
+    env.update(extra_env or {})
+    try:
+        proc = subprocess.run(["git", "-C", root] + list(args), input=stdin, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=timeout, env=env)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise WriteFailed("git %s did not finish: %s" % (args[0], exc))
+    out = proc.stdout if raw_output else proc.stdout.decode("utf-8", errors="replace")
+    return proc.returncode, out, proc.stderr.decode("utf-8", errors="replace")
+
+
+def tree_oid(root, commit, rel):
+    rc, out, err = rgit(root, ["ls-tree", "--format=%(objectname)", commit, "--", rel])
+    if rc != 0:
+        raise WriteFailed("cannot read %s from %s: %s" % (rel, commit, clip(err, 120)))
+    return out.strip() or None
+
+
+def fault(point):
+    """Test hook: DESK_FAULT=<point> ends the process right here, as a kill would (no cleanup runs). The
+    interrupted-write cases in tests/desk-lapse-test.py use it; nothing else sets it."""
+    if os.environ.get("DESK_FAULT") == point:
+        os._exit(70)
+
+
+def write_json_atomic(path, data):
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(data, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+# renameat2 flags (linux/fs.h). desk puts each file in place by exchanging it with what is there, so an
+# editor's save that lands after desk's last read is displaced into desk's temp name, compared, and put
+# back, never overwritten (second review of piece C, 2026-12-04). The memory settle calls it the same way.
+RENAME_NOREPLACE, RENAME_EXCHANGE = 1, 2
+DISPLACED_SUFFIX = ".desk-displaced-"     # a file desk displaced and could not verify; never deleted by desk
+PROBE_PREFIX = ".desk-probe-"
+
+
+class RenameUnsupported(OSError):
+    """This system cannot do renameat2 with the flags desk needs. An OSError, so every write path that
+    rolls back on an OSError rolls back on this too."""
+
+
+def libc_renameat2():
+    """The C library's renameat2, or None (not Linux, or a libc without it). Tests replace this."""
+    try:
+        import ctypes
+        fn = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    except (OSError, ImportError):
+        return None
+    if fn is not None:
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+    return fn
+
+
+def renameat2(src, dst, flags):
+    """renameat2(AT_FDCWD, src, AT_FDCWD, dst, flags). RenameUnsupported when the call or the flag is not
+    available (missing, ENOSYS, EINVAL); OSError otherwise."""
+    import ctypes
+    import errno
+    fn = libc_renameat2()
+    if fn is None:
+        raise RenameUnsupported("this system has no renameat2")
+    at_fdcwd = -100
+    if fn(at_fdcwd, os.fsencode(src), at_fdcwd, os.fsencode(dst), flags) != 0:
+        err = ctypes.get_errno()
+        if err in (errno.ENOSYS, errno.EINVAL):
+            raise RenameUnsupported("renameat2 flag %d: %s" % (flags, os.strerror(err)))
+        raise OSError(err, os.strerror(err), src, None, dst)
+
+
+def probe_renameat2(directory):
+    """Prove exchange and no-replace work in directory (its filesystem) with two scratch files, before
+    desk writes anything there. RenameUnsupported or OSError when they do not."""
+    # A prefix does not establish ownership of directories already in the checkout.
+    with tempfile.TemporaryDirectory(prefix=PROBE_PREFIX, dir=directory) as work:
+        a, b, c = (os.path.join(work, n) for n in "abc")
+        for path, text in ((a, b"a"), (b, b"b")):
+            with open(path, "wb") as fh:
+                fh.write(text)
+        renameat2(a, b, RENAME_EXCHANGE)
+        renameat2(a, c, RENAME_NOREPLACE)
+        with open(b, "rb") as fb, open(c, "rb") as fc:
+            if (fb.read(), fc.read()) != (b"a", b"b"):
+                raise RenameUnsupported("renameat2 did not exchange the probe files")
+        try:
+            renameat2(c, b, RENAME_NOREPLACE)
+            raise RenameUnsupported("renameat2 replaced a file despite RENAME_NOREPLACE")
+        except FileExistsError:
+            pass
+
+
+def displaced_name(path):
+    """A free name beside path for a file desk displaced and could not verify."""
+    for n in range(100):
+        cand = "%s%s%d%s" % (path, DISPLACED_SUFFIX, os.getpid(), "" if n == 0 else "-%d" % n)
+        if not os.path.lexists(cand):
+            return cand
+    raise WriteFailed("no free name beside %s to keep a displaced file" % path)
+
+
+GIT_OPERATIONS = (("MERGE_HEAD", "a merge"), ("CHERRY_PICK_HEAD", "a cherry-pick"), ("REVERT_HEAD", "a revert"),
+                  ("BISECT_LOG", "a bisect"), ("rebase-merge", "a rebase"), ("rebase-apply", "a rebase or am"),
+                  ("sequencer", "a cherry-pick or revert sequence"))
+
+
+class checkout_lock:
+    """An flock on the checkout directory itself: the lock the team sync takes (sync_box.py repo_lock),
+    so a sync and a desk write never interleave on one box. Closing the descriptor releases it."""
+
+    def __init__(self, root):
+        self.root = root
+        self._fd = None
+
+    def __enter__(self):
+        try:
+            import fcntl
+        except ImportError:
+            raise Refused("this platform has no flock, so the checkout cannot be locked against the team sync")
+        wait = float(os.environ.get("DESK_LOCK_WAIT") or LOCK_WAIT)    # tests shorten the wait
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    raise Refused("another process (the team sync or another desk run) holds the checkout lock")
+                time.sleep(0.2)
+        self._fd = fd
+        return self
+
+    def __exit__(self, *exc):
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+        return False
+
+
+# Every hook `git commit` would run. desk commits with plumbing (commit-tree, update-ref), which runs none
+# of them, and hooks are never bypassed, so a checkout with one of these executable is refused before
+# anything is written. The same list and rule as memory_settle.py local mode (reviewed 2026-12-04).
+COMMIT_HOOKS = ("pre-commit", "prepare-commit-msg", "commit-msg", "pre-merge-commit", "post-commit")
+INDEX_LOCK_WAIT = 10                 # seconds to wait for a session's git to release index.lock
+INDEX_TMP_PREFIX = ".desk-index."    # desk's copy of the real index, beside it, while it is rewritten
+LITERAL = {"GIT_LITERAL_PATHSPECS": "1"}
+
+
+def read_small(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(4096)
+    except (FileNotFoundError, IsADirectoryError):
+        return None
+
+
+class deferred_signals:
+    """SIGTERM, SIGINT and SIGHUP held while desk holds index.lock and moves files and the branch, then
+    delivered: a stop in the middle would leave the owner's checkout locked or half written. SIGKILL and
+    power loss cannot be held; the journal covers them."""
+    SIGNALS = ("SIGTERM", "SIGINT", "SIGHUP")
+
+    def __enter__(self):
+        import signal
+        self.got = None
+        self.old = {}
+        for name in self.SIGNALS:
+            s = getattr(signal, name, None)
+            if s is not None:
+                self.old[s] = signal.signal(s, self._held)
+        return self
+
+    def _held(self, signum, _frame):
+        self.got = self.got or signum
+
+    def __exit__(self, *_exc):
+        import signal
+        for s, h in self.old.items():
+            signal.signal(s, h)
+        if self.got:
+            signal.raise_signal(self.got)
+        return False
+
+
+def take_index_lock(root, path, nonce):
+    """Create git's index.lock (the lock every git command that writes the index takes) holding desk's
+    nonce, so a recovery can tell a lock a killed run left from another command's. The lock appears
+    complete in one step (a hard link of a written temp file). Waits INDEX_LOCK_WAIT seconds
+    (DESK_INDEX_WAIT in tests) for a session's git to finish; refuses after."""
+    wait = float(os.environ.get("DESK_INDEX_WAIT") or INDEX_LOCK_WAIT)
+    deadline = time.monotonic() + wait
+    tmp = None
+    try:
+        while True:
+            if not os.path.lexists(path):
+                if tmp is None:
+                    fd, tmp = tempfile.mkstemp(prefix=INDEX_TMP_PREFIX, dir=os.path.dirname(path))
+                    with os.fdopen(fd, "w") as fh:
+                        fh.write(nonce)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                try:
+                    os.link(tmp, path)
+                    return path
+                except FileExistsError:
+                    pass
+            if time.monotonic() >= deadline:
+                raise Refused("another git command holds the index (index.lock); nothing was written")
+            time.sleep(0.1)
+    finally:
+        if tmp is not None:
+            os.unlink(tmp)
+
+
+def release_index_lock(path, nonce):
+    """Remove index.lock only when it is desk's own (it holds the run's nonce)."""
+    if path and nonce and read_small(path) == nonce:
+        os.unlink(path)
+
+
+def index_info(entries):
+    """`git update-index -z --index-info` input for [(mode, object, path)]; mode "0" removes the path."""
+    return b"".join(("%s %s\t%s" % e).encode("utf-8") + b"\0" for e in entries)
+
+
+class CheckedWrite:
+    """Change a few named files in the checkout and commit exactly their planned bytes, or change nothing.
+
+        with CheckedWrite(root, state_dir, "lapse") as w:
+            old = w.read(rel)                       # refuses dirty, staged, symlinked, untracked files
+            sha = w.commit([(rel, new_bytes)], msg) # writes the files, commits exactly those bytes
+
+    The commit is plumbing, as memory_settle.py local mode commits (reviewed twice on 2026-12-04): the
+    planned bytes are hashed with their path (git's filters apply), set into a temporary index read from
+    the HEAD captured at the start, written as a tree and committed with commit-tree on that HEAD, and the
+    branch moves with update-ref and that HEAD as its expected old value. Nothing reads the live files for
+    the commit, so an owner's save after desk's rename is never in it; no `git add` or `git commit` runs,
+    so no hook can add other work and no intent-to-add entry appears in the owner's index.
+
+    Order of work:
+      1. __enter__: the checkout flock (the lock the team sync and the memory settle take, sync_box.py
+         repo_lock), no detached or unborn HEAD and no git operation in progress (GIT_OPERATIONS), then
+         an interrupted earlier write finished or undone from its journal;
+      2. read(): each file a regular file in a real directory, tracked (or absent from disk, index and
+         HEAD, for a new one), with an empty `git status`;
+      3. commit(), before anything is written: refuse an executable commit hook (COMMIT_HOOKS), unmerged
+         entries, a split or sparse index, a staged or flagged entry for a planned path; hash the planned
+         bytes and build the commit; journal it (phase "prepared");
+      4. under git's index.lock (desk's nonce in it) and with stop signals held: HEAD and the planned
+         paths' index entries rechecked; journal phase "writing"; each file replaced through a temp file
+         in its own directory, re-read just before the rename (a change since read() refuses), directory
+         synced; `git update-ref -m SUBJECT <branch> <new> <old>`;
+      5. journal phase "committed"; the real index's entries for the planned paths set to the commit's,
+         only where they still are what they were at the capture (an entry the owner staged is left as
+         theirs); every other entry untouched; phase "complete", journal removed, index.lock released;
+      6. a failure before the branch moved rolls the renames back in reverse order (the active file before
+         its archive, so a ruling is never in neither file) and refuses; anything it cannot put back is
+         named and the journal stays.
+    A file that no longer holds the planned bytes after the commit (an owner saved it meanwhile) is left
+    as the owner's uncommitted edit on top of the new HEAD, and desk says so on stderr.
+    """
+
+    def __init__(self, root, state_dir, op):
+        self.root = os.path.realpath(root)
+        self.state_dir = os.path.abspath(state_dir)
+        self.op = op
+        self.journal = os.path.join(self.state_dir, JOURNAL_NAME)
+        self.snap, self.modes = {}, {}
+        self.head = None
+        self.ref = None
+        self._lock = checkout_lock(self.root)
+
+    # -- lock and preflight
+    def __enter__(self):
+        if inside(self.state_dir, self.root):
+            raise Refused("the state dir %s is inside the checkout" % self.state_dir)
+        self._lock.__enter__()
+        try:
+            self._preflight()
+            self._recover()
+        except BaseException:
+            self._lock.__exit__()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        self._lock.__exit__()
+        return False
+
+    def _git(self, args, **kw):
+        return rgit(self.root, args, **kw)
+
+    def _gitp(self, args, what, **kw):
+        """git that must succeed; WriteFailed naming `what` otherwise. The output, stripped."""
+        rc, out, err = self._git(args, **kw)
+        if rc != 0:
+            raise WriteFailed("%s failed: %s" % (what, clip(err or out, 200)))
+        return out.strip() if isinstance(out, str) else out
+
+    def _git_path(self, name):
+        out = self._gitp(["rev-parse", "--git-path", name], "git rev-parse --git-path", raw_output=True)
+        p = os.fsdecode(out).rstrip("\n")
+        return p if os.path.isabs(p) else os.path.join(self.root, p)
+
+    def _head(self):
+        """(branch ref, commit) now, or Refused for a detached or unborn HEAD."""
+        rc, ref, _e = self._git(["symbolic-ref", "-q", "HEAD"])
+        if rc != 0:
+            raise Refused("HEAD is detached; check out a branch first")
+        rc, head, _e = self._git(["rev-parse", "-q", "--verify", "HEAD^{commit}"])
+        if rc != 0:
+            raise Refused("the branch has no commit yet (unborn HEAD)")
+        return ref.strip(), head.strip()
+
+    def _preflight(self):
+        rc, top, err = self._git(["rev-parse", "--show-toplevel"])
+        if rc != 0:
+            raise Refused("not a git checkout: %s" % clip(err, 120))
+        if os.path.realpath(top.strip()) != self.root:
+            raise Refused("the root is not the top of its git checkout (%s)" % top.strip())
+        self.ref, self.head = self._head()
+        self._check_operations()
+
+    def _check_operations(self):
+        # index.lock is handled separately so recovery can reclaim its own lock.
+        args = ["rev-parse"]
+        for name, _label in GIT_OPERATIONS:
+            args += ["--git-path", name]
+        rc, out, err = self._git(args)
+        paths = out.splitlines()
+        if rc != 0 or len(paths) != len(GIT_OPERATIONS):
+            raise Refused("cannot read the git directory: %s" % clip(err, 120))
+        for (name, label), p in zip(GIT_OPERATIONS, paths):
+            if os.path.lexists(p if os.path.isabs(p) else os.path.join(self.root, p)):
+                raise Refused("%s is in progress in this checkout (%s); finish or abort it first" % (label, name))
+
+    # -- files
+    def _path(self, rel):
+        path = os.path.join(self.root, rel)
+        parent = os.path.dirname(path)
+        if os.path.isabs(rel) or os.path.realpath(parent) != parent or not os.path.isdir(parent):
+            raise Refused("%s is not a plain directory in the checkout" % os.path.dirname(rel))
+        return path
+
+    @staticmethod
+    def _temp_path(path):
+        return os.path.join(os.path.dirname(path), ".%s.desk-tmp" % os.path.basename(path))
+
+    def _current(self, rel):
+        """The file's bytes now, None when absent, or False when it is not a regular file."""
+        path = self._path(rel)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        return read_bytes(path)
+
+    def read(self, rel, must_exist=True):
+        """The file's bytes (None when absent and allowed), after the checks in step 2."""
+        path = self._path(rel)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            st = None
+        if st is None:
+            if must_exist:
+                raise Refused("%s does not exist" % rel)
+            rc, out, _e = self._git(["ls-files", "-z", "--", rel], extra_env=LITERAL)
+            if rc != 0 or out:
+                raise Refused("%s is missing from the disk but known to the index" % rel)
+            if tree_oid(self.root, self.head, rel) is not None:
+                raise Refused("%s is deleted in the working tree but not in the last commit" % rel)
+            self.snap[rel], self.modes[rel] = None, 0o644
+        else:
+            if stat.S_ISLNK(st.st_mode):
+                raise Refused("%s is a symlink; desk edits only a regular file" % rel)
+            if not stat.S_ISREG(st.st_mode):
+                raise Refused("%s is not a regular file" % rel)
+            rc, _o, _e = self._git(["ls-files", "--error-unmatch", "--", rel], extra_env=LITERAL)
+            if rc != 0:
+                raise Refused("%s is not tracked by git" % rel)
+            try:
+                data = read_bytes(path)
+            except OSError as exc:
+                raise Refused("cannot read %s: %s" % (rel, clip(exc, 80)))
+            self.snap[rel], self.modes[rel] = data, stat.S_IMODE(st.st_mode)
+        rc, out, err = self._git(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", rel],
+                                 extra_env=LITERAL)
+        if rc != 0:
+            raise Refused("git status failed for %s: %s" % (rel, clip(err, 120)))
+        if out:
+            raise Refused("%s has uncommitted or staged changes; commit or discard them first" % rel)
+        return self.snap[rel]
+
+    def _read_regular(self, path):
+        """Bytes of a regular file at path, or None for anything else (a link, a directory, nothing)."""
+        try:
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                return None
+            return read_bytes(path)
+        except OSError:
+            return None
+
+    def _keep_displaced(self, tmp, path):
+        """Move bytes desk displaced and could not verify from its temp name to a clear name beside the
+        file. Returns that name. Never deletes them."""
+        name = displaced_name(path)
+        renameat2(tmp, name, RENAME_NOREPLACE)
+        return name
+
+    def _replace(self, rel, data, expect):
+        """Put data at rel only if rel holds expect (None: absent), never overwriting anything else:
+          1. write data to the temp name beside rel (O_EXCL), fsync;
+          2. cheap early refusal: rel no longer holds expect;
+          3. absent target: renameat2(temp, rel, RENAME_NOREPLACE); EEXIST refuses, nothing overwritten;
+          4. existing target: renameat2(temp, rel, RENAME_EXCHANGE), so the temp name holds what was
+             displaced; if those bytes are expect, unlink them and stop;
+          5. otherwise an owner's save landed: exchange back (their file returns to rel), and if what
+             comes out is desk's data, unlink it and refuse; if it is neither (a second save in that
+             instant), exchange once more so rel holds that newest save, keep what comes out under a
+             .desk-displaced- name beside the file, and raise WriteFailed naming both.
+        desk never unlinks bytes it did not write and has not compared."""
+        path = self._path(rel)
+        tmp = self._temp_path(path)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, self.modes.get(rel, 0o644))
+        exchanged = False
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, self.modes.get(rel, 0o644))
+            if self._current(rel) != expect:
+                raise Refused("%s changed while desk was working; it was left as the other writer made it" % rel)
+            fault("before-swap")
+            if expect is None:
+                try:
+                    renameat2(tmp, path, RENAME_NOREPLACE)
+                except FileExistsError:
+                    raise Refused("%s was created while desk was working; it was left as the other writer made it"
+                                  % rel)
+                return
+            renameat2(tmp, path, RENAME_EXCHANGE)
+            exchanged = True
+            fault("after-swap")
+            if self._read_regular(tmp) == expect:
+                os.unlink(tmp)                   # the bytes desk read and journaled: verified, not the owner's
+                return
+            fault("before-swap-back")
+            renameat2(tmp, path, RENAME_EXCHANGE)  # the owner's save back at rel
+            if self._read_regular(tmp) == data:
+                exchanged = False                  # the temp name again holds desk's data
+                raise Refused("%s changed while desk was working; it was left as the other writer made it" % rel)
+            renameat2(tmp, path, RENAME_EXCHANGE)  # rel gets the newest save; what comes out is kept
+            kept = self._keep_displaced(tmp, path)
+        except BaseException as exc:
+            if exchanged:
+                # The active file can already lack the lapsed row. Rolling back only the completed
+                # archive write could remove the row from both files.
+                raise SwapIncomplete(f"could not finish replacing {rel}: {exc}. Desk kept {tmp} and "
+                                     f"the write journal at {self.journal} for recovery") from exc
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            except OSError as cleanup:
+                raise SwapIncomplete(f"could not replace {rel}: {exc} or remove {tmp}: {cleanup}. "
+                                     f"Desk kept the write journal at {self.journal}") from cleanup
+            raise
+        raise WriteFailed("%s was saved twice while desk was working: the newest save is at %s and the one "
+                          "before it is kept at %s; compare them by hand" % (rel, rel, os.path.relpath(kept, self.root)))
+
+    def _sync_parent(self, rel):
+        sync_directory(os.path.dirname(self._path(rel)))
+
+    def _remove(self, rel, expect):
+        """Take away a file desk created, only if it still holds expect: rename it to the temp name
+        (RENAME_NOREPLACE) and compare; anything else goes back to rel, or beside it when rel was
+        recreated meanwhile. A problem string, or None."""
+        path = self._path(rel)
+        tmp = self._temp_path(path)
+        renameat2(path, tmp, RENAME_NOREPLACE)
+        if self._read_regular(tmp) == expect:
+            os.unlink(tmp)
+            return None
+        try:
+            renameat2(tmp, path, RENAME_NOREPLACE)
+            return "%s changed after desk wrote it and was left as it is" % rel
+        except FileExistsError:
+            kept = self._keep_displaced(tmp, path)
+            return ("%s changed after desk wrote it: the newer file is at %s and the one desk took away is kept at %s"
+                    % (rel, rel, os.path.relpath(kept, self.root)))
+
+    def _restore(self, rel, old, new):
+        """Put rel back to old when it still holds new, through the same exchange as _replace. A problem
+        string, or None."""
+        cur = self._current(rel)
+        if cur == old:
+            return None
+        if cur != new:
+            return "%s changed after desk wrote it and was left as it is" % rel
+        try:
+            if old is None:
+                problem = self._remove(rel, new)
+                if problem:
+                    return problem
+            else:
+                self._replace(rel, old, expect=new)
+            self._sync_parent(rel)
+        except (OSError, Refused, WriteFailed, RenameUnsupported) as exc:
+            return "%s could not be restored: %s" % (rel, clip(exc, 200))
+        return None
+
+    def _undo(self, pairs):
+        """Roll the renames back newest first: for a lapse the active file (the row back) before the
+        archive (its copy gone), so a stop part way leaves the row in both files, never in neither.
+        Raises WriteFailed naming the first path that cannot be put back."""
+        for rel, old, new in reversed(pairs):
+            problem = self._restore(rel, old, new)
+            if problem:
+                raise WriteFailed("NOT fully restored: %s (journal kept at %s)" % (problem, self.journal))
+
+    # -- git state
+    def _hook_refusal(self):
+        """Why desk will not commit here because of an executable hook, or None."""
+        for name in COMMIT_HOOKS:
+            h = self._git_path("hooks/" + name)
+            if os.path.isfile(h) and os.access(h, os.X_OK):
+                return ("an executable %s hook (%s) would not run for desk's plumbing commit, and hooks are never "
+                        "bypassed; disable it, or make this change by hand" % (name, h))
+        return None
+
+    def _busy(self):
+        """Why the index is not one desk writes, or None."""
+        rc, out, err = self._git(["ls-files", "-u", "-z"])
+        if rc != 0:
+            return "cannot read the index: %s" % clip(err, 120)
+        if out:
+            return "the index has unmerged entries"
+        for key in ("core.splitIndex", "index.sparse"):
+            rc, out, _e = self._git(["config", "--bool", "--get", key])
+            if out.strip() == "true":
+                return "%s is on, an index format desk does not write" % key
+        # git update-index --split-index can enable this format without setting core.splitIndex.
+        if self._gitp(["rev-parse", "--shared-index-path"], "checking for a split index"):
+            return "the checkout uses a split index, a format desk does not write"
+        return None
+
+    def _tree(self, commit, rels):
+        """{rel: (mode, type, object)} of each path commit holds."""
+        out = self._gitp(["ls-tree", "-z", commit, "--"] + list(rels), "git ls-tree", extra_env=LITERAL)
+        found = {}
+        for rec in out.split("\0"):
+            if rec:
+                meta, path = rec.split("\t", 1)
+                found[path] = tuple(meta.split())
+        return found
+
+    def _index(self, rels):
+        """{rel: ((mode, object, stage), ...)} of the real index, and the paths whose flags hide edits."""
+        out = self._gitp(["ls-files", "-v", "-s", "-z", "--"] + list(rels), "git ls-files", extra_env=LITERAL)
+        found, hidden = {}, set()
+        for rec in out.split("\0"):
+            if not rec:
+                continue
+            meta, path = rec.split("\t", 1)
+            parts = meta.split()
+            found.setdefault(path, []).append(tuple(parts[1:]))
+            if parts[0] == "S" or parts[0].islower():
+                hidden.add(path)
+        return {p: [list(e) for e in sorted(v)] for p, v in found.items()}, hidden
+
+    def _capture(self, rels):
+        """Each planned path's committed entry and real index entries, compared again under index.lock."""
+        tree = self._tree(self.head, rels)
+        idx, hidden = self._index(rels)
+        cap = {}
+        for rel in rels:
+            t = tree.get(rel)
+            if rel in hidden:
+                raise Refused("%s has skip-worktree or assume-unchanged set in the index" % rel)
+            if t is not None and (t[1] != "blob" or t[0] not in REGULAR_MODES):
+                raise Refused("%s is not a regular file in the last commit" % rel)
+            want = [[t[0], t[2], "0"]] if t else []
+            if idx.get(rel, []) != want:
+                raise Refused("%s has a staged change; commit or unstage it first" % rel)
+            cap[rel] = {"tree": list(t) if t else None, "index": want}
+        return cap
+
+    def _landed(self, new, tip):
+        """Whether the commit desk made is the branch tip or in its history."""
+        if tip == new:
+            return True
+        rc, _o, err = self._git(["merge-base", "--is-ancestor", new, tip])
+        if rc not in (0, 1):
+            raise WriteFailed("cannot tell whether commit %s landed: %s (journal kept at %s)"
+                              % (new[:12], clip(err, 120), self.journal))
+        return rc == 0
+
+    def _update_index(self, entries):
+        """Set exactly these real index entries: a copy of the index is updated and renamed into place, so
+        every other entry (the owner's staged work) stays as it was. The caller holds index.lock."""
+        ipath = self._git_path("index")
+        fd, tmp = tempfile.mkstemp(prefix=INDEX_TMP_PREFIX, dir=os.path.dirname(ipath))
+        try:
+            with os.fdopen(fd, "wb") as dst, open(ipath, "rb") as src:
+                os.fchmod(dst.fileno(), stat.S_IMODE(os.fstat(src.fileno()).st_mode))
+                dst.write(src.read())
+            self._gitp(["update-index", "-z", "--index-info"], "git update-index (a copy of the index)",
+                       stdin=index_info(entries), extra_env=dict(LITERAL, GIT_INDEX_FILE=tmp))
+            with open(tmp, "rb") as fh:
+                os.fsync(fh.fileno())
+            os.replace(tmp, ipath)
+            sync_directory(os.path.dirname(ipath))
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def _index_stamp(self):
+        st = os.stat(self._git_path("index"))
+        return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+    def _finish_index(self, j, recovering=False):
+        """A commit of desk's that is on the branch: each planned path's real index entry becomes the
+        commit's, where HEAD still holds desk's version and the entry is what it was at the capture. An
+        entry staged since is the owner's and is left. The caller holds index.lock."""
+        rels = [p["rel"] for p in j["paths"]]
+        new_t = self._tree(j["new"], rels)
+        _ref, tip = self._head()
+        head_t = new_t if tip == j["new"] else self._tree(tip, rels)
+        cur, hidden = self._index(rels)
+        zero = "0" * len(j["new"])
+        entries = []
+        for p in j["paths"]:
+            rel, n = p["rel"], new_t.get(p["rel"])
+            target = [[n[0], n[2], "0"]] if n else []
+            if rel in hidden or n != head_t.get(rel) or cur.get(rel, []) != p["index"] or target == p["index"]:
+                continue
+            entries.append((n[0], n[2], rel) if n else ("0", zero, rel))
+        if entries:
+            # After a kill an owner can remove index.lock and explicitly stage the old entry.
+            # Git can replace the index with identical bytes, so equality of entries or bytes
+            # is insufficient evidence that the stale entries are desk's to replace.
+            if recovering and self._index_stamp() != j.get("index_stamp"):
+                raise Refused("the index changed after desk started; review the staged changes and resolve the index "
+                              "by hand before removing %s" % self.journal)
+            self._update_index(entries)
+
+    def _phase(self, j, phase):
+        # Persist the directory entry for the journal before the checkout can get ahead of it.
+        try:
+            write_json_atomic(self.journal, dict(j, phase=phase))
+            sync_directory(os.path.dirname(self.journal))
+        except OSError as exc:
+            raise WriteFailed(f"cannot record phase {phase} in {self.journal}: {exc}") from exc
+        j["phase"] = phase
+
+    def commit(self, changes, message):
+        """Write each (rel, new bytes) in order and commit exactly those bytes. Returns the commit id."""
+        rels = [rel for rel, _ in changes]
+        for rel in rels:
+            if rel not in self.snap:
+                raise Refused("internal: %s was not read before the write" % rel)
+        why = self._hook_refusal() or self._busy()
+        if why:
+            raise Refused(why)
+        for directory in sorted({os.path.dirname(self._path(rel)) for rel in rels}):
+            try:
+                probe_renameat2(directory)
+            except (RenameUnsupported, OSError) as exc:
+                raise Refused("desk writes need Linux renameat2 (exchange and no-replace) in %s, which this system "
+                              "cannot do (%s); nothing was written" % (os.path.relpath(directory, self.root), clip(exc, 120)))
+        cap = self._capture(rels)
+        # the commit, built from the planned bytes before anything visible changes (its objects are
+        # unreachable until the branch moves)
+        entries = []
+        for rel, new in changes:
+            oid = self._gitp(["hash-object", "-w", "--path=" + rel, "--stdin"], "git hash-object", stdin=new)
+            entries.append((cap[rel]["tree"][0] if cap[rel]["tree"] else "100644", oid, rel))
+        work = tempfile.mkdtemp(prefix="desk-tree-")
+        try:
+            env = dict(LITERAL, GIT_INDEX_FILE=os.path.join(work, "index"))
+            self._gitp(["read-tree", self.head], "git read-tree", extra_env=env)
+            self._gitp(["update-index", "-z", "--index-info"], "git update-index (a temporary index)",
+                       stdin=index_info(entries), extra_env=env)
+            tree = self._gitp(["write-tree"], "git write-tree", extra_env=env)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        new = self._gitp(["commit-tree", tree, "-p", self.head, "-m", message], "git commit-tree")
+        subject = message.split("\n", 1)[0]
+        b64 = lambda b: None if b is None else base64.b64encode(b).decode()
+        nonce = "desk %d %s\n" % (os.getpid(), os.urandom(8).hex())
+        lock_path = self._git_path("index.lock")
+        j = {"schema": 2, "op": self.op, "root": self.root, "ref": self.ref, "old": self.head, "new": new,
+             "nonce": nonce, "created": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+             "paths": [{"rel": rel, "old": b64(self.snap[rel]), "new": b64(data), "mode": e[0], "oid": e[1],
+                        "index": cap[rel]["index"]} for (rel, data), e in zip(changes, entries)]}
+        try:
+            self._phase(j, "prepared")
+        except WriteFailed as exc:
+            raise Refused(str(exc)) from exc
+        pairs = [(rel, self.snap[rel], data) for rel, data in changes]
+        written, tried_ref, lock = [], False, None
+        with deferred_signals():
+            try:
+                fault("captured")
+                lock = take_index_lock(self.root, lock_path, nonce)
+                try:
+                    # everything again, under git's lock: nothing may have changed since the capture
+                    if self._head() != (self.ref, self.head):
+                        raise Refused("the branch moved while desk prepared; nothing was written")
+                    self._check_operations()
+                    why = self._hook_refusal() or self._busy()
+                    if why:
+                        raise Refused(why)
+                    if self._capture(rels) != cap:
+                        raise Refused("a planned path's index entry changed while desk prepared; nothing was written")
+                    j["index_stamp"] = self._index_stamp()
+                    self._phase(j, "writing")
+                    for rel, _old, data in pairs:
+                        self._replace(rel, data, expect=self.snap[rel])
+                        written.append((rel, self.snap[rel], data))
+                        self._sync_parent(rel)
+                        fault("after-first-write")
+                    fault("before-commit")
+                    tried_ref = True
+                    rc, out, err = self._git(["update-ref", "-m", subject, self.ref, new, self.head])
+                    if rc != 0:
+                        raise WriteFailed("git update-ref failed (the branch may have moved): %s"
+                                          % clip(err or out, 200))
+                except SwapIncomplete:
+                    lock = None  # leave desk's index.lock in place for recovery, as after an interruption
+                    raise
+                except (Refused, WriteFailed, OSError) as exc:
+                    landed = False
+                    if tried_ref:
+                        # A failed read cannot establish the commit did not land.
+                        tip = self._gitp(["rev-parse", "-q", "--verify", self.ref],
+                                         f"checking {self.ref} after update-ref (journal kept at {self.journal})")
+                        landed = tip != self.head and self._landed(new, tip)
+                    if not landed:
+                        if j["phase"] == "writing":
+                            try:
+                                self._undo(written)
+                            except WriteFailed as undo_exc:
+                                raise WriteFailed("%s; %s" % (exc, undo_exc))
+                        self._phase(j, "complete")
+                        if isinstance(exc, Refused):
+                            raise
+                        raise WriteFailed("%s; the files are back as they were" % exc)
+                fault("after-commit")
+                try:
+                    self._phase(j, "committed")
+                    self._finish_index(j)
+                    self._phase(j, "complete")
+                except (WriteFailed, OSError) as exc:
+                    raise WriteFailed(f"commit {new[:12]} is on {self.ref}, but its index or journal could not "
+                                      f"be finalized ({clip(exc, 160)}). Recovery uses {self.journal}") from exc
+            finally:
+                release_index_lock(lock, nonce)
+                if j.get("phase") in ("prepared", "complete"):
+                    os.unlink(self.journal)
+        for rel, data in changes:
+            if self._current(rel) != data:
+                print("desk: note: %s changed after desk wrote it (an edit saved meanwhile); commit %s holds desk's "
+                      "version and the edit is left uncommitted on top of it" % (rel, new[:12]), file=sys.stderr)
+        return new
+
+    # -- an interrupted earlier write
+    def _recover(self):
+        """Finish or undo a write a kill interrupted, from its journal, under the checkout flock:
+          prepared or complete: nothing in the checkout changed; a lock left with the nonce is removed;
+          desk's commit is on the branch (the tip or in its history): its index entries are finished
+            if the index has not been replaced; the files are kept as they are;
+          not on the branch and the branch did not move: each file still holding desk's bytes goes back,
+            newest first, unless a planned path's index entry was staged since (then nothing is touched);
+          not on the branch and the branch moved (an owner commit after the lock was removed): nothing is
+            touched.
+        Anything not handled refuses with the journal kept, for the owner to resolve."""
+        if not os.path.exists(self.journal):
+            return
+        try:
+            with open(self.journal) as fh:
+                j = json.load(fh)
+            if j.get("schema") != 2 or not isinstance(j.get("nonce"), str) or not j["nonce"]:
+                raise ValueError("not a journal this desk writes (schema %r)" % j.get("schema"))
+            pairs = [(p["rel"], None if p["old"] is None else base64.b64decode(p["old"]),
+                      base64.b64decode(p["new"])) for p in j["paths"]]
+            for key in ("ref", "old", "new", "phase"):
+                if not isinstance(j.get(key), str):
+                    raise ValueError("no %s" % key)
+            displaced = j.get("displaced")
+            if displaced is not None and (not isinstance(displaced, list) or len(displaced) != 2 or
+                                          not all(isinstance(p, str) and p for p in displaced)):
+                raise ValueError("invalid displaced file names")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise Refused("the write journal %s cannot be used (%s); check the files by hand, then remove it"
+                          % (self.journal, clip(exc, 80)))
+        if os.path.realpath(j.get("root", "")) != self.root:
+            raise Refused("the write journal %s belongs to another checkout (%s)" % (self.journal, j.get("root")))
+        lock_path, nonce = self._git_path("index.lock"), j["nonce"]
+        move_error = ""
+        if displaced is None:
+            for rel, old, new in pairs:
+                path = self._path(rel)
+                tmp = self._temp_path(path)
+                if not os.path.lexists(tmp):
+                    continue
+                current = self._read_regular(tmp)
+                if current is not None and current in (old, new):
+                    os.unlink(tmp)
+                    continue
+                name = displaced_name(path)
+                displaced = [os.path.relpath(p, self.root) for p in (name, tmp)]
+                # Persist the refusal before moving the file away from .desk-tmp. The next daily
+                # run must still wait for the owner, even if this run dies during the move.
+                j["displaced"] = displaced
+                self._phase(j, j["phase"])
+                try:
+                    renameat2(tmp, name, RENAME_NOREPLACE)
+                    self._sync_parent(rel)
+                except OSError as exc:
+                    move_error = " (%s)" % clip(exc, 100)
+                break
+        if displaced is not None:
+            name, tmp = displaced
+            raise Refused(f"an interrupted desk write displaced an unverified file{move_error}. Compare {name} "
+                          f"(or {tmp} if still there) with the rulings file, then remove {self.journal} "
+                          f"(and {lock_path} if git says its index is locked)")
+        idir = os.path.dirname(lock_path)
+        for fn in os.listdir(idir):
+            if fn.startswith(INDEX_TMP_PREFIX):
+                os.unlink(os.path.join(idir, fn))
+        if j["phase"] in ("prepared", "complete"):
+            release_index_lock(lock_path, nonce)
+            os.unlink(self.journal)
+            return
+        with deferred_signals():
+            lock = lock_path if read_small(lock_path) == nonce else take_index_lock(self.root, lock_path, nonce)
+            try:
+                self._check_operations()
+                why = self._busy()
+                if why:
+                    raise Refused(why)
+                ref, tip = self._head()
+                if ref != j["ref"]:
+                    raise Refused("an interrupted desk write belongs to %s and HEAD is on %s; resolve it by hand, "
+                                  "then remove %s" % (j["ref"], ref, self.journal))
+                if tip != j["old"] and self._landed(j["new"], tip):
+                    self._finish_index(j, recovering=True)
+                    note = "finished the index of commit %s, which an interrupted %s had made" % (j["new"][:12], j["op"])
+                elif tip != j["old"]:
+                    raise Refused("an interrupted desk write's commit is not on %s and the branch moved since; the "
+                                  "files were left as they are. Resolve them by hand, then remove %s"
+                                  % (ref, self.journal))
+                else:
+                    cur, _hidden = self._index([p["rel"] for p in j["paths"]])
+                    staged = [p["rel"] for p in j["paths"] if cur.get(p["rel"], []) != p["index"]]
+                    if staged:
+                        raise Refused("an interrupted desk write was not undone: %s was staged since and was left as "
+                                      "it is. Resolve it by hand, then remove %s" % (", ".join(staged), self.journal))
+                    for rel, _o, _n in pairs:
+                        try:
+                            self.modes[rel] = stat.S_IMODE(os.lstat(self._path(rel)).st_mode)
+                        except OSError:
+                            self.modes[rel] = 0o644
+                    try:
+                        self._undo(pairs)
+                    except WriteFailed as exc:
+                        raise Refused("an interrupted desk write could not be undone: %s" % exc)
+                    note = "undid an interrupted %s write" % j["op"]
+                self._phase(j, "complete")
+            finally:
+                release_index_lock(lock, nonce)
+                self.modes = {}
+        os.unlink(self.journal)
+        print("desk: %s from %s" % (note, j.get("created", "?")), file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------------------------------
+# lapse and keep
+
+def rulings_root(args_root, args_state_dir, args_mode):
+    """(root, mode, state_dir, layout) for a write command. A checkout that is not the box's own harness
+    root needs an explicit --state-dir, so its receipt and journal never land in the box's state dir."""
+    root = os.path.realpath(resolve_root(args_root))
+    if not os.path.isdir(root):
+        raise Refused("harness root is not a directory: %s" % root)
+    mode = args_mode or detect_mode(root)
+    if not args_state_dir and not is_box_root(root):
+        raise Refused("%s is not this box's harness root; pass --state-dir to work on it" % root)
+    state_dir = args_state_dir or default_state_dir(mode)
+    return root, mode, state_dir, detect_layout(root, mode)
+
+
+def table_lines(text, table):
+    """The file's lines (split on \\n only, so each keeps any carriage return) and a check that every row the
+    parser found is the line it says it is."""
+    lines = text.split("\n")
+    for r in table["rows"]:
+        if lines[r["line"] - 1].rstrip("\r") != r["raw"]:
+            raise Refused("the rulings table did not parse consistently at line %d" % r["line"])
+    return lines
+
+
+def judged_rows(table):
+    """The table's real rows (no template example), refusing a row whose cell count differs from the
+    header's: its Kind cell cannot be found for certain, so nothing in the table is judged."""
+    rows = [r for r in table["rows"] if not is_example_row(table, r)]
+    for r in rows:
+        if len(r["cells"]) != len(table["header"]):
+            raise Refused("line %d of %s has %d cells and the header has %d; fix the row first"
+                          % (r["line"], ACTIVE_REL, len(r["cells"]), len(table["header"])))
+    return rows
+
+
+def decode(data, rel):
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refused("%s is not UTF-8 text" % rel)
+
+
+def migrated_table(root):
+    """(table or None, why not). A quick read with no lock, to skip a box with nothing to judge."""
+    try:
+        text = read_bytes(os.path.join(root, ACTIVE_REL)).decode("utf-8", errors="replace")
+    except OSError as exc:
+        return None, "cannot read %s: %s" % (ACTIVE_REL, clip(exc, 80))
+    table = parse_rulings_table(text)
+    if table is None:
+        return None, "%s has no rulings table; nothing is judged or moved" % ACTIVE_REL
+    if table["columns"]["kind"] is None:
+        return None, "the rulings table has no Kind column yet (not migrated); nothing is judged or moved"
+    return table, ""
+
+
+def plan_lapse(active_text, archive_text, on):
+    """(new active text, new archive text, moved rows) for the setup rows due on `on`; ([], ...) when none."""
+    table = parse_rulings_table(active_text)
+    if table is None or table["columns"]["kind"] is None:
+        raise Refused("the rulings table is missing or has no Kind column")
+    lines = table_lines(active_text, table)
+    rows = judged_rows(table)
+    entries = parse_archive(archive_text) if archive_text is not None else []
+    due = []
+    for r in rows:
+        kind, _review = parse_kind(row_cell(table, r, "kind"))
+        if kind == "setup" and setup_due(setup_review(table, r), on):
+            due.append(r)
+    if not due:
+        return active_text, archive_text, []
+    ids = [identity(row_cell(table, r, "date"), row_cell(table, r, "area")) for r in rows]
+    pending = [identity(e["date"], e["area"]) for e in entries if e["reason"] == "lapsed" and not e["restored"]]
+    for r in due:
+        me = identity(row_cell(table, r, "date"), row_cell(table, r, "area"))
+        if ids.count(me) > 1 or me in pending:
+            raise Refused("the ruling at line %d shares its date and area with another ruling, so keep could not "
+                          "tell them apart; rename one area first" % r["line"])
+    gone = {r["line"] - 1 for r in due}
+    new_active = "\n".join(line for i, line in enumerate(lines) if i not in gone)
+    moved = on.isoformat()
+    new_archive = append_entries(archive_text, [format_entry(lines[r["line"] - 1], moved, "lapsed") for r in due])
+    return new_active, new_archive, [{"date": row_cell(table, r, "date"), "area": row_cell(table, r, "area"),
+                                      "line": r["line"]} for r in due]
+
+
+def cmd_lapse(argv):
+    ap = argparse.ArgumentParser(prog="desk lapse", description="Move setup rulings past their review date to the "
+                                 "archive, in one commit of the two files, and leave a one-time notice.")
+    ap.add_argument("--root", help="harness root (default: this script's checkout)")
+    ap.add_argument("--state-dir", help="state directory for the notice and the write journal (default by box)")
+    ap.add_argument("--mode", choices=("owner", "team"), help="force the box kind (default: detected)")
+    args = ap.parse_args(argv)
+    try:
+        root, _mode, state_dir, layout = rulings_root(args.root, args.state_dir, args.mode)
+        if layout == "standing-orders":
+            table, why = migrated_table(root)
+        else:
+            table, why = None, f"this layout ({layout}) has no rulings table desk judges"
+        if table is None:
+            if os.path.exists(os.path.join(state_dir, JOURNAL_NAME)):
+                # A removed or rewritten table must not hide an interrupted write or its index lock.
+                with CheckedWrite(root, state_dir, "lapse"):
+                    pass
+            print("desk lapse: nothing to do: %s" % why)
+            return 0
+        on = today()
+        due_now = any(parse_kind(row_cell(table, r, "kind"))[0] == "setup" and setup_due(setup_review(table, r), on)
+                      for r in table["rows"] if not is_example_row(table, r))
+        if not due_now and not os.path.exists(os.path.join(state_dir, JOURNAL_NAME)):
+            # Nothing to move: no checks that could refuse (an owner's uncommitted edit to the rulings
+            # file is not this run's business), only the notice check, under the same lock.
+            with checkout_lock(root):
+                notice_problem = update_notice(root, state_dir, on, [], None)
+            print("desk lapse: no setup ruling is past its review date")
+            if notice_problem:
+                print("desk lapse: %s" % notice_problem, file=sys.stderr)
+                return 1
+            return 0
+        with CheckedWrite(root, state_dir, "lapse") as w:
+            active = decode(w.read(ACTIVE_REL), ACTIVE_REL)
+            raw_archive = w.read(ARCHIVE_REL, must_exist=False)
+            archive = None if raw_archive is None else decode(raw_archive, ARCHIVE_REL)
+            try:
+                new_active, new_archive, moved = plan_lapse(active, archive, on)
+            except ArchiveError as exc:
+                raise Refused("%s: %s" % (ARCHIVE_REL, exc))
+            sha = None
+            if moved:
+                names = "\n".join("- %s, %s" % (m["date"], m["area"]) for m in moved)
+                message = ("chore(rulings): lapse %s past review\n\n%s\n\nMoved by desk lapse to %s. `desk keep "
+                           "<date> <area>` brings one back as a preference."
+                           % (plural(len(moved), "setup ruling"), names, ARCHIVE_REL))
+                # the archive first: an interruption between the two renames leaves the row in both
+                # files (the journal undoes it), never in neither
+                sha = w.commit([(ARCHIVE_REL, new_archive.encode("utf-8")),
+                                (ACTIVE_REL, new_active.encode("utf-8"))], message)
+            notice_problem = update_notice(root, state_dir, on, moved, sha)
+    except (Refused, WriteFailed, ScanError) as exc:
+        print("desk lapse: %s" % exc, file=sys.stderr)
+        return 1
+    if moved:
+        print("desk lapse: %s moved to %s in commit %s"
+              % (plural(len(moved), "setup ruling"), ARCHIVE_REL, sha[:12]))
+        for m in moved:
+            print("  %s  %s" % (m["date"], m["area"]))
+    else:
+        print("desk lapse: no setup ruling is past its review date")
+    if notice_problem:
+        print("desk lapse: %s" % notice_problem, file=sys.stderr)
+        return 1
+    return 0
+
+
+# The pending notice. desk writes the receipt (under the checkout lock); only the session briefing
+# appends to the shown list. Two writers never share a file, so no update is lost; at worst two sessions
+# starting in the same instant both show a notice once.
+
+def notice_path(state_dir):
+    return os.path.join(state_dir, NOTICE_NAME)
+
+
+def update_notice(root, state_dir, on, moved, sha):
+    """Add this run's event, recover any recent lapse the receipt is missing (a run killed after its
+    commit), and drop old events. A problem string, or None."""
+    path = notice_path(state_dir)
+    rec, problem = None, None
+    try:
+        with open(path) as fh:
+            rec = json.load(fh)
+        if not (isinstance(rec, dict) and rec.get("schema") == 1 and isinstance(rec.get("events"), list)
+                and isinstance(rec.get("root"), str) and os.path.realpath(rec["root"]) == root):
+            rec = None
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        problem = "the notice receipt %s could not be read (%s) and was rewritten" % (path, clip(exc, 60))
+    rec = rec or {"schema": 1, "root": root, "events": []}
+    # only well-formed events survive a rewrite; a malformed one cannot be shown by the briefing anyway
+    events = [e for e in rec["events"] if isinstance(e, dict) and isinstance(e.get("moved"), str)
+              and isinstance(e.get("rows"), list) and all(isinstance(r, dict) for r in e["rows"])]
+    if moved:
+        events.append({"id": "lapse-" + sha[:16], "moved": on.isoformat(), "commit": sha,
+                       "rows": [{"date": m["date"], "area": m["area"]} for m in moved]})
+    covered = {(e.get("moved"),) + identity(r.get("date", ""), r.get("area", ""))
+               for e in events for r in e.get("rows", [])}
+    entries = []
+    try:
+        # Recovery is for a lapse whose commit landed before its receipt was written. A working
+        # copy can also contain an owner's draft or a rename from an interrupted, uncommitted lapse.
+        if os.path.lexists(os.path.join(root, ARCHIVE_REL)):
+            oid = tree_oid(root, sha or "HEAD", ARCHIVE_REL)
+            if oid:
+                rc, archive, err = rgit(root, ["cat-file", "blob", oid], raw_output=True)
+                if rc != 0:
+                    raise WriteFailed(clip(err, 120))
+                if len(archive) > MAX_FILE_BYTES:
+                    raise ArchiveError("file larger than %d bytes" % MAX_FILE_BYTES)
+                entries = parse_archive(archive.decode("utf-8"))
+    except (WriteFailed, UnicodeDecodeError, ArchiveError) as exc:
+        problem = "the archive could not be read to check the notice: %s" % clip(exc, 80)
+    missing = {}
+    for e in entries:
+        mdate = parse_date(e["moved"])
+        if (e["reason"] == "lapsed" and not e["restored"] and mdate is not None
+                and 0 <= (on - mdate).days < LAPSED_RECENT_DAYS
+                and (e["moved"],) + identity(e["date"], e["area"]) not in covered):
+            missing.setdefault(e["moved"], []).append({"date": e["date"], "area": e["area"]})
+    for mdate, rows in sorted(missing.items()):
+        digest = hashlib.sha1(json.dumps([mdate, rows], sort_keys=True).encode()).hexdigest()[:16]
+        events.append({"id": "recovered-" + digest, "moved": mdate, "commit": None, "rows": rows})
+    rec["events"] = [e for e in events if parse_date(e.get("moved")) is not None
+                     and (on - parse_date(e["moved"])).days <= NOTICE_KEEP_DAYS]
+    if moved or missing or problem:
+        try:
+            write_json_atomic(path, rec)
+        except OSError as exc:
+            return "the lapse is committed but its notice could not be written to %s: %s" % (path, clip(exc, 80))
+    return problem
+
+
+def cmd_keep(argv):
+    ap = argparse.ArgumentParser(prog="desk keep", description="Keep a setup ruling: make it a preference, or "
+                                 "bring a lapsed one back from the archive as a preference.")
+    ap.add_argument("date", help="the ruling's date cell, YYYY-MM-DD")
+    ap.add_argument("area", nargs="+", help="the ruling's area cell (case and spacing do not matter)")
+    ap.add_argument("--root", help="harness root (default: this script's checkout)")
+    ap.add_argument("--state-dir", help="state directory for the write journal (default by box)")
+    ap.add_argument("--mode", choices=("owner", "team"), help="force the box kind (default: detected)")
+    args = ap.parse_args(argv)
+    want = identity(args.date, " ".join(args.area))
+    shown = "%s, %s" % (args.date, " ".join(args.area))
+    try:
+        root, _mode, state_dir, layout = rulings_root(args.root, args.state_dir, args.mode)
+        if layout == "standing-orders":
+            table, why = migrated_table(root)
+        else:
+            table, why = None, f"this layout ({layout}) has no rulings table desk manages"
+        if table is None:
+            if os.path.exists(os.path.join(state_dir, JOURNAL_NAME)):
+                with CheckedWrite(root, state_dir, "keep"):
+                    pass
+            raise Refused(why)
+        with CheckedWrite(root, state_dir, "keep") as w:
+            active = decode(w.read(ACTIVE_REL), ACTIVE_REL)
+            raw_archive = w.read(ARCHIVE_REL, must_exist=False)
+            archive = None if raw_archive is None else decode(raw_archive, ARCHIVE_REL)
+            table = parse_rulings_table(active)
+            if table is None or table["columns"]["kind"] is None:
+                raise Refused("the rulings table is missing or has no Kind column")
+            lines = table_lines(active, table)
+            rows = judged_rows(table)
+            try:
+                entries = parse_archive(archive) if archive is not None else []
+            except ArchiveError as exc:
+                raise Refused("%s: %s" % (ARCHIVE_REL, exc))
+            live = [r for r in rows if identity(row_cell(table, r, "date"), row_cell(table, r, "area")) == want]
+            lapsed = [e for e in entries if e["reason"] == "lapsed" and not e["restored"]
+                      and identity(e["date"], e["area"]) == want]
+            if len(live) + len(lapsed) > 1:
+                where = ["%s line %d" % (ACTIVE_REL, r["line"]) for r in live]
+                where += ["%s line %d" % (ARCHIVE_REL, e["line"]) for e in lapsed]
+                raise Refused("more than one ruling is %s (%s); give one a different area first"
+                              % (shown, ", ".join(where)))
+            kidx = table["columns"]["kind"]
+            if live:
+                r = live[0]
+                kind, _review = parse_kind(row_cell(table, r, "kind"))
+                if kind != "setup":
+                    print("desk keep: %s is already a %s; nothing to do" % (shown, kind or "row with no valid kind"))
+                    return 0
+                new_line = replace_cell(lines[r["line"] - 1], kidx, "preference")
+                if new_line is None:
+                    raise Refused("cannot find the Kind cell on line %d" % r["line"])
+                lines[r["line"] - 1] = new_line
+                sha = w.commit([(ACTIVE_REL, "\n".join(lines).encode("utf-8"))],
+                               "chore(rulings): keep a setup ruling as a preference\n\n- %s\n\nMade permanent by "
+                               "desk keep before it lapsed; its text is unchanged." % shown)
+                print("desk keep: %s is now a preference (commit %s)" % (shown, sha[:12]))
+                return 0
+            if not lapsed:
+                restored = [e for e in entries if e["restored"] and identity(e["date"], e["area"]) == want]
+                if restored:
+                    print("desk keep: %s was already brought back on %s; nothing to do" % (shown, restored[0]["restored"]))
+                    return 0
+                raise Refused("no ruling is %s, in the table or among the lapsed rulings in the archive" % shown)
+            e = lapsed[0]
+            row = e["row"]
+            if len(split_cells(row.rstrip("\r"))) != len(table["header"]):
+                raise Refused("the archived row has a different number of cells than the table's header")
+            new_row = replace_cell(row, kidx, "preference")
+            if new_row is None:
+                raise Refused("cannot find the Kind cell in the archived row")
+            # the restored row matches the table's line endings, whatever the archive stored
+            crlf = lines[table["first_line"] - 1].endswith("\r")
+            new_row = new_row.rstrip("\r") + ("\r" if crlf else "")
+            at = table["last_line"]                     # after the table's last line
+            lines.insert(at, new_row)
+            alines = archive.split("\n")
+            eol = "\r" if alines[e["moved_index"]].endswith("\r") else ""
+            alines.insert(e["moved_index"] + 1, "- Restored: %s, by desk keep%s" % (today().isoformat(), eol))
+            sha = w.commit([(ACTIVE_REL, "\n".join(lines).encode("utf-8")),
+                            (ARCHIVE_REL, "\n".join(alines).encode("utf-8"))],
+                           "chore(rulings): restore a lapsed setup ruling as a preference\n\n- %s\n\nBrought back "
+                           "by desk keep from %s with its original text and date." % (shown, ARCHIVE_REL))
+            print("desk keep: %s is back in force as a preference (commit %s)" % (shown, sha[:12]))
+            return 0
+    except (Refused, WriteFailed, ScanError) as exc:
+        print("desk keep: %s" % exc, file=sys.stderr)
+        return 1
+
+
+# ---------------------------------------------------------------------------------------------------
+# command line
+
+# name -> callable(argv) -> exit code; later pieces register subcommands here
+COMMANDS = {"lapse": cmd_lapse, "keep": cmd_keep}
+
+
+def resolve_root(arg):
+    if arg:
+        return arg
+    env = os.environ.get("DESK_ROOT")
+    if env:
+        return env
+    script = globals().get("__file__")                       # absent when the script is piped to python3 -
+    if script:
+        candidate = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(script))))
+        if os.path.isdir(os.path.join(candidate, ".claude-config")):    # <root>/.claude-config/bin/desk
+            return candidate
+    home = os.path.expanduser("~")
+    for name in ("COWORK", "OPS"):
+        if os.path.isdir(os.path.join(home, name)):
+            return os.path.join(home, name)
+    raise ScanError("cannot find the harness root; pass --root")
+
+
+def is_box_root(root):
+    """The box's own harness checkout: ~/COWORK, ~/OPS, or the DESK_ROOT the owner named."""
+    home = os.path.expanduser("~")
+    named = [os.path.join(home, "COWORK"), os.path.join(home, "OPS")]
+    if os.environ.get("DESK_ROOT"):
+        named.append(os.environ["DESK_ROOT"])
+    return os.path.realpath(root) in {os.path.realpath(n) for n in named}
+
+
+def cmd_scan(argv):
+    ap = argparse.ArgumentParser(prog="desk", description="Read-only check of the AI context on this box.")
+    ap.add_argument("--json", action="store_true", help="print the full record as JSON")
+    ap.add_argument("--line", action="store_true", help="print the cached one-line briefing text; never scans")
+    ap.add_argument("--counts", action="store_true", help="print bounded counts only; never writes the cache")
+    ap.add_argument("--no-cache", action="store_true", help="scan without refreshing the cache")
+    ap.add_argument("--root", help="harness root (default: this script's checkout)")
+    ap.add_argument("--state-dir", help="state directory (default by box)")
+    ap.add_argument("--cache", help="cache file (default <state dir>/desk-last.json)")
+    ap.add_argument("--pin", help="the template commit to compare against (a controller's effective pin)")
+    ap.add_argument("--mode", choices=("owner", "team"), help="force the box kind (default: detected)")
+    args = ap.parse_args(argv)
+    root = resolve_root(args.root)
+    mode = args.mode or (detect_mode(os.path.realpath(root)) if os.path.isdir(root) else "team")
+    state_dir = args.state_dir or default_state_dir(mode)
+    target = cache_path(state_dir, args.cache)
+    if args.line:
+        text = cached_line(target, root)
+        if text:
+            print(text)
+        return 0
+    try:
+        rec = scan(root, mode=args.mode, state_dir=state_dir, pin=args.pin)
+        if not (args.no_cache or args.counts):
+            if args.cache or args.state_dir or is_box_root(rec["root"]):
+                write_cache(rec, target, rec["root"])
+            else:
+                # A worktree or a scratch copy must not replace the box's cache with its own root: the
+                # briefing would then ignore it as another checkout's and go quiet until the next daily run.
+                print("desk: cache not refreshed: %s is not this box's harness root (pass --cache or --state-dir "
+                      "to write one)" % rec["root"], file=sys.stderr)
+    except ScanError as exc:
+        print("desk: scan could not run: %s" % exc, file=sys.stderr)
+        return 1
+    if args.counts:
+        print(json.dumps(counts_view(rec), sort_keys=True))
+    elif args.json:
+        print(json.dumps(rec, indent=2, sort_keys=True))
+    else:
+        sys.stdout.write(format_text(rec))
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in COMMANDS:
+        return COMMANDS[argv[0]](argv[1:])
+    if argv and argv[0] == "scan":
+        argv = argv[1:]
+    try:
+        return cmd_scan(argv)
+    except Exception as exc:  # noqa: BLE001 - a crash is an error exit, never a cache refresh
+        print("desk: scan failed: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+        return 1
+
+
+# ---------------------------------------------------------------------------------------------------
+# the owner review (clean desk piece D): desk review, desk commit-review, desk undo
+#
+# `review` lists at most ten of the owner's rulings for them to keep, narrow or retire; `commit-review`
+# applies their answers in one CheckedWrite transaction; `undo` reverses the latest review commit. An
+# item is named by its file and its exact text, never by a line number alone: the commit refuses when
+# that text is no longer in the file exactly once, so nothing changes that the owner did not see.
+# Nothing is deleted: a retired ruling moves to the archive in C's entry format, and undo puts bytes
+# back from git. This block calls piece C's parsers and CheckedWrite and changes none of them.
+
+REVIEW_MAX_ITEMS = 10
+REVIEW_STATE_NAME = "desk-review-last.json"   # the latest review: id, commit, paths; undo cross-checks it
+REVIEW_DONE_NAME = "desk-review-done.json"    # items the owner answered, so the next review shows new ones
+REVIEW_DONE_KEEP = 2000                       # answered items remembered (oldest dropped first)
+REVIEW_LOG_DEPTH = 500                        # first-parent commits undo searches for the latest review
+REVIEW_TRAILER = "Desk-Review"
+UNDO_TRAILER = "Desk-Review-Undo"
+PATH_TRAILER = "Desk-Review-Path"
+LEGACY_REL = "CONTEXT/working-preferences.md"
+OWNER_RULINGS_REL = "CONTEXT/how-i-work.md"
+OWNER_RULINGS_HEADING = "## standing orders"
+ANSWERS = ("keep", "narrow", "retire")
+ABSOLUTE_RE = re.compile(r"\b(never|always|ever|must)\b", re.I)
+LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\S")
+RULE_LINE_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")      # "* * *" is a horizontal rule, not a list item
+REVIEW_TRAILER_RE = re.compile(r"(Desk-Review(?:-Undo|-Path|-Reverts)?): (\S.*)")
+
+
+def review_source(layout):
+    """(rel, format, reason): where this box's rulings live. 'table' is a rulings table, with or without a
+    Kind column (the owner's box keeps its table under "Standing orders" in how-i-work.md); 'legacy' is the
+    older preferences file, whose list items are the rulings; None when the layout is not recognized."""
+    if layout == "owner":
+        return OWNER_RULINGS_REL, "table", ""
+    if layout == "standing-orders":
+        return ACTIVE_REL, "table", ""
+    if layout in ("working-preferences", "fork"):
+        return LEGACY_REL, "legacy", ""
+    return None, None, "layout not recognized (no standing-orders.md or working-preferences.md)"
+
+
+def owner_table(text):
+    """The rulings table under the owner's "## Standing orders" heading, or None. The lines before the
+    heading are blanked rather than cut, so every line number stays the file's own."""
+    start = end = None
+    for unit in prose_units(text):
+        no, first = unit.lines[0]
+        s = first.strip()
+        if start is None and s.lower() == OWNER_RULINGS_HEADING:
+            start = no - 1
+        elif start is not None and re.match(r"^#{1,2}\s", s):
+            end = no
+            break
+    if start is None:
+        return None
+    lines = text.split("\n")
+    table = parse_rulings_table("\n".join([""] * start + lines[start:]))
+    if table is None or (end is not None and table["first_line"] > end):
+        return None
+    return table
+
+
+def source_table(rel, text):
+    return owner_table(text) if rel == OWNER_RULINGS_REL else parse_rulings_table(text)
+
+
+def legacy_spans(text):
+    """[(first line number, exact content, heading)] for each list item of the older preferences file,
+    outside fenced code and comments. Paragraphs, headings and tables are not items: precision over
+    recall, as in the scan. Skip items with comments or nested blocks the prose scan split off."""
+    lines = text.split("\n")
+    heading, out = "", []
+    for unit in prose_units(text):
+        no, first = unit.lines[0]
+        s = first.strip()
+        if s.startswith("#"):
+            heading = s.lstrip("#").strip()
+            continue
+        if not LIST_ITEM_RE.match(first) or RULE_LINE_RE.match(first):
+            continue
+        nos = [n for n, _ in unit.lines]
+        if nos != list(range(nos[0], nos[-1] + 1)):
+            continue
+        content_lines = [lines[n - 1].rstrip("\r") for n in nos]
+        if any("<!--" in x or "-->" in x for x in content_lines):
+            continue
+        following = nos[-1]
+        while following < len(lines) and not lines[following].strip():
+            following += 1
+        if following < len(lines):
+            marker = first.expandtabs(4)
+            next_line = lines[following].expandtabs(4)
+            if len(next_line) - len(next_line.lstrip()) > len(marker) - len(marker.lstrip()):
+                # Retiring only the parent leaves its children live without the rule that qualifies them.
+                continue
+        out.append((nos[0], "\n".join(content_lines), heading))
+    return out
+
+
+def content_id(rel, content):
+    return hashlib.sha256((rel + "\0" + content).encode("utf-8")).hexdigest()[:16]
+
+
+def content_sha(content):
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def overrides_of(text):
+    """The core files a ruling says it overrides: the scan's own candidate rule (check_rulings)."""
+    if not re.search(r"overrid", text, re.I):
+        return []
+    return [p for p, rx in CORE_MENTION.items() if rx.search(text)]
+
+
+def review_git(root, args):
+    """Read-only git in the checkout: (exit code, stdout bytes, stderr text). Never raises."""
+    env = dict(os.environ)
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"):
+        env.pop(key, None)
+    env.update({"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C", "GIT_PAGER": "cat"})
+    try:
+        proc = subprocess.run(["git", "-C", root] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=GIT_TIMEOUT, env=env)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 128, b"", "git did not run: %s" % exc
+    return proc.returncode, proc.stdout, proc.stderr.decode("utf-8", errors="replace")
+
+
+def propose_correction(root, mode, finding, line_text, tracked):
+    """A provable fix for a missing path: exactly one tracked file in the checkout has the missing file's
+    name, so the reference can point there. {ref, content} (content None when the old reference is not on
+    the line exactly once), or None. A retired model, a missing skill or a name with no single match
+    has no provable correction."""
+    if finding.get("kind") != "missing_path" or tracked is None:
+        return None
+    ref = finding["ref"]
+    name = os.path.basename(ref)
+    matches = {t for t in tracked if os.path.basename(t) == name}
+    if len(matches) != 1:
+        return None
+    found, = matches
+    if not os.path.isfile(os.path.join(root, found)):
+        return None
+    alias = "~/%s/" % os.path.basename(root)
+    if ref.startswith(CHECKED_ROOT_PREFIXES):
+        new = found
+    elif ref.startswith(alias) and ref.startswith(CHECKED_HOME_PREFIXES):
+        new = alias + found
+    elif not ref.startswith(("~", "/")):
+        base = os.path.dirname(os.path.join(root, finding["file"]))
+        new = os.path.relpath(os.path.join(root, found), base)
+    else:
+        return None
+    if new == ref:
+        return None
+    return {"ref": new, "content": line_text.replace(ref, new) if line_text.count(ref) == 1 else None}
+
+
+def review_done(state_dir, root):
+    """{(file, content sha256)} of items the owner already answered for this root."""
+    try:
+        with open(os.path.join(state_dir, REVIEW_DONE_NAME)) as fh:
+            rec = json.load(fh)
+        if os.path.realpath(rec.get("root", "")) != os.path.realpath(root):
+            return set()
+        return {(e["file"], e["content_sha256"]) for e in rec.get("items", [])
+                if isinstance(e, dict) and "file" in e and "content_sha256" in e}
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError, AttributeError, TypeError) as exc:
+        raise Refused("the answered-items record %s cannot be read (%s); move it aside to start over"
+                      % (os.path.join(state_dir, REVIEW_DONE_NAME), clip(exc, 80)))
+
+
+def review_items(root, mode, layout, rec):
+    """(source, items, not_listed): every reviewable item on the box, unranked."""
+    rel, fmt, reason = review_source(layout)
+    source = {"file": rel, "format": fmt, "has_kind_column": None, "reason": reason}
+    items, spans = [], []
+
+    def item(rel_, line, content, typ, **extra):
+        it = {"id": content_id(rel_, content), "file": rel_, "line": line, "content": content,
+              "content_sha256": content_sha(content), "bytes": len(content.encode("utf-8")), "type": typ,
+              "kind": None, "review_by": None, "date": None, "area": None, "text": None, "why": [],
+              "flags": {"setup": False, "overrides": False, "absolute": False, "worth_a_look": False,
+                        "dead_reference": False},
+              "alone": False, "protects": None, "dead_references": [],
+              "answers": ["keep", "narrow", "retire"] if typ != "dead_reference" else ["keep", "narrow"]}
+        it.update(extra)
+        items.append(it)
+        spans.append((rel_, line, line + content.count("\n"), it))
+        return it
+
+    text = None
+    if rel is not None:
+        try:
+            text = read_bytes(os.path.join(root, rel)).decode("utf-8")
+        except FileNotFoundError:
+            source["reason"] = "%s does not exist" % rel
+        except (OSError, UnicodeDecodeError) as exc:
+            source["reason"] = "cannot read %s: %s" % (rel, clip(exc, 80))
+    if text is not None and fmt == "table":
+        table = source_table(rel, text)
+        if table is None:
+            source["reason"] = "no rulings table found in %s" % rel
+        else:
+            source["has_kind_column"] = table["columns"]["kind"] is not None
+            lines = text.split("\n")
+            worth = {(w["line"], w["area"]) for w in rec.get("worth_a_look", []) if w.get("file") == rel}
+            for r in table["rows"]:
+                if is_example_row(table, r):
+                    continue
+                content = lines[r["line"] - 1].rstrip("\r")
+                ruling = row_cell(table, r, "text")
+                it = item(rel, r["line"], content, "ruling", date=row_cell(table, r, "date"),
+                          area=row_cell(table, r, "area"), text=ruling)
+                if table["columns"]["kind"] is not None:
+                    kind, _cell_review = parse_kind(row_cell(table, r, "kind"))
+                    it["kind"] = kind
+                    if kind is None:
+                        it["why"].append("no valid kind")
+                    elif kind == "setup":
+                        review = setup_review(table, r)
+                        it["review_by"] = review.isoformat() if review else None
+                        it["flags"]["setup"] = True
+                        it["why"].append("setup ruling: %s" % (
+                            "no review date" if review is None else
+                            ("past its review date %s" % review.isoformat()) if setup_due(review, today()) else
+                            "lapses after %s unless kept" % review.isoformat()))
+                    elif kind == "guardrail":
+                        # A guardrail is answered alone, and the owner sees what it protects: the
+                        # template asks each guardrail row to say which event or fact, in its own text.
+                        it["alone"] = True
+                        it["protects"] = ruling
+                        it["why"].append("guardrail: answered alone")
+                files = overrides_of(content)
+                if files:
+                    it["flags"]["overrides"] = True
+                    it["why"].append("overrides a default in %s" % ", ".join(files))
+                words = sorted({m.group(1).lower() for m in ABSOLUTE_RE.finditer(ruling)})
+                if words:
+                    it["flags"]["absolute"] = True
+                    it["why"].append("absolute words: %s" % ", ".join(words))
+                if (r["line"], clip(row_cell(table, r, "area"), 80)) in worth:
+                    it["flags"]["worth_a_look"] = True
+                    it["why"].append("worth a look: it predates the template's last change to the file it overrides")
+    elif text is not None and fmt == "legacy":
+        for line, content, heading in legacy_spans(text):
+            it = item(rel, line, content, "legacy_preference", kind="legacy", area=heading or None, text=content)
+            files = overrides_of(content)
+            if files:
+                it["flags"]["overrides"] = True
+                it["why"].append("overrides a default in %s" % ", ".join(files))
+            words = sorted({m.group(1).lower() for m in ABSOLUTE_RE.finditer(content)})
+            if words:
+                it["flags"]["absolute"] = True
+                it["why"].append("absolute words: %s" % ", ".join(words))
+    # dead references: attached to the ruling they sit in, else an item of their own
+    not_listed, tracked = [], None
+    rc, out, _err = review_git(root, ["ls-files", "-z"])
+    if rc == 0:
+        tracked = [t for t in out.decode("utf-8", errors="replace").split("\0") if t]
+    by_line, file_lines = {}, {}
+    for d in rec["findings"].get("dead_references", []):
+        f, line = d.get("file", ""), d.get("line", 0)
+        if not line or f.startswith(("~", "/")):
+            not_listed.append({"file": f, "line": line, "reason": "outside the checkout, so desk cannot commit a fix"})
+            continue
+        if mode == "team" and f in CORE_PATHS:
+            not_listed.append({"file": f, "line": line, "reason": "the template owns this file; a template update fixes it"})
+            continue
+        by_line.setdefault((f, line), []).append(d)
+    for (f, line), found in sorted(by_line.items()):
+        if f not in file_lines:
+            try:
+                file_lines[f] = read_bytes(os.path.join(root, f)).decode("utf-8").split("\n")
+            except (OSError, UnicodeDecodeError) as exc:
+                file_lines[f] = None
+                not_listed.append({"file": f, "line": line, "reason": "cannot read: %s" % clip(exc, 60)})
+        flines = file_lines[f]
+        if flines is None or line > len(flines):
+            continue
+        line_text = flines[line - 1].rstrip("\r")
+        owner = next((s[3] for s in spans if s[0] == f and s[1] <= line <= s[2]), None)
+        refs = [{"kind": d["kind"], "ref": d["ref"],
+                 "correction": propose_correction(root, mode, d, line_text, tracked)} for d in found]
+        if owner is None:
+            owner = item(f, line, line_text, "dead_reference")
+        else:
+            for r in refs:
+                if r["correction"]:
+                    r["correction"]["content"] = None    # a fix to a multi-line item is the owner's narrow
+        owner["dead_references"].extend(refs)
+        owner["flags"]["dead_reference"] = True
+        owner["why"].append("dead reference: %s" % ", ".join("%s %s" % (r["kind"].replace("_", " "), r["ref"])
+                                                               for r in refs))
+    return source, items, not_listed
+
+
+def review_key(it):
+    """Setup first, then overrides of a default, absolute words, the worth-a-look collision, a dead
+    reference, then the largest first; file and line make the order total."""
+    f = it["flags"]
+    return (not f["setup"], not f["overrides"], not f["absolute"], not f["worth_a_look"], not f["dead_reference"],
+            -it["bytes"], it["file"], it["line"], it["content"])
+
+
+def build_review(root, mode, state_dir, pin=None, include_answered=False):
+    rec = scan(root, mode=mode, state_dir=state_dir, pin=pin)
+    root, mode, layout = rec["root"], rec["mode"], rec["layout"]
+    source, items, not_listed = review_items(root, mode, layout, rec)
+    done = set() if include_answered else review_done(state_dir, root)
+    fresh = [it for it in items if (it["file"], it["content_sha256"]) not in done]
+    fresh.sort(key=review_key)
+    shown = fresh[:REVIEW_MAX_ITEMS]
+    for n, it in enumerate(shown, 1):
+        it["rank"] = n
+    return {"schema": 1, "tool": "desk", "command": "review", "root": root, "mode": mode, "layout": layout,
+            "reviewed_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "source": source, "candidates": len(fresh), "shown": len(shown),
+            "already_answered": len(items) - len(fresh), "not_listed": not_listed,
+            "coverage": {"status": rec["coverage"]["status"], "unread_count": rec["coverage"]["unread_count"]},
+            "items": shown}
+
+
+def format_review(rv):
+    out = ["desk review: %s box, layout %s, %s" % (rv["mode"], rv["layout"], rv["root"])]
+    src = rv["source"]
+    out.append("rulings: %s%s" % (src["file"] or "none", " (%s)" % src["reason"] if src["reason"] else ""))
+    out.append("%d of %d items shown%s" % (rv["shown"], rv["candidates"], "; %d answered before and not shown"
+                                           % rv["already_answered"] if rv["already_answered"] else ""))
+    batch = [it for it in rv["items"] if not it["alone"]]
+    alone = [it for it in rv["items"] if it["alone"]]
+    for it in batch:
+        out.append("")
+        out.append("%d. %s line %d  [%s]" % (it["rank"], it["file"], it["line"], it["kind"] or it["type"]))
+        out.append("   " + clip(it["content"], 300))
+        for w in it["why"]:
+            out.append("   why: %s" % w)
+        for d in it["dead_references"]:
+            c = d["correction"]
+            out.append("   proposed correction: %s -> %s" % (d["ref"], c["ref"]) if c else
+                       "   no provable correction for %s" % d["ref"])
+    for it in alone:
+        out.append("")
+        out.append("%d. (answered alone) %s line %d  [guardrail]" % (it["rank"], it["file"], it["line"]))
+        out.append("   " + clip(it["content"], 300))
+        out.append("   protects: %s" % clip(it["protects"] or "", 300))
+    if rv["coverage"]["unread_count"]:
+        out.append("")
+        out.append("note: %s not checked by the scan; run desk for details" % plural(rv["coverage"]["unread_count"], "area"))
+    out.append("")
+    out.append("Answers: keep, narrow (new text) or retire (with a reason); desk commit-review applies them.")
+    return "\n".join(out) + "\n"
+
+
+def cmd_review(argv):
+    ap = argparse.ArgumentParser(prog="desk review", description="List at most ten of the owner's rulings to "
+                                 "keep, narrow or retire. Read-only.")
+    ap.add_argument("--json", action="store_true", help="print the review as JSON")
+    ap.add_argument("--all", action="store_true", help="include items the owner already answered")
+    ap.add_argument("--root", help="harness root (default: this script's checkout)")
+    ap.add_argument("--state-dir", help="state directory (default by box)")
+    ap.add_argument("--pin", help="the template commit to compare against")
+    ap.add_argument("--mode", choices=("owner", "team"), help="force the box kind (default: detected)")
+    args = ap.parse_args(argv)
+    try:
+        root = os.path.realpath(resolve_root(args.root))
+        mode = args.mode or (detect_mode(root) if os.path.isdir(root) else "team")
+        state_dir = args.state_dir or default_state_dir(mode)
+        rv = build_review(root, args.mode, state_dir, pin=args.pin, include_answered=args.all)
+    except (ScanError, Refused) as exc:
+        print("desk review: %s" % exc, file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(rv, indent=2, sort_keys=True))
+    else:
+        sys.stdout.write(format_review(rv))
+    return 0
+
+
+# -- commit-review
+
+class BadRequest(Exception):
+    """The answers are not in the documented shape (exit 2)."""
+
+
+def load_answers(raw):
+    try:
+        req = json.loads(raw)
+    except ValueError as exc:
+        raise BadRequest("the answers are not JSON: %s" % clip(exc, 100))
+    answers = req.get("answers") if isinstance(req, dict) else None
+    if not isinstance(answers, list) or not answers:
+        raise BadRequest('expected {"answers": [...]} with at least one answer')
+    seen = set()
+    for n, a in enumerate(answers, 1):
+        if not isinstance(a, dict):
+            raise BadRequest("answer %d is not an object" % n)
+        for key in ("file", "content", "answer"):
+            if not isinstance(a.get(key), str) or not a[key]:
+                raise BadRequest("answer %d has no %s" % (n, key))
+        if a["answer"] not in ANSWERS:
+            raise BadRequest("answer %d: %r is not keep, narrow or retire" % (n, a["answer"]))
+        if a["answer"] == "narrow" and not (isinstance(a.get("text"), str) and a["text"].strip()):
+            raise BadRequest("answer %d: narrow needs the new text in \"text\"" % n)
+        if a["answer"] == "retire" and not (isinstance(a.get("reason"), str) and a["reason"].strip()):
+            raise BadRequest("answer %d: retire needs the owner's reason in \"reason\"" % n)
+        key = (a["file"], a["content"])
+        if key in seen:
+            raise BadRequest("answer %d repeats an item" % n)
+        seen.add(key)
+    return answers
+
+
+def check_review_path(rel, mode):
+    """A path commit-review may change: a Markdown file inside the checkout, not the archive (only desk
+    writes it), not under .git, and on a team box not a core file (the template owns those)."""
+    norm = os.path.normpath(rel)
+    if (os.path.isabs(rel) or norm != rel or norm.startswith("..") or not rel.endswith(".md")
+            or ".git" in norm.split(os.sep)):
+        raise Refused("%s is not a Markdown file path inside the checkout" % rel)
+    if rel == ARCHIVE_REL:
+        raise Refused("%s is written only by desk; it is not an item" % ARCHIVE_REL)
+    if mode == "team" and rel in CORE_PATHS:
+        raise Refused("%s belongs to the template on this box; a template update changes it" % rel)
+
+
+def locate(lines, content):
+    """Every index where content's lines start in lines (carriage returns ignored)."""
+    want = content.split("\n")
+    k = len(want)
+    bare = [x.rstrip("\r") for x in lines]
+    return [i for i in range(len(bare) - k + 1) if bare[i:i + k] == want]
+
+
+def escape_cell(text):
+    return re.sub(r"(?<!\\)\|", r"\\|", text)
+
+
+def plan_review(answers, texts, root, mode, layout, state_dir, on):
+    """(new texts by path, archive entries, summary, answered). answered is [(file, text after the commit)]
+    for each item not retired, for the answered-items record. Refuses before anything is written."""
+    src_rel, src_fmt, _reason = review_source(layout)
+    edits, answered = {}, []
+    entries, summary = [], {"kept": [], "narrowed": [], "retired": [], "unchanged": []}
+    guardrail_retire = None
+    reference_lines = None
+    for n, a in enumerate(answers, 1):
+        rel, content, answer = a["file"], a["content"], a["answer"]
+        lines = texts[rel].split("\n")
+        at = locate(lines, content)
+        if not at:
+            raise Refused("answer %d: that text is no longer in %s exactly as the review showed it (it changed "
+                          "since); nothing was written. Run desk review again." % (n, rel))
+        if len(at) > 1:
+            raise Refused("answer %d: that text appears %d times in %s, so desk cannot tell which one the owner "
+                          "meant; nothing was written" % (n, len(at), rel))
+        i, k = at[0], content.count("\n") + 1
+        crlf = lines[i].endswith("\r")
+        label = clip(content, 80)
+        typ, table, row = "line", None, None
+        if rel == src_rel and src_fmt == "table" and k == 1:
+            table = source_table(rel, texts[rel])
+            if table is not None:
+                row = next((r for r in table["rows"] if r["line"] == i + 1 and not is_example_row(table, r)), None)
+                if row is not None:
+                    typ = "ruling"
+                    label = "%s, %s" % (row_cell(table, row, "date"), clip(row_cell(table, row, "area"), 60))
+        elif rel == src_rel and src_fmt == "legacy":
+            if any(line == i + 1 and c == content for line, c, _h in legacy_spans(texts[rel])):
+                typ = "legacy"
+        if typ == "line":
+            # An exact match can survive a move into a fence, comment or unrelated section. Only
+            # live rulings and the scan's current standalone reference lines can be answered.
+            if reference_lines is None:
+                rec = scan(root, mode=mode, state_dir=state_dir)
+                _source, items, _not_listed = review_items(root, mode, layout, rec)
+                reference_lines = {(it["file"], it["line"], it["content"]) for it in items
+                                   if it["type"] == "dead_reference"}
+            if (rel, i + 1, content) not in reference_lines:
+                raise Refused(f"answer {n}: that text in {rel} is no longer a review item. Run desk review again.")
+        kind = None
+        if typ == "ruling" and table["columns"]["kind"] is not None:
+            kind = parse_kind(row_cell(table, row, "kind"))[0]
+        new = None                     # None: unchanged; [] removes the span; else the replacement lines
+        if answer == "keep":
+            if kind == "setup":
+                line = replace_cell(lines[i], table["columns"]["kind"], "preference")
+                if line is None:
+                    raise Refused("answer %d: cannot find the Kind cell of %s" % (n, label))
+                new = [line]
+                summary["kept"].append("%s (setup, now a preference)" % label)
+            else:
+                summary["unchanged"].append("%s (kept as it is)" % label)
+        elif answer == "narrow":
+            text = a["text"]
+            if typ == "ruling":
+                if "\n" in text or "\r" in text:
+                    raise Refused("answer %d: a ruling's new text must be one line" % n)
+                if table["columns"]["text"] is None:
+                    raise Refused("answer %d: the table has no ruling text column" % n)
+                line = replace_cell(lines[i], table["columns"]["text"], escape_cell(text.strip()))
+                if line is None or len(split_cells(line.rstrip("\r"))) != len(table["header"]):
+                    raise Refused("answer %d: cannot replace the ruling text of %s cleanly" % (n, label))
+                new = [line]
+            else:
+                new = [x.rstrip("\r") + ("\r" if crlf else "") for x in text.rstrip("\r\n").split("\n")]
+            if [x.rstrip("\r") for x in new] == [x.rstrip("\r") for x in lines[i:i + k]]:
+                new = None
+                summary["unchanged"].append("%s (the narrowed text is the same)" % label)
+            else:
+                summary["narrowed"].append(label)
+        else:  # retire
+            if typ not in ("ruling", "legacy"):
+                raise Refused("answer %d: only a ruling can be retired; %s line %d is not one (narrow it instead)"
+                              % (n, rel, i + 1))
+            if kind == "guardrail":
+                guardrail_retire = label
+            reason = " ".join(a["reason"].split())
+            if typ == "ruling":
+                entry = format_entry(lines[i], on.isoformat(), "retired")
+            else:
+                heading = next((h for line, c, h in legacy_spans(texts[rel]) if line == i + 1), "")
+                row = "| undated | %s | %s |" % (escape_cell("%s: %s" % (os.path.basename(rel), heading or "list item")),
+                                                 escape_cell(" ".join(content.split())))
+                entry = format_entry(row, on.isoformat(), "retired")
+                entry += "- Original lines (%s):\n\n~~~markdown\n%s\n~~~\n" % (rel, "\n".join(lines[i:i + k]))
+            entries.append(entry + "- Owner's reason: %s\n" % reason)
+            new = []
+            summary["retired"].append("%s (reason: %s)" % (label, clip(reason, 120)))
+        if answer != "retire":
+            answered.append((rel, content if new is None else "\n".join(x.rstrip("\r") for x in new)))
+        if new is not None:
+            for j, kk, _new in edits.get(rel, []):
+                if i < j + kk and j < i + k:
+                    raise Refused("answer %d overlaps another answer in %s" % (n, rel))
+            edits.setdefault(rel, []).append((i, k, new))
+    if guardrail_retire and len(answers) > 1:
+        raise Refused("%s is a guardrail; a guardrail is retired only alone, never in a batch. Send its retire "
+                      "as its own request; nothing was written." % guardrail_retire)
+    out = {}
+    for rel, spans in edits.items():
+        lines = texts[rel].split("\n")
+        for i, k, new in sorted(spans, reverse=True):
+            lines[i:i + k] = new
+        out[rel] = "\n".join(lines)
+    return out, entries, summary, answered
+
+
+def read_review_state(state_dir, root):
+    path = os.path.join(state_dir, REVIEW_STATE_NAME)
+    try:
+        with open(path) as fh:
+            state = json.load(fh)
+        if not isinstance(state, dict) or state.get("schema") != 1:
+            raise ValueError("unexpected record format")
+        if state.get("root") != root:
+            raise ValueError("the record belongs to another checkout")
+        return state
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise Refused(f"the review record {path} cannot be read ({clip(exc, 80)})")
+
+
+def prior_review_state(root, head, state):
+    if state is None or state.get("status") != "pending":
+        return state
+    # A kill can leave a pending entry even though the commit reached HEAD. Keep that entry if
+    # it reached history, or keep its predecessor if the attempted commit never happened.
+    what, _sha, tr = latest_review(root, head)
+    if what == "review" and tr.get(REVIEW_TRAILER) == [state.get("id")]:
+        return {key: value for key, value in state.items() if key != "previous"}
+    return state.get("previous")
+
+
+def write_review_state(state_dir, data):
+    path = os.path.join(state_dir, REVIEW_STATE_NAME)
+    try:
+        write_json_atomic(path, data)
+    except OSError as exc:
+        return "the review state %s could not be written: %s" % (path, clip(exc, 80))
+    return None
+
+
+def record_answered(state_dir, root, answered, on):
+    """Add answered items (file, content after the commit) to the done record. A problem string or None."""
+    path = os.path.join(state_dir, REVIEW_DONE_NAME)
+    try:
+        try:
+            with open(path) as fh:
+                rec = json.load(fh)
+            if not isinstance(rec, dict) or os.path.realpath(rec.get("root", "")) != os.path.realpath(root):
+                rec = None
+        except FileNotFoundError:
+            rec = None
+        rec = rec or {"schema": 1, "root": root, "items": []}
+        items = [e for e in rec.get("items", []) if isinstance(e, dict)]
+        items += [{"file": f, "content_sha256": content_sha(c), "on": on.isoformat()} for f, c in answered]
+        rec["items"] = items[-REVIEW_DONE_KEEP:]
+        write_json_atomic(path, rec)
+    except (OSError, ValueError) as exc:
+        return "the answered items could not be recorded in %s: %s" % (path, clip(exc, 80))
+    return None
+
+
+def cmd_commit_review(argv):
+    ap = argparse.ArgumentParser(prog="desk commit-review", description="Apply the owner's answers to a desk "
+                                 "review in one commit of exactly the files they touch.")
+    ap.add_argument("--file", default="-", help="the answers as JSON (default: stdin)")
+    ap.add_argument("--json", action="store_true", help="print the change summary as JSON")
+    ap.add_argument("--root", help="harness root (default: this script's checkout)")
+    ap.add_argument("--state-dir", help="state directory for the journal and the review record (default by box)")
+    ap.add_argument("--mode", choices=("owner", "team"), help="force the box kind (default: detected)")
+    args = ap.parse_args(argv)
+    try:
+        raw = sys.stdin.read() if args.file == "-" else open(args.file, encoding="utf-8").read()
+        answers = load_answers(raw)
+    except (OSError, UnicodeDecodeError, BadRequest) as exc:
+        print("desk commit-review: %s" % exc, file=sys.stderr)
+        return 2
+    on = today()
+    sha, rid, notes = None, None, []
+    try:
+        root, mode, state_dir, layout = rulings_root(args.root, args.state_dir, args.mode)
+        for a in answers:
+            check_review_path(a["file"], mode)
+        with CheckedWrite(root, state_dir, "review") as w:
+            texts = {rel: decode(w.read(rel), rel) for rel in sorted({a["file"] for a in answers})}
+            new_texts, entries, summary, answered = plan_review(answers, texts, root, mode, layout, state_dir, on)
+            changes = []
+            if entries:
+                raw_archive = w.read(ARCHIVE_REL, must_exist=False)
+                archive = None if raw_archive is None else decode(raw_archive, ARCHIVE_REL)
+                try:
+                    if archive is not None:
+                        parse_archive(archive)
+                except ArchiveError as exc:
+                    raise Refused("%s: %s" % (ARCHIVE_REL, exc))
+                # the archive first: an interruption leaves a retired row in both files, never in neither
+                changes.append((ARCHIVE_REL, append_entries(archive, entries).encode("utf-8")))
+            changes += [(rel, new_texts[rel].encode("utf-8")) for rel in sorted(new_texts)]
+            if changes:
+                rid = hashlib.sha1(("%s\0%s\0%s" % (w.head, time.time(), raw)).encode("utf-8")).hexdigest()[:12]
+                paths = [rel for rel, _ in changes]
+                counts = "keep %d, narrow %d, retire %d" % (len(summary["kept"]), len(summary["narrowed"]),
+                                                             len(summary["retired"]))
+                body = ["- kept: %s" % s for s in summary["kept"]] + ["- narrowed: %s" % s for s in summary["narrowed"]]
+                body += ["- retired to %s: %s" % (ARCHIVE_REL, s) for s in summary["retired"]]
+                message = ("chore(rulings): record a desk review (%s)\n\n%s\n\nCommitted by desk commit-review; "
+                           "`desk undo` reverses it while these paths are unchanged.\n\n%s: %s\n%s"
+                           % (counts, "\n".join(body), REVIEW_TRAILER, rid,
+                              "\n".join("%s: %s" % (PATH_TRAILER, p) for p in paths)))
+                state = {"schema": 1, "root": root, "id": rid, "status": "pending", "head": w.head,
+                         "paths": paths, "commit": None,
+                         "sha256": {rel: hashlib.sha256(data).hexdigest() for rel, data in changes}}
+                previous = prior_review_state(root, w.head, read_review_state(state_dir, root))
+                problem = write_review_state(state_dir, {**state, "previous": previous})
+                if problem:
+                    raise Refused(problem)
+                sha = w.commit(changes, message)
+                problem = write_review_state(state_dir, {**state, "status": "committed", "commit": sha,
+                                                         "on": on.isoformat()})
+                if problem:
+                    notes.append(problem + " (undo can still verify the pending review record)")
+            problem = record_answered(state_dir, root, answered, on)
+            if problem:
+                notes.append(problem)
+    except (Refused, WriteFailed, ScanError) as exc:
+        print("desk commit-review: %s" % exc, file=sys.stderr)
+        return 1
+    result = {"commit": sha, "review_id": rid, "kept": summary["kept"], "narrowed": summary["narrowed"],
+              "retired": summary["retired"], "unchanged": summary["unchanged"], "notes": notes}
+    if args.json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print("desk commit-review: %s" % ("committed %s (review %s)" % (sha[:12], rid) if sha else
+                                          "nothing to change; no commit"))
+        for key, label in (("kept", "kept"), ("narrowed", "narrowed"), ("retired", "retired to " + ARCHIVE_REL),
+                           ("unchanged", "unchanged")):
+            for s in result[key]:
+                print("  %s: %s" % (label, s))
+        if sha:
+            print("desk undo reverses this commit while those paths are unchanged.")
+    for note in notes:
+        print("desk commit-review: %s" % note, file=sys.stderr)
+    return 1 if notes else 0
+
+
+# -- undo
+
+def review_trailers(body):
+    """{key: [values]} from the trailer block (the last paragraph) of a commit message."""
+    paras = [p for p in body.strip().split("\n\n") if p.strip()]
+    out = {}
+    if not paras:
+        return out
+    for line in paras[-1].splitlines():
+        m = REVIEW_TRAILER_RE.fullmatch(line.strip())
+        if m:
+            out.setdefault(m.group(1), []).append(m.group(2).strip())
+    return out
+
+
+def latest_review(root, head):
+    """('review'|'undo'|None, commit, trailers): the newest trailer on the given first-parent line."""
+    rc, out, err = review_git(root, ["log", "--first-parent", "-n", str(REVIEW_LOG_DEPTH), "-z",
+                                     "--format=%H%n%B", head])
+    if rc != 0:
+        raise Refused("cannot read the history: %s" % clip(err, 120))
+    for chunk in out.decode("utf-8", errors="replace").split("\0"):
+        sha, _, body = chunk.strip("\n").partition("\n")
+        if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+            continue
+        tr = review_trailers(body)
+        if UNDO_TRAILER in tr:
+            return "undo", sha, tr
+        if REVIEW_TRAILER in tr:
+            return "review", sha, tr
+    return None, None, {}
+
+
+def blob_at(root, rev, rel):
+    """(object id, bytes) of rel at rev, or (None, None) when rev does not have it."""
+    rc, entry, err = review_git(root, ["ls-tree", "--full-tree", "-z", rev, "--", ":(literal)" + rel])
+    if rc != 0:
+        raise Refused(f"cannot read the tree at {rev[:12]}: {clip(err, 80)}")
+    if not entry:
+        return None, None
+    metadata, _, path = entry.partition(b"\t")
+    _mode, kind, oid = metadata.decode().split()
+    if path != os.fsencode(rel) + b"\0" or kind != "blob":
+        raise Refused(f"{rel} at {rev[:12]} is not a single blob")
+    rc, data, err = review_git(root, ["cat-file", "blob", oid])
+    if rc != 0:
+        raise Refused("cannot read %s at %s: %s" % (rel, rev[:12], clip(err, 80)))
+    return oid, data
+
+
+def cmd_undo(argv):
+    ap = argparse.ArgumentParser(prog="desk undo", description="Reverse the latest desk review commit while no "
+                                 "path it wrote has changed since.")
+    ap.add_argument("--root", help="harness root (default: this script's checkout)")
+    ap.add_argument("--state-dir", help="state directory for the journal and the review record (default by box)")
+    ap.add_argument("--mode", choices=("owner", "team"), help="force the box kind (default: detected)")
+    args = ap.parse_args(argv)
+    try:
+        root, mode, state_dir, _layout = rulings_root(args.root, args.state_dir, args.mode)
+        with CheckedWrite(root, state_dir, "undo") as w:
+            what, sha, tr = latest_review(root, w.head)
+            if what is None:
+                print("desk undo: nothing to undo: no desk review commit in the last %d commits" % REVIEW_LOG_DEPTH)
+                return 0
+            if what == "undo":
+                print("desk undo: nothing to undo: review %s was already undone in commit %s"
+                      % (tr[UNDO_TRAILER][0], sha[:12]))
+                return 0
+            ids, paths = tr[REVIEW_TRAILER], tr.get(PATH_TRAILER, [])
+            if len(ids) != 1 or not paths or len(set(paths)) != len(paths):
+                raise Refused(f"review commit {sha[:12]} has invalid review trailers; nothing was undone")
+            rid = ids[0]
+            state = read_review_state(state_dir, root)
+            if state is not None and state.get("id") != rid:
+                state = state.get("previous")
+            if not isinstance(state, dict) or state.get("id") != rid or state.get("paths") != paths:
+                raise Refused(f"commit {sha[:12]} has no matching local review record; nothing was undone")
+            if state.get("commit") and state["commit"] != sha:
+                raise Refused("the review record names commit %s for review %s but the history has %s; nothing "
+                              "was undone" % (str(state["commit"])[:12], rid, sha[:12]))
+            # A pending entry has no commit id after a kill. Bind it to the planned parent, paths
+            # and bytes before treating a commit message as permission to restore files.
+            rc, parents, err = review_git(root, ["rev-list", "-1", "--parents", sha])
+            if rc != 0:
+                raise Refused(f"cannot read the review's parent: {clip(err, 80)}")
+            if parents.decode().split() != [sha, state.get("head")]:
+                raise Refused(f"commit {sha[:12]} does not have the planned review parent; nothing was undone")
+            parent = state["head"]
+            rc, names, err = review_git(root, ["diff-tree", "--no-commit-id", "--no-renames", "--name-only",
+                                              "-r", "-z", parent, sha])
+            if rc != 0:
+                raise Refused(f"cannot read the review's changed paths: {clip(err, 80)}")
+            touched = {os.fsdecode(n) for n in names.split(b"\0") if n}
+            if touched != set(paths):
+                raise Refused(f"commit {sha[:12]} did not change exactly the review's paths; nothing was undone")
+            changes = []
+            for rel in paths:
+                if rel != ARCHIVE_REL:
+                    check_review_path(rel, mode)
+                after_oid, after = blob_at(root, sha, rel)
+                if after_oid is None:
+                    raise Refused("review commit %s removed %s, which a review never does; nothing was undone"
+                                  % (sha[:12], rel))
+                if not state.get("commit") and state.get("sha256", {}).get(rel) != hashlib.sha256(after).hexdigest():
+                    raise Refused(f"commit {sha[:12]} does not have the planned review bytes for {rel}; "
+                                  "nothing was undone")
+                head_oid, _head = blob_at(root, w.head, rel)
+                if head_oid != after_oid:
+                    _rc, by, _e = review_git(root, ["log", "-1", "--format=%h %s", f"{sha}..{w.head}",
+                                                   "--", ":(literal)" + rel])
+                    raise Refused("%s changed since the review (%s); nothing was undone"
+                                  % (rel, clip(by.decode("utf-8", errors="replace").strip() or "not in HEAD", 100)))
+                current = w.read(rel)          # refuses uncommitted or staged owner work on the path
+                if current != after:
+                    raise Refused("%s on disk differs from the review's commit; nothing was undone" % rel)
+                _before_oid, before = blob_at(root, parent, rel)
+                if before is None:
+                    if rel != ARCHIVE_REL:
+                        raise Refused("review commit %s created %s, which only the archive may be; nothing was "
+                                      "undone" % (sha[:12], rel))
+                    # desk deletes nothing: an archive the review created is left with its header only
+                    before = append_entries(None, []).encode("utf-8")
+                changes.append((rel, before))
+            # the archive last: an interruption leaves a restored row in both files, never in neither
+            changes.sort(key=lambda c: c[0] == ARCHIVE_REL)
+            message = ("revert(rulings): undo desk review %s\n\nReverses commit %s, made by desk commit-review, on "
+                       "%s.\n\n%s: %s\nDesk-Review-Reverts: %s"
+                       % (rid, sha[:12], ", ".join(paths), UNDO_TRAILER, rid, sha))
+            new_sha = w.commit(changes, message)
+            problem = write_review_state(state_dir, {**state, "status": "undone", "commit": sha,
+                                                     "undone_by": new_sha})
+    except (Refused, WriteFailed, ScanError) as exc:
+        print("desk undo: %s" % exc, file=sys.stderr)
+        return 1
+    print("desk undo: review %s undone in commit %s (%s)" % (rid, new_sha[:12], ", ".join(paths)))
+    if problem:
+        print("desk undo: %s" % problem, file=sys.stderr)
+        return 1
+    return 0
+
+
+COMMANDS.update({"review": cmd_review, "commit-review": cmd_commit_review, "undo": cmd_undo})
+
+
+if __name__ == "__main__":
+    sys.exit(main())

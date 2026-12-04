@@ -120,7 +120,7 @@ SECRET_HARD = [(n, re.compile(p)) for n, p in (
     ("gitlab-pat", r"glpat-[A-Za-z0-9_-]{20,}"),
     ("private-key-block", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     ("jwt", r"eyJ[A-Za-z0-9_-]{15,}\.eyJ[A-Za-z0-9_-]{10,}"),
-    ("age-secret-key", r"AGE-SECRET-KEY-1[A-Z0-9]{20,}"),
+    ("age-secret-key", r"AGE-SECRET-KEY-(?:PQ-)?1[A-Z0-9]{20,}"),
     ("sshpass-flag-password", r"""sshpass\s+-p\s*["'`]?[^<$"'`\s]\S{5,}"""),
     ("mysql-inline-password", r"mysql[a-z]*\b.*\s-p[^<$\s-]\S{4,}"),
     ("curl-user-password", r"(curl|wget)\b.*\s(-u|--user)[\s=]+[^\s:<$]+:[^\s<$]{3,}"),

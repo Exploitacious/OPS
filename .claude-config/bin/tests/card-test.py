@@ -336,6 +336,16 @@ class CardTest(unittest.TestCase):
             self.assertIn("secret shape", p.stderr)
         self.assertEqual(self.snapshot(), before)
 
+    def test_an_age_post_quantum_identity_is_refused_with_exit_6(self):
+        # age 1.4's age-keygen makes AGE-SECRET-KEY-PQ-1... identities by default; the classical shape alone misses them.
+        self.init()
+        before = self.snapshot()
+        for secret in ("AGE-SECRET-KEY-PQ-" + "1ABCDEFGHIJKLMNOPQRSTUVWX", "AGE-SECRET-KEY-" + "1ABCDEFGHIJKLMNOPQRSTUVWX"):
+            p = self.run_card("add", "use " + secret)
+            self.assertEqual(p.returncode, 6, (secret[:18], p.stderr))
+            self.assertIn("secret shape", p.stderr)
+        self.assertEqual(self.snapshot(), before)
+
     def test_a_pointer_to_a_secret_is_not_refused(self):
         self.init()
         self.ok("how", "add", "password: see the vault entry for the jump box")

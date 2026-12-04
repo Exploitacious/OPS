@@ -1,0 +1,40 @@
+[Unit]
+Description=OPS memory settle: archive what the SessionStart digest cannot describe (memory-index --settle)
+# Opt-in by presence: deploy.sh keeps an installed copy current and never installs the
+# first one. A box runs the settle only after its named rollout installs this unit, the
+# timer and the local-mode drop-in (memory-settle.service.d/local-mode.conf), writes
+# ~/.config/ops/memory-settle.env and enables the timer (.claude-config/bin/README.md,
+# "Team box install (local mode)"). Two switches, both in that env file:
+#   MEMORY_SETTLE_OWNER=1   this box settles its pools. The ExecCondition below skips the
+#                           run (the unit does not fail) on any box where this is not 1.
+#   MEMORY_SETTLE=0         turn the mover off while the timer stays installed; the run
+#                           then records the result "disabled" and exits 0.
+# The template runs the settle in local mode only (MEMORY_SETTLE_MODE=local and
+# MEMORY_SETTLE_ROOT in the env file); memory-index refuses any other configuration.
+
+[Service]
+Type=oneshot
+# systemd user units start with a minimal PATH; git and python3 live in /usr/bin.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# The leading "-" keeps a box with no env file from failing the unit; the condition
+# below then skips it. systemd gives EnvironmentFile the last assignment of a name.
+EnvironmentFile=-%h/.config/ops/memory-settle.env
+# Exit 1 to 254 from an ExecCondition skips the unit without marking it failed. The
+# test reads the variable systemd loaded from the file, so quoting and a repeated line
+# resolve exactly as they do for the service itself ("$$" is systemd's escape for "$").
+# The local-mode drop-in replaces this condition with a stricter one.
+ExecCondition=/bin/sh -c '[ "$$MEMORY_SETTLE_OWNER" = 1 ]'
+# No wrapper and no SuccessExitStatus: the unit's result is the mover's own exit status
+# (0 for ok, noop and disabled, non-zero for failed), so a failed run marks the unit
+# failed and `systemctl --user status memory-settle.service` shows it. The drop-in
+# replaces this with the configured root's memory-index.
+ExecStart=%h/OPS/.claude-config/bin/memory-index --settle
+# Background work: never compete with live agent threads.
+Nice=10
+CPUSchedulingPolicy=batch
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+# A oneshot unit ignores RuntimeMaxSec (systemd-analyze verify says so), so the bound
+# on a hung run is TimeoutStartSec. A run is a few local git commands, so half an hour
+# is headroom, not a target.
+TimeoutStartSec=30min

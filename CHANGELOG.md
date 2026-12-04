@@ -4,6 +4,44 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2026-12-04: the desk check, rulings that lapse, and the nightly memory settle
+
+- **`desk` checks the AI context a session loads and shows one line in the briefing.** It
+  reports only what it can prove: a core file that equals an older template version, a dead
+  reference in an always-loaded file (a retired model id, a missing repo path or skill), a ruling
+  row with no valid kind or a setup row past its review date. What it could not read is listed as
+  unread, never as clean. The daily sync runs it once a day and the briefing reads only its cache
+  in `${OPS_STATE_DIR:-~/.local/state/ops}`; a check that stops running goes quiet after 8 days
+  instead of alarming.
+- **Standing orders have a kind, and setup rulings lapse.** `CONTEXT/standing-orders.md` gains a
+  Kind column: `setup` (a posture chosen at first-day setup as temporary, reviewed 14 days later),
+  `preference` (never lapses) and `guardrail` (never lapses, never retired in a batch). The daily
+  sync runs `desk lapse`, which moves a setup row past its review date to
+  `CONTEXT/standing-orders-archive.md` in one commit of those two files and leaves a one-time
+  briefing notice; `desk keep` restores it. A table without the Kind column is left alone. Your
+  existing table is yours: the template sync never rewrites it, so the column arrives only when
+  you or your Operator add it.
+- **"Clean my desk": `desk review`, `desk commit-review` and `desk undo`.** The owner answers
+  keep, narrow or retire for at most ten of their own rulings; desk commits exactly those answers
+  (retired rulings go to the archive, nothing is deleted) and undo puts the bytes back while
+  nothing it touched has changed since. Every desk write commits with git plumbing, refuses a
+  checkout with an executable commit hook rather than bypass it, swaps files in with Linux
+  `renameat2`, and recovers or holds after an interruption.
+- **The nightly memory settle, opt-in per box.** `memory-index --settle` archives, byte for byte
+  into `<pool>/_archive/`, the lowest-ranked entries a pool's own digest cannot describe, and
+  commits the moves in your checkout; it never fetches, adds a remote or pushes, and it never
+  moves a pinned, `user`, recent, unstamped or uncommitted entry. `--find` and the prompt hint
+  also search the archives (and `--find` the `CONTEXT/projects` lessons), and `--restore` brings
+  an entry back. It stays off until a box's named rollout installs its units and env file
+  (`.claude-config/bin/README.md`, "The nightly memory settle"); deploy only keeps installed
+  copies current and defers the systemd reload when T3's reload state is unknown.
+  `MEMORY_SETTLE=0` in the env file pauses the settle for both timer and manual runs.
+  The 60-entry pool warning is gone, and gate check 6b now reads the settle's status
+  (a SKIP where it is not installed).
+- **Smaller fixes.** The secrets scanner and the thread card refuse age post-quantum identities
+  (`AGE-SECRET-KEY-PQ-1...`) as well as classical ones. The armed compactor's dispatch-time
+  recheck gained its unit and client tests, and `t3-api.sh compact --arm-record` is documented.
+
 ## 2026-12-04: do the work before walking someone through it
 
 - **Foreman doctrine "Intake and reporting" says to reach the system first.** Reach the system

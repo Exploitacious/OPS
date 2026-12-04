@@ -419,6 +419,15 @@ assert b["message"]["attachments"]==[]
 assert b["runtimeMode"]=="auto-accept-edits"
 PYCOMPACT
 [ $? -eq 0 ] && pass || faild "native compact must send bare command and return its messageId"
+# V1 compact --arm-record reads the thread afresh just before the POST and holds on any answer it cannot
+# check: this stub's thread read names another thread and carries no messages, so exit 6, no dispatch.
+python3 -c 'import json,sys; json.dump({"thread": "thread-aaaa", "armed_at": "2026-12-02T15:00:00Z"}, open(sys.argv[1], "w"))' "$TMP/arm-v1.json"
+NB="$(wc -l < "$STUB_LOG")"
+OUT="$(run compact thread-aaaa --arm-record "$TMP/arm-v1.json")"; rc=$?
+REQS="$(tail -n +"$((NB + 1))" "$STUB_LOG" | python3 -c 'import json,sys; print(" ".join("%s %s" % (r["method"], r["path"].split("?")[0]) for r in map(json.loads, sys.stdin)))')"
+[ "$rc" -eq 6 ] && printf '%s' "$OUT" | grep -q 'the thread answer does not identify the armed thread' \
+  && printf '%s' "$REQS" | grep -q 'GET /api/orchestration/threads/thread-aaaa' && ! printf '%s' "$REQS" | grep -q 'POST /api/orchestration/dispatch' \
+  && pass || faild "V1 compact with an arm record must read the thread before the POST and send nothing on an uncheckable answer (rc=$rc)" "out=$OUT reqs=$REQS"
 
 # V1 archive is unchanged by the V2 refusal (section 3e): one thread.archive POST.
 OUT="$(run archive thread-aaaa)"; rc=$?
@@ -1648,6 +1657,34 @@ h = hashlib.sha256(b"/compact").hexdigest()[:12]
 assert p["text"] == "/compact" and p["dispatchMode"] == {"type": "queue_after_active"} and "deliveryIntent" not in p
 assert p["commandId"].startswith("t3-api:compact:wt-idle:%s:" % h) and p["messageId"].startswith("t3-api:msg:wt-idle:%s:" % h)' \
   && pass || faild "V2 compact must send exact /compact queued and print its messageId (rc=$rc)" "out=$OUT err=$ERR"
+# compact --arm-record: the armed compactor's last check, on the /bounded read v2_message already made.
+# A clean arm dispatches as before; a run started after the arming, or an active run, exits 9 with the
+# reason on stdout and nothing sent; a record for another thread is a bad answer (6), nothing sent.
+w3_arm() { # <file> <thread> <armed_at>
+  python3 -c 'import json,sys; json.dump({"thread": sys.argv[2], "armed_at": sys.argv[3]}, open(sys.argv[1], "w"))' "$@"
+}
+w3_arm "$TMP/arm-clean.json" wt-idle 2026-10-17T19:00:00Z
+w3_reset; B="$(w3_mark)"; w3 compact wt-idle --arm-record "$TMP/arm-clean.json"; rc=$?
+P="$(ws_payloads "$B")"
+[ "$rc" -eq 0 ] && [ "$(printf '%s\n' "$P" | grep -c .)" = 1 ] \
+  && [ "$OUT" = "$(printf '%s' "$P" | python3 -c 'import json,sys; print(json.load(sys.stdin)["messageId"])')" ] \
+  && pass || faild "V2 compact with a clean arm record must dispatch one /compact and print its messageId (rc=$rc)" "out=$OUT err=$ERR"
+w3_arm "$TMP/arm-late.json" wt-idle 2026-10-17T18:00:00Z
+w3_reset; B="$(w3_mark)"; w3 compact wt-idle --arm-record "$TMP/arm-late.json"; rc=$?
+[ "$rc" -eq 9 ] && printf '%s' "$OUT" | grep -q '^another run started after the arming: ' && [ "$(ws_count "$B")" = 0 ] \
+  && pass || faild "V2 compact must stand down (exit 9, reason on stdout, nothing sent) on a run after the arming, got rc=$rc" "out=$OUT err=$ERR"
+w3_arm "$TMP/arm-running.json" wt-running 2026-10-17T19:00:00Z
+w3_reset; B="$(w3_mark)"; w3 compact wt-running --arm-record "$TMP/arm-running.json"; rc=$?
+[ "$rc" -eq 9 ] && [ "$OUT" = "the thread has an active run" ] && [ "$(ws_count "$B")" = 0 ] \
+  && pass || faild "V2 compact must stand down (exit 9, nothing sent) on an active run, got rc=$rc" "out=$OUT err=$ERR"
+w3_reset; B="$(w3_mark)"; w3 compact wt-running --arm-record "$TMP/arm-clean.json"; rc=$?
+[ "$rc" -eq 6 ] && printf '%s' "$ERR" | grep -q 'the arm record is for another thread' && [ "$(ws_count "$B")" = 0 ] \
+  && pass || faild "V2 compact with another thread's arm record must exit 6, nothing sent, got rc=$rc" "out=$OUT err=$ERR"
+for args in "wt-idle --arm-record" "wt-idle --arm $TMP/arm-clean.json" "wt-idle --arm-record ''" "wt-idle extra"; do
+  w3_reset; B="$(w3_mark)"; eval "w3 compact $args"; rc=$?
+  [ "$rc" -eq 2 ] && printf '%s' "$ERR" | grep -qF 'compact <thread-id> [--arm-record FILE]' && [ "$(ws_count "$B")" = 0 ] \
+    && pass || faild "compact $args must be a usage error (exit 2), nothing sent, got rc=$rc" "err=$ERR"
+done
 # An exact '/compact' through send is allowed; it is the compact verb.
 w3_reset; B="$(w3_mark)"; w3 send wt-idle /compact; rc=$?
 [ "$rc" -eq 0 ] && ws_since "$B" | grep -q '^message.dispatch t3-api:compact:wt-idle:' && pass || faild "send of an exact /compact must go out (rc=$rc)" "$ERR"

@@ -363,6 +363,75 @@ team_ask_line() {
 }
 team_ask_line
 
+# --- desk (quiet-when-clean): what `desk` last proved wrong with the AI context on this box ---
+# `desk` (bin/desk) is a read-only check that daily-sync.sh runs once a day and that caches its
+# result in desk-last.json under the state dir; the cache holds the one line to show. This line
+# only READS that cache and never scans: a scan reads git history and every always-loaded file,
+# and session start must not wait on either (the same rule as team_ask_line's 3 s cap).
+# Quiet when: there is no cache; it is older than 8 days (a stale result is not a current
+# finding, and a check that stopped running must not keep alarming); it was written for another
+# checkout; or the line is empty (nothing provable is wrong and everything was read).
+# Never a clean claim: when part of the box could not be read, the cached line says so itself.
+# Memory findings (duplicate pools) never reach the line: desk keeps them out of it, and this
+# function prints only the cached line.
+# Never silent when broken: a cache that exists but cannot be parsed prints one line naming
+# `desk`, because silence would read as nothing wrong. No jq prints nothing, as the other
+# cache readers here do.
+desk_line() {
+  local f="${OPS_STATE_DIR:-$HOME/.local/state/ops}/desk-last.json" rec schema root epoch line here now
+  [ -f "$f" ] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  if ! rec="$(jq -r '[.schema, .root, .scanned_epoch, .line] | map(tostring) | @tsv' "$f" 2>/dev/null)"; then
+    printf ' Desk:    cache unreadable (%s); run desk\n' "$f"
+    return 0
+  fi
+  IFS=$'\t' read -r schema root epoch line <<< "$rec"
+  [ "$schema" = 1 ] || return 0
+  here="$(cd "$OPS_DIR" 2>/dev/null && pwd -P)" || return 0
+  [ "$root" = "$here" ] || return 0
+  [[ "$epoch" =~ ^[0-9]+$ ]] || return 0
+  now="$(date +%s)"
+  [ "$epoch" -le "$now" ] && [ $(( now - epoch )) -le 691200 ] || return 0
+  line="$(printf '%s' "$line" | tr -d '\000-\010\013-\037\177' | cut -c1-400)"
+  [ -n "$line" ] || return 0
+  printf ' Desk:    %s\n' "$line"
+  return 0
+}
+
+# --- desk lapse notice (shown once): setup rulings `desk lapse` moved to the archive ---
+# `desk lapse` (daily-sync.sh) moves a setup ruling past its review date out of
+# CONTEXT/standing-orders.md (a setup-time ruling lapses unless its owner says keep) and records
+# each move as an event in desk-lapse-notice.json, a receipt kept apart from the scan cache so a
+# later scan cannot erase it. This shows each event once, then appends its id to desk-lapse-shown.
+# desk writes only the receipt and this hook writes only the shown list, so neither can lose the
+# other's update. If the shown list cannot be written, the notice shows again next session: a
+# repeat beats a lapse the owner never heard about. Quiet when there is no receipt or it belongs to
+# another checkout; one line naming the file when it cannot be parsed.
+desk_lapse_notice() {
+  local dir="${OPS_STATE_DIR:-$HOME/.local/state/ops}" f shown here rows id moved n word
+  f="$dir/desk-lapse-notice.json"; shown="$dir/desk-lapse-shown"
+  [ -f "$f" ] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  here="$(cd "$OPS_DIR" 2>/dev/null && pwd -P)" || return 0
+  if ! rows="$(jq -r --arg root "$here" 'if .schema == 1 and .root == $root then (.events // [])[]
+        | [(.id | tostring), (.moved | tostring), ((.rows // []) | length | tostring)] | @tsv else empty end' "$f" 2>/dev/null)"; then
+    printf ' Desk:    lapse notice unreadable (%s); run desk lapse\n' "$f"
+    return 0
+  fi
+  while IFS=$'\t' read -r id moved n; do
+    [[ "$id" =~ ^[A-Za-z0-9._-]+$ ]] || continue
+    [[ "$moved" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || continue
+    [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -gt 0 ] || continue
+    if [ -f "$shown" ] && grep -Fxq -- "$id" "$shown"; then continue; fi
+    word="setup rulings"; [ "$n" -eq 1 ] && word="setup ruling"
+    printf ' Desk:    %s %s lapsed on %s; say keep to restore (CONTEXT/standing-orders-archive.md)\n' "$n" "$word" "$moved"
+    printf '%s\n' "$id" >> "$shown" 2>/dev/null || true
+  done <<< "$rows"
+  return 0
+}
+desk_line
+desk_lapse_notice
+
 # --- memory health (two-tier: soft flush budget, hard platform ceiling) ---
 # Charter § Eviction: routine drainage happens at every closeout, by the thread
 # that closes; a deeper prune is for drift, not maintenance.

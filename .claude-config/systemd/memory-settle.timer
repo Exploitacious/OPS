@@ -1,0 +1,21 @@
+[Unit]
+Description=Nightly OPS memory settle (memory-index --settle)
+
+[Timer]
+# Opt-in by presence: deploy.sh never installs or enables it. The named rollout enables it
+# once, after the env file holds the three local-mode lines and one hand run
+# (memory-index --settle --dry-run, then the service started once) has been read back:
+#   systemctl --user enable --now memory-settle.timer
+# (add --no-reload while `systemctl --user show -p NeedDaemonReload --value
+# t3code.service` says yes, since a plain enable reloads the manager).
+# 03:10 puts the mover ahead of the 03:30 drift gate, whose memory-settle check reads
+# the status file this run writes, and well before the morning daily sync that commits
+# the memory pools.
+OnCalendar=*-*-* 03:10
+AccuracySec=1min
+# Catch up at boot after the box was off; a missed night is a gap in archiving, and the
+# gate's 48-hour freshness bar allows one.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
