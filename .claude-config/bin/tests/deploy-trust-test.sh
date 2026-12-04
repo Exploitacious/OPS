@@ -45,11 +45,11 @@ rm "$TRUST"
 DEPLOY_FAILED=''
 # This executes the actual default-path assignment and error handling, rather
 # than asserting a spelling of an assignment independently of its behavior.
-eval "$(awk '/^jf=/ {p=1} p && /^# --- T3 Code/ {exit} p {print}' "$DEPLOY")"
+eval "$(awk '/^jf=/ {p=1} p && /^# --- (Nightly memory settle|T3 Code)/ {exit} p {print}' "$DEPLOY")"
 [[ -f "$TRUST" && ! -e "$CLAUDE_HOME/.claude.json" ]] || fail 'trust caller wrote to the wrong config file'
 printf 'broken\n' > "$TRUST"
 DEPLOY_FAILED=''
-eval "$(awk '/^jf=/ {p=1} p && /^# --- T3 Code/ {exit} p {print}' "$DEPLOY")" 2>/dev/null
+eval "$(awk '/^jf=/ {p=1} p && /^# --- (Nightly memory settle|T3 Code)/ {exit} p {print}' "$DEPLOY")" 2>/dev/null
 [[ "$DEPLOY_FAILED" == *trust-anchor* ]] || fail 'caller swallowed trust-seeding failure'
 [[ -z "$(find "$HOME" -name '*.trust.*' -print -quit)" ]] || fail 'trust update left a temporary file'
 printf 'PASS: trust merge, idempotency, corrupt-state preservation, permissions, symlinks and default path\n'
