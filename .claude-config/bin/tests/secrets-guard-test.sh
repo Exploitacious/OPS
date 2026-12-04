@@ -174,6 +174,13 @@ printf '%s\n' "$CRED" > "$ODDFILE"
 ERR="$(bash "$SCAN" "$SCANDIR" 2>&1)"; RC=$?
 [ "$RC" = 1 ] && grep -q 'github-token' <<< "$ERR" \
   && ok "scanner: newline in a file name still reaches the credential scan" || bad "newline file was skipped" "rc=$RC $ERR"
+# age 1.4's age-keygen makes post-quantum identities (AGE-SECRET-KEY-PQ-1...) by default; the
+# classical shape alone missed them. Built from parts so this file holds no matchable key.
+for AGEKEY in "AGE-SECRET-KEY-PQ-""1ABCDEFGHIJKLMNOPQRST" "AGE-SECRET-KEY-""1ABCDEFGHIJKLMNOPQRST"; do
+  ERR="$(printf '%s\n' "$AGEKEY" | bash "$SCAN" --stdin agekey 2>&1)"; RC=$?
+  [ "$RC" = 1 ] && grep -q 'age-secret-key' <<< "$ERR" \
+    && ok "scanner: an age identity (${AGEKEY:0:18}) is a hard hit" || bad "age identity passed" "rc=$RC $ERR"
+done
 printf '%s\n' "$CRED" > "$SCANDIR/clean.md"
 ERR="$(PATH="$BADFIND:$PATH" bash "$SCAN" "$SCANDIR" 2>&1)"; RC=$?
 [ "$RC" = 1 ] && grep -q 'github-token' <<< "$ERR" && grep -q 'directory walk failed' <<< "$ERR" \
