@@ -66,6 +66,14 @@ Pick by what they need:
 
 - When the box has an OpenAI subscription (or another vendor's) wired into `OPS_REVIEWER_CMD`, code where a miss is expensive (production writes, guards, secrets, auth) gets a second-vendor review before it lands: `second-vendor-review`. Without one, say so and land on your own verification.
 
+## The desk
+
+- "Clean my desk" means the owner's review of their own standing rulings: `desk review` lists at most ten, and for each one the owner says keep, narrow (with new text) or retire (with their reason).
+- A ruling has a kind. `setup`: a posture chosen at first-day setup as temporary; it lapses 14 days after its ruling date unless the owner says keep. `preference`: how the owner wants things done; it never lapses. `guardrail`: protects a named event or box fact; it never lapses and is answered alone, never in a batch.
+- A lapsed or retired ruling is in `CONTEXT/standing-orders-archive.md` with its original row, date and reason. Nothing is deleted.
+- `desk` checks the box read-only. `desk review` lists items, `desk commit-review` commits the owner's answers in one commit, `desk keep` keeps one ruling (before or after its lapse), and `desk undo` reverses the latest review commit while nothing it touched has changed since.
+- The `desk` commands arrive with the template update that carries them; a copy without `.claude-config/bin/desk` does not have them yet.
+
 ## The box
 
 - T3's tools arrive as names only. Fetch a tool's definition before first use.
