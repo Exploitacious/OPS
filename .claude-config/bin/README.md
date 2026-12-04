@@ -664,6 +664,359 @@ which cwds get a pool), `tests/memory-host-key-rule-test.sh` and
 `tests/memory-hint-test.sh`; `tests/memory-digest-test.sh` also drives
 `hooks/memory-digest.sh`.
 
+## `desk`: a read-only check of the AI context on a box
+
+`desk` reports only what it can prove is wrong with the instructions a session
+loads at start, and its one-line result shows in the session briefing. A false
+alarm or a false "clean" costs every teammate's trust in it, so each finding
+needs exact evidence and anything it could not read is listed as `unread`,
+never counted as clean. One Python file with no imports from the repo; it runs
+unchanged on a box made from this template (root `~/OPS`, state dir
+`${OPS_STATE_DIR:-~/.local/state/ops}`) and on the tree the template comes from,
+which it tells apart by that tree's port marker.
+
+```bash
+desk                 # scan, readable text, refresh the cache
+desk --json          # scan, the full record, refresh the cache
+desk --counts        # scan, bounded integer counts and a coverage word only; never writes the cache
+desk --line          # the cached briefing text; never scans; nothing when there is nothing to show
+desk --root PATH --state-dir PATH --cache FILE --pin SHA --mode owner|team --no-cache
+```
+
+What it proves, and what it will not say:
+
+- `stale_core`: `CONTEXT/core.md`, `foreman.md` or `how-i-work.md` differs from
+  the pinned template version and its bytes equal an older template version, or
+  one older version with one later template commit's patch replayed on it (the
+  2026-12-02 shape: a template change copied in by hand onto a box that was
+  behind). Nothing the owner wrote is in such a file. A difference with no exact
+  match is `unresolved_core`, an owner edit is possible, and it never reaches
+  the briefing. Not applicable on the owner's box (the tree the template comes
+  from, marked by `.claude-config/ops-port-ref`).
+- `dead_references` in the always-loaded files (the global `CLAUDE.md`, the
+  repo `CLAUDE.md` and `AGENTS.md`, `core.md`, `foreman.md`, the rulings file or
+  the older preferences files, every `.md` under `~/.claude/rules/` (how a team
+  box loads its core), and every real `@import`): a rules link whose target is
+  gone (`broken_link`), an exact retired model
+  id from `CONTEXT/model-roles.md` (a built-in copy when the box has none), a
+  required literal repo path that does not exist, a required skill that is not
+  installed. Examples, fenced code, optional paths ("if it exists", "when the
+  Operator keeps one"), placeholders, bans and history are skipped and counted
+  under `indeterminate_skipped`. Precision over recall.
+- `rulings`: rows of `CONTEXT/standing-orders.md` with a Kind column: no valid
+  kind, or a `setup` row past its `review by` date (still in the table, so
+  `desk lapse` did not move it). A table with no Kind column yet is
+  `unmigrated` and is not judged. `counts.rulings_lapsed_recent` (record and
+  `--counts`) is the setup rulings the archive says lapsed in the last 7 days,
+  seen or restored or not; not a defect, but `--counts` reports it.
+- `duplicate_pools`: two memory pool directories with byte-identical entries.
+  Local only; memory never reaches the briefing line or `--counts`.
+- `worth_a_look`: a ruling that says it overrides a core default and predates
+  the template's last change to that file. A separate list, never a defect.
+- `size`: bytes per always-loaded file and the total. A measurement; the
+  reporting threshold is not set until the first fleet measurements exist.
+- Roster: `not checked`. Person findings belong to the shared-documents sweep.
+
+Read-only, and why it is safe on a teammate's box. It reads template history
+only from objects already in the checkout; it never fetches, never adds a
+remote and never takes an object by URL (an absent pin object is `unread`). The
+replay proof runs in a throwaway directory with an empty git config. The only
+file it writes is `desk-last.json` in the state dir (atomic rename), and it
+refuses a cache path inside the checkout. Exit 0: the scan finished (read
+`coverage.unread`); 1: the scan could not run and the previous cache is left as
+it was; 2: usage. The template pin is `last_synced` in
+`.claude-config/ops-upstream-ref`; `--pin` or `DESK_PIN` supplies a
+controller's effective pin.
+
+Surfaces. `daily-sync.sh` runs `desk` once a day (stage 4b, non-fatal, one line
+in `sync.log`). `hooks/session-briefing.sh` `desk_line` reads the cache and
+never scans: nothing when the cache is absent, older than 8 days, written for
+another checkout or empty; one line naming the file when the cache cannot be
+parsed. The owner review adds `review`, `commit-review` and `undo`
+to the same file through `COMMANDS`, `parse_rulings_table()` and `CheckedWrite`.
+
+### Kinds, and setup rulings that lapse (`desk lapse`, `desk keep`)
+
+The rule (2026-12-04): a ruling written during first-day setup as a
+temporary measure lapses 14 days later unless its owner says keep (two such
+rows once made a teammate's sessions stop before every step for two weeks).
+A migrated `standing-orders.md` table has a fourth column, `Kind`:
+
+- `setup, review by YYYY-MM-DD`: a posture chosen at setup as temporary; the
+  review date is 14 days after the ruling date, in the Kind cell (the older
+  form, a `review by` date anywhere in the row, is read too).
+- `preference`: how the owner wants things done. Never lapses.
+- `guardrail`: prevents a named event or keeps a box fact (no git remote,
+  never sign out); the row says which. Never lapses.
+
+```bash
+desk lapse                       # move setup rows past their review date; one commit; a one-time notice
+desk keep 2026-11-20 Autonomy    # keep that ruling: setup becomes preference, or a lapsed one comes back
+desk lapse|keep --root PATH --state-dir PATH --mode owner|team
+```
+
+- **The date rule.** The box's local date. A setup row is in force through
+  its review date and lapses on the first run after it (the scan's
+  `setup_overdue` uses the same function, `setup_due`).
+- **Identity.** A ruling is its date cell plus its area cell (spacing and case
+  ignored). `keep` refuses when two rows, or a row and an unrestored lapsed
+  entry, share it; `lapse` refuses the whole run rather than archive two rows
+  keep could not tell apart.
+- **The archive**, `CONTEXT/standing-orders-archive.md`, is never loaded. Each
+  entry is a `### date | area` section with `- Reason: lapsed`, `- Moved:
+  YYYY-MM-DD` and the original row byte for byte in a `~~~text` fence; a restore
+  adds `- Restored: YYYY-MM-DD, by desk keep` and keeps the entry. A new
+  archive starts with a short header; an existing one only grows at its end.
+- **`keep`** before a lapse rewrites only the Kind cell to `preference` (the
+  review date goes with it; the text is unchanged). After a lapse it puts the
+  archived row back at the end of the table with its Kind cell `preference`.
+  Twice is a no-op.
+- **The notice.** A successful lapse adds an event to `desk-lapse-notice.json`
+  in the state dir (`{schema, root, events: [{id, moved, commit, rows: [{date,
+  area}]}]}`; events older than 30 days are dropped). It is separate from
+  `desk-last.json`, so no scan erases it. `session-briefing.sh`
+  `desk_lapse_notice` prints `N setup rulings lapsed on <date>; say keep to
+  restore` once per event and appends the id to `desk-lapse-shown`; only the
+  briefing writes that file. Each lapse run also adds a `recovered-` event for
+  any lapse in the committed archive from the last 7 days that the receipt
+  lacks, such as a run killed after its commit.
+- **Only for migrated tables.** No table, a table with no Kind column, or the
+  owner's own layout is "nothing to do" for lapse (exit 0). Both commands
+  check for interrupted writes even if the table is missing. With nothing
+  due and no journal waiting, lapse runs no checks that could refuse.
+
+The write path (`CheckedWrite`; lapse and keep, and the owner review after them). The
+commit is plumbing, the mechanic of `memory_settle.py` local mode, copied into
+desk because desk is one self-contained file: the commit holds exactly the
+planned bytes, never the live files, and no `git add` or `git commit` runs.
+
+1. Locks, in this order: the flock on the checkout directory (the lock
+   a box sync and the memory settle take; a
+   held lock refuses after 30 s), then, for the write itself, git's own
+   `index.lock` with desk's nonce in it (a session's git is waited for up to
+   10 s). The settle takes its settle lock, then the same flock, then
+   `index.lock`; the sync takes the flock, then git. All three take the flock
+   before `index.lock`, so none waits on another in a cycle.
+2. Refuse a detached or unborn HEAD, or a merge, rebase, cherry-pick, revert,
+   bisect or sequencer in the git dir. Then finish or undo an interrupted
+   write from `desk-write-journal.json` in the state dir (below).
+3. Each file must be a regular file (not a symlink) in a real directory,
+   tracked (or, for a new archive, absent from disk, index and HEAD), UTF-8,
+   with an empty `git status` for its path, and the table must parse (every
+   row the header's cell count).
+4. Before anything is written, refuse: an executable `pre-commit`,
+   `prepare-commit-msg`, `commit-msg`, `pre-merge-commit` or `post-commit`
+   hook in the effective hooks directory (`core.hooksPath` when set). The
+   plumbing commit runs no commit hook and hooks are never bypassed, so desk
+   does not commit where one exists; the owner disables it or moves the
+   ruling by hand. Also refused: unmerged index entries, a split or sparse
+   index, and a staged, skip-worktree or assume-unchanged entry for a planned
+   path. Then probe Linux `renameat2` (exchange and no-replace) in a scratch
+   directory beside the files: desk's writes need it, and a system without
+   it (not Linux, an old libc, a filesystem that answers EINVAL or ENOSYS) is
+   refused here, before anything is written. ext4 and OpenZFS, the team boxes'
+   filesystems, support it. With nothing due, `desk lapse` reaches none of
+   these checks.
+5. Build the commit: `git hash-object -w --path=<rel> --stdin` of each planned
+   file's bytes (git's filters apply), `git read-tree <HEAD>` into a temporary
+   index, `git update-index -z --index-info` with those blobs, `git
+   write-tree`, `git commit-tree <tree> -p <HEAD> -m <message>`. Journal it
+   (phase `prepared`, with the commit id).
+6. Take `index.lock`; recheck HEAD, Git operations in progress, commit hooks
+   and the planned paths' index entries against the capture; record the index file's
+   identity in journal phase `writing` and sync the journal directory before
+   renaming either file; write each file (the archive first: an interruption
+   leaves the row in both files, never in neither) as below, sync the
+   directory; then `git update-ref -m <subject> <branch> <new> <HEAD>`, which
+   fails if anyone moved the branch meanwhile.
+7. Journal phase `committed`; set the real index entries of the planned paths
+   to the commit's through a synced copy of the index renamed into place.
+   Desk changes only entries that still match its capture, leaving every
+   other entry untouched. After a clean run `git status` is
+   empty for those paths. Phase `complete`, journal removed, `index.lock`
+   released. Stop signals (TERM, INT, HUP) are held across steps 6 and 7.
+8. A failure before the branch moved rolls the renames back newest first (the
+   active file before the archive) and refuses; anything that cannot be put
+   back is named, and the journal stays. If desk cannot read the branch to
+   confirm whether a failed update moved it, the files and journal stay for
+   recovery.
+
+How a file is put in place, so that an editor's save (written to a temp file
+and renamed over the rulings file) is never overwritten, whenever it lands:
+
+1. Desk's bytes go to `.<name>.desk-tmp` beside the file (created exclusively),
+   fsynced. If the file no longer holds what desk read, desk refuses here.
+2. A new file (the first archive): `renameat2(tmp, file, RENAME_NOREPLACE)`;
+   if someone created it meanwhile, desk refuses and their file stays.
+3. An existing file: `renameat2(tmp, file, RENAME_EXCHANGE)`. The temp name now
+   holds what was displaced. If those are the bytes desk read, they are
+   removed and the write goes on.
+4. Otherwise a save landed in the instant before the exchange: desk exchanges
+   back, so the save is at the file again, and refuses once it sees its own
+   bytes come out (the other file is then rolled back). If a second save
+   landed in that instant too, desk exchanges once more so the file holds the
+   newest save, keeps the one before it as `<name>.desk-displaced-<pid>`
+   beside the file, and fails naming both.
+
+Rollback and recovery put files back through the same exchange, and take away
+a new archive by renaming it aside and comparing before deleting. Desk never
+deletes bytes it did not write and has not compared.
+If an exchange succeeds and desk cannot finish the replacement, it keeps the
+temp file, earlier writes, journal and index lock for recovery. Rolling back
+just the earlier archive write could leave the ruling missing from both files.
+
+An owner save after the exchange (once desk's bytes are in place) is never in
+desk's commit and is never overwritten: it stays as an uncommitted edit on top
+of the new HEAD, and desk prints a note naming the file and the commit (the
+run still succeeds).
+
+Recovery, at the start of the next run, under the flock:
+
+- Phase `prepared` or `complete`: nothing in the checkout changed; an
+  `index.lock` holding the journal's nonce is removed, and so is the journal.
+- Desk's commit is on the branch (the tip or in its history): finish its
+  index entries if they still need updating and the index file is the one
+  desk captured. If Git replaced the index, an entry may be the owner's
+  explicit staging even if it matches the old entry. In that case desk
+  leaves the files, index and journal in place for the owner to review.
+- Not on the branch and the branch did not move: each file still holding
+  desk's bytes goes back, newest first, unless a planned path was staged since
+  (then nothing is touched and the run refuses).
+- Not on the branch and the branch moved (an owner commit after they removed
+  the lock): nothing is touched and the run refuses.
+
+In every refusal the journal stays for the owner to resolve. A kill while desk
+holds `index.lock` leaves it in place (with desk's nonce), so the owner's git
+reports "index.lock exists" until the next desk run or until they remove it.
+A kill between an exchange and its comparison leaves the displaced file at
+`.<name>.desk-tmp`: recovery removes it only when it holds the journal's old
+or new bytes for that file, and otherwise keeps it as
+`<name>.desk-displaced-<pid>`. Recovery records the hold before moving that file,
+so later runs still refuse until the owner resolves it. Recovery removes
+`.desk-index.` copies. Each probe cleans up only the directory it created.
+A kill during a probe can leave that scratch directory behind.
+
+Test hooks: `DESK_TODAY` (the date), `DESK_LOCK_WAIT` and `DESK_INDEX_WAIT`
+(seconds) and `DESK_FAULT` (`captured`, `before-swap`, `after-swap`,
+`before-swap-back`, `after-first-write`, `before-commit`, `after-commit`: the
+process ends there as a kill would; `after-commit` is after update-ref and
+before the index update). Nothing but the suites sets them.
+
+`daily-sync.sh` stage 4a runs `desk lapse` before the check (non-fatal; every
+output line goes to `sync.log` as `LAPSE:`).
+
+To turn it off: remove stage 4b (`run_desk`) from `daily-sync.sh` and delete
+`desk-last.json`; the briefing line is silent without a cache. To stop only
+the lapse, remove stage 4a (`run_lapse`); a setup row past its date then shows
+as `setup_overdue`. To undo one lapse, `desk keep` the ruling, or `git revert`
+the recorded lapse commit.
+
+Tests: `tests/desk-test.py` (fixture trees and a fake template repo with
+history; the five shared stale-core proof cases; every finding, a broken rules
+link among them; both older layouts and an unknown one; the cache; read-only;
+no repo imports; the daily-sync stages), `tests/desk-lapse-test.py` (lapse and
+keep against throwaway git boxes, with an outside sentinel: the date boundary,
+first-use and existing archive, exactly the two planned files committed with
+unrelated staged, dirty and untracked work intact and the planned paths clean
+afterwards, every commit hook refused, an owner save, stage, commit or
+`commit -a` at each point of the write, an editor's save between desk's last
+read and its rename, during a rollback and twice in one instant, a first
+archive someone else created, no renameat2, every refusal, interrupted points
+with recovery, a failed rollback, keep before and after and twice, the receipt and
+the counts) and `tests/session-briefing-desk-test.sh`
+(the briefing line and the one-time notice). All three carry the sandbox guard
+(`desk` is in `verify-ops.sh` `OPS_DESTRUCTIVE_TOOLS`) and run in `sandbox-run`;
+CI runs every suite by glob.
+
+### The owner review (`desk review`, `desk commit-review`, `desk undo`)
+
+"Clean my desk": the owner answers keep, narrow or retire for a short list of
+their own rulings, and desk commits exactly those answers. Nothing is deleted: a retired ruling moves to the archive, and undo
+puts the bytes back.
+
+```bash
+desk review [--json] [--all]               # at most ten items; read-only; --all shows answered ones too
+desk commit-review [--file F] [--json]     # the answers as JSON (stdin by default); one commit
+desk undo                                  # reverse the latest review commit
+desk review|commit-review|undo --root PATH --state-dir PATH --mode owner|team
+```
+
+- **Where the rulings are.** A team box: the table in
+  `CONTEXT/standing-orders.md` (with or without the Kind column). The owner's
+  box: the table under `## Standing orders` in `CONTEXT/how-i-work.md`. The
+  older layout (`CONTEXT/working-preferences.md`, no table, the way the scan
+  reads it): list items outside fenced code and comments are reviewable.
+  Parent items whose nested blocks would be left behind are skipped.
+- **The list.** Ranked: `setup` rulings first, then rulings that say they
+  override a core default (the scan's candidate rule), absolute words (never,
+  always, ever, must), the scan's worth-a-look collision, a dead reference,
+  then the largest first; file, line and text make the order total. At most
+  ten. Items the owner already answered (`desk-review-done.json` in the state
+  dir, by file and text) are not shown again; `--all` shows them.
+- **An item** is its file and exact text, with a content hash:
+  `{rank, id, file, line, content, content_sha256, bytes, type, kind,
+  review_by, date, area, text, why[], flags{setup, overrides, absolute,
+  worth_a_look, dead_reference}, alone, protects, dead_references[{kind, ref,
+  correction}], answers[]}`. `type` is `ruling`, `legacy_preference` or
+  `dead_reference`. A guardrail has `alone: true` and `protects`, the row's own
+  text (the template asks each guardrail row to name its event); the text view
+  prints it apart from the batch. A dead reference in the rulings file is
+  attached to that ruling; one elsewhere in the checkout is an item of its own
+  (keep or narrow only). Dead references outside the checkout, or in a core
+  file the template owns on a team box, are listed under `not_listed`.
+- **A correction** is proposed only when it is provable: a missing path whose
+  file name matches exactly one tracked file in the checkout gives
+  `{ref, content}` (the line with the reference replaced, when the old one is
+  on it once). Otherwise `correction` is null.
+- **The answers** (`commit-review` input): `{"answers": [{"file", "content",
+  "answer": "keep"}, {..., "answer": "narrow", "text": "new text"},
+  {..., "answer": "retire", "reason": "the owner's reason"}]}`. `file` and
+  `content` are copied from the item. Keep on a `setup` ruling makes it a
+  preference (as `desk keep` does); keep on anything else changes nothing.
+  Narrow on a table ruling replaces only its text cell (one line; a `|` is
+  escaped), keeping its date, area and kind; on any other item it replaces
+  the item's whole text. Retire moves a ruling to
+  `CONTEXT/standing-orders-archive.md` in the lapse's entry format with reason
+  `retired`, the original row (so its date) and a `- Owner's reason:` line; a
+  legacy item's entry holds a one-line row and then its exact lines in a
+  `~~~markdown` fence.
+- **Refusals.** The item's text must appear exactly once in its file and still
+  identify a live ruling or a reported dead-reference line. Guardrail
+  retirements go in their own requests. Desk can retire rulings and edit
+  Markdown files inside the checkout. It reserves the archive for its own
+  writes and leaves template-owned core files to the team updater.
+  `CheckedWrite` refuses dirty or staged files, an operation in progress or a
+  held lock. A malformed request exits 2.
+- **The commit.** One `CheckedWrite` transaction (the archive first), message
+  `chore(rulings): record a desk review (keep N, narrow N, retire N)` with the
+  trailers `Desk-Review: <id>` and one `Desk-Review-Path:` per path. The
+  record `desk-review-last.json` keeps the planned parent, paths and content
+  hashes while a review is pending, plus the prior record in case the new
+  commit fails. It records the new commit once it lands. The command ends with
+  the change summary (kept, narrowed, retired, unchanged, the commit).
+- **Undo** finds the newest commit on HEAD's first-parent line (last 500) with
+  a `Desk-Review` or `Desk-Review-Undo` trailer. An undo there, or none, is
+  "nothing to undo" (exit 0, nothing written). For a review it refuses when a
+  named path's HEAD bytes differ from the review's commit (it names the path
+  and the commit that changed it), when the path has uncommitted or staged
+  work, or when the commit cannot be verified against the local review record.
+  A pending review is verified against its planned parent, paths and content
+  hashes. Keep the local record to undo a review. Undo writes each path's
+  pre-review bytes through `CheckedWrite` (the archive last)
+  and commits with `Desk-Review-Undo: <id>`. An archive the review created is
+  left holding its header only, because desk deletes no file.
+
+To turn it off: nothing runs it on a schedule; it runs only when an agent or
+the owner calls it. Delete `desk-review-done.json` to see answered items again.
+
+Tests: `tests/desk-review-test.py` (throwaway git boxes with an outside
+sentinel, under `sandbox-run`): ten ranked items over thirteen, the guardrail
+shown alone, the older and the owner's layouts, dead references with and
+without a correction, keep, narrow and retire committing only their paths with
+unrelated staged, dirty and untracked work intact, the stale and guardrail
+refusals, undo restoring bytes, refusing over later edits and running twice.
+CI runs it by glob, in `sandbox-run`.
+
 ## `memory-hint.sh`, `report-lint.sh`, `askuser-cancel.sh`, `model-fallback-watch.sh`, `foreman-context.sh`: prompt, stop and boot hooks
 
 Five fail-open hooks (exit 0 always, nothing printed when there is nothing to

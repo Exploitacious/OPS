@@ -960,11 +960,15 @@ check_identity_exclusion() {
 #                     commits them in the owner's checkout (memory-index --settle,
 #                     --restore)
 #   memory-backfill-modified  rewrites memory entries in place (--apply)
+#   desk              `desk lapse` and `desk keep` move rows between the owner's rulings
+#                     file and its archive, swap both in and commit them, and a recovery
+#                     run removes a new archive it made; `desk commit-review` and
+#                     `desk undo` rewrite and commit the owner's rulings the same way
 # Not listed, by the same rule: session-briefing.sh (reads only),
 # daily-sync.sh (commits and pulls its own checkout; its gc stage is branch-gc,
 # reached only through a stub in the suites that cover it), and tools that
 # replace only their own output or state file.
-OPS_DESTRUCTIVE_TOOLS=(branch-gc pre-compact.sh memory-init deploy.sh session-end grabit memory_settle.py memory-backfill-modified)
+OPS_DESTRUCTIVE_TOOLS=(branch-gc pre-compact.sh memory-init deploy.sh session-end grabit memory_settle.py memory-backfill-modified desk)
 # Suites that must carry the guard although the name check cannot see why. The three
 # T3 suites: t3-api.sh and compact-cycle.sh delete nothing, but they send messages into
 # and settle threads on a real T3 server, and the box that runs a suite usually runs one
@@ -978,7 +982,8 @@ OPS_DESTRUCTIVE_TOOLS=(branch-gc pre-compact.sh memory-init deploy.sh session-en
 # renames batons under its run dir, so it is listed for the same reason as the T3 suites.
 # The two memory settle suites run the real mover (through memory-index, which names
 # memory_settle.py only at run time) and deploy's unit step against throwaway trees, so a
-# refactor that stops naming the tool must not drop their guard.
+# refactor that stops naming the tool must not drop their guard. The three desk suites run the
+# real desk, which rewrites and commits an owner's rulings in fixture repositories, for the same reason.
 OPS_SANDBOX_SUITES=(
   .claude-config/bin/tests/t3-api-test.sh
   .claude-config/bin/tests/t3-api-v2-safety-test.py
@@ -987,6 +992,9 @@ OPS_SANDBOX_SUITES=(
   .claude-config/bin/tests/rest-stop-test.py
   .claude-config/bin/tests/memory-settle-test.py
   .claude-config/bin/tests/memory-settle-timer-test.sh
+  .claude-config/bin/tests/desk-test.py
+  .claude-config/bin/tests/desk-lapse-test.py
+  .claude-config/bin/tests/desk-review-test.py
 )
 check_sandbox_guards() {
   local b="$OPS/.claude-config/bin" f miss="" out rc summary v t py
