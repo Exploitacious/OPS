@@ -132,7 +132,11 @@ choose:
 
   Record anything other than the default as a dated standing order that
   names the posture and why, so a later session neither reverts it nor
-  silently applies the core's default over it.
+  silently applies the core's default over it. Its kind is
+  `setup, review by YYYY-MM-DD`, the date 14 days after today: a cautious
+  posture chosen on the first day is a measure for getting started, and it
+  lapses after that date unless the Operator says keep. Tell them so, and
+  that "keep" (now or after it lapses) makes it a lasting preference.
 
 **Round D: Prioritization frameworks.** The shipped defaults are Theory of
 Constraints, Improvement Kata, and the Phoenix Project lens
@@ -272,7 +276,14 @@ threads; the managed-settings option does.
 
 3. **`CONTEXT/standing-orders.md`**: replace the EXAMPLE row with one dated
    row per ruling from Rounds C through F (the permission choice always gets
-   a row), each with its why.
+   a row), each with its why and its kind (the file's header explains the
+   three). A non-default Round C posture is `setup` with its review date 14
+   days out. The Round D and E choices and the Round F permission choice are
+   `preference`. A box ground rule that keeps an event from happening or a
+   box fact in place (this box has no git remote, never sign out of a
+   service, how software gets installed here) is `guardrail`, and its row
+   names the event or fact. Give each row its own area, so date and area
+   identify it.
 
 4. **`CONTEXT/project-kata.md` § Operator overlays**: the default LICENSE,
    which file plays the spec slot, and the default org or cluster name for
