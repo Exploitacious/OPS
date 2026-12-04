@@ -321,7 +321,7 @@ route_t3() { # $1=mode $2=tokens $3=sid [NAME=VALUE ...]: a T3 session (T3CODE_H
   local tp="$WORK/r-$sid.jsonl"
   mk_boundary "$tp" "$tokens" none
   printf '{"session_id":"%s","transcript_path":"%s","stop_hook_active":false}' "$sid" "$tp" \
-    | env -u TMUX -u T3CODE_THREAD_ID -u CLAUDE_CODE_SESSION_ID -u OPS_DIR T3CODE_HOME=/tmp/t3x "$@" \
+    | env -u TMUX -u T3CODE_THREAD_ID -u CARD_THREAD -u CLAUDE_CODE_SESSION_ID -u OPS_DIR T3CODE_HOME=/tmp/t3x "$@" \
         bash "$DIR/context-watch.sh" "$mode"
 }
 chk_self() { # $1=label $2=output $3=thread id: the self-compact route for that thread, no token bytes
@@ -410,7 +410,7 @@ route_card() { # like route_t3, but CC_THREAD_CARD is unset unless the case sets
   local tp="$WORK/rc-$sid.jsonl"
   mk_boundary "$tp" "$tokens" none
   printf '{"session_id":"%s","transcript_path":"%s","stop_hook_active":false}' "$sid" "$tp" \
-    | env -u TMUX -u T3CODE_THREAD_ID -u CLAUDE_CODE_SESSION_ID -u OPS_DIR -u CC_THREAD_CARD \
+    | env -u TMUX -u T3CODE_THREAD_ID -u CARD_THREAD -u CLAUDE_CODE_SESSION_ID -u OPS_DIR -u CC_THREAD_CARD \
         T3CODE_HOME=/tmp/t3x T3CODE_THREAD_ID="$TID" "$@" bash "$DIR/context-watch.sh" "$mode"
 }
 RS_ROOT="$(cd -P "$DIR/../.." && pwd)"
@@ -436,6 +436,9 @@ chk "card: an unresolved thread still gets the rest-stop route" "$RS_ROUTE" \
   "$(route_card stop 930000 cr8 OPS_T3_TOKEN_FILE="$TOK" T3_STUB_RC=5)"
 chk_self "card: a session without a thread key gets the usable hand-written baton route" \
   "$(route_card stop 930000 cr-no-key OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID" T3CODE_THREAD_ID= CARD_THREAD=)" "$TID"
+# rest-stop keys on $CARD_THREAD, else $T3CODE_THREAD_ID, so either one alone is a thread key.
+chk "card: \$CARD_THREAD alone is a thread key" "$RS_ROUTE" \
+  "$(route_card stop 930000 cr-card-key OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID" T3CODE_THREAD_ID= CARD_THREAD="$TID")"
 # The same tiers as the hand-written route: a stop below 92% is silent, and the notes from
 # 65% up carry the rest-stop route mid-turn.
 chk "card: a stop at 66% is silent (only 92% blocks)" EMPTY \
@@ -468,6 +471,10 @@ with open(sys.argv[2], "rb") as baton, open(sys.argv[1], "w") as arm:
 PYARM
 chk "card: a recovery baton without a worker does not silence the 92% stop even within 120s" '"decision": "block"' \
   "$(route_card stop 930000 cr16 OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID")"
+# A record for another baton (an older arming) proves nothing about this one: the window holds.
+printf 'NEWER BATON\n' > "$BATON"
+chk "card: a dispatch marker for another baton keeps the startup window" EMPTY \
+  "$(route_card stop 930000 cr16b OPS_T3_TOKEN_FILE="$TOK" T3_STUB_TID="$TID")"
 rm -f "$ARM"
 rm -f "$BATON" "$DRAFT"
 
@@ -521,11 +528,11 @@ rm -f "$BATON"
 # 5 min old baton, which does read the lock) is held by the FIFO, so the probe can see a read.
 lk_owner; rm -f "$LKD/owner"; mkfifo "$LKD/owner"
 : > "$T3_STUB_LOG"
-out="$(timeout 5 bash -c 'printf "%s" "$1" | env -u TMUX -u T3CODE_THREAD_ID -u CLAUDE_CODE_SESSION_ID -u OPS_DIR -u CC_THREAD_CARD T3CODE_HOME=/tmp/t3x OPS_T3_TOKEN_FILE='"$TOK"' T3_STUB_TID='"$TID"' bash "$2" posttool' _ \
+out="$(timeout 5 bash -c 'printf "%s" "$1" | env -u TMUX -u T3CODE_THREAD_ID -u CARD_THREAD -u CLAUDE_CODE_SESSION_ID -u OPS_DIR -u CC_THREAD_CARD T3CODE_HOME=/tmp/t3x OPS_T3_TOKEN_FILE='"$TOK"' T3_STUB_TID='"$TID"' bash "$2" posttool' _ \
   "$(tp="$WORK/lkfifo.jsonl"; mk_transcript "$tp" 500000; printf '{"session_id":"lkf1","transcript_path":"%s"}' "$tp")" "$DIR/context-watch.sh")"; rc=$?
 [ "$rc" -eq 0 ] && [ -z "$out" ] && [ ! -s "$T3_STUB_LOG" ]; yes_no "live lock: the no-baton path opens no lock file and runs no lookup (rc $rc)" $?
 baton_aged '5 minutes ago'
-timeout 5 bash -c 'printf "%s" "$1" | env -u TMUX -u T3CODE_THREAD_ID -u CLAUDE_CODE_SESSION_ID -u OPS_DIR -u CC_THREAD_CARD T3CODE_HOME=/tmp/t3x OPS_T3_TOKEN_FILE='"$TOK"' T3_STUB_TID='"$TID"' bash "$2" stop' _ \
+timeout 5 bash -c 'printf "%s" "$1" | env -u TMUX -u T3CODE_THREAD_ID -u CARD_THREAD -u CLAUDE_CODE_SESSION_ID -u OPS_DIR -u CC_THREAD_CARD T3CODE_HOME=/tmp/t3x OPS_T3_TOKEN_FILE='"$TOK"' T3_STUB_TID='"$TID"' bash "$2" stop' _ \
   "$(tp="$WORK/lkfifo2.jsonl"; mk_transcript "$tp" 950000; printf '{"session_id":"lkf2","transcript_path":"%s"}' "$tp")" "$DIR/context-watch.sh" >/dev/null; rc=$?
 [ "$rc" -eq 124 ]; yes_no "live lock: control, a 5 min old baton does read the lock (the probe sees a read; rc $rc)" $?
 rm -rf "$LKD" "$BATON"
@@ -682,7 +689,7 @@ run_t3() { # $1=mode $2=tokens $3=sid $4=signal [NAME=VALUE ...]: a T3 session (
   local tp="$WORK/e-$signal-$sid.jsonl"
   mk_boundary "$tp" "$tokens" "$signal"
   printf '{"session_id":"%s","transcript_path":"%s"}' "$sid" "$tp" \
-    | env -u TMUX -u T3CODE_THREAD_ID -u CLAUDE_CODE_SESSION_ID -u OPS_DIR T3CODE_HOME=/tmp/t3x "$@" \
+    | env -u TMUX -u T3CODE_THREAD_ID -u CARD_THREAD -u CLAUDE_CODE_SESSION_ID -u OPS_DIR T3CODE_HOME=/tmp/t3x "$@" \
         bash "$DIR/context-watch.sh" "$mode"
 }
 
