@@ -4,6 +4,13 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2026-12-04: do the work before walking someone through it
+
+- **Core "Intake, then autonomy" says to reach the system first.** Do the work yourself wherever
+  a tool, a browser, a shell or a direct connection reaches the system, and walk a person through
+  only what needs their hands. A session with working tools and network reach spent an evening
+  dictating clicks to its Operator, because nothing said that reaching the system comes first.
+
 ## 2026-12-02: the thread card and the two-step rest stop
 
 - **A main T3 thread now keeps a card that survives every compaction.** A compaction summary
