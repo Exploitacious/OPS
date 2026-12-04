@@ -4,6 +4,14 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2026-12-04: do the work before walking someone through it
+
+- **Foreman doctrine "Intake and reporting" says to reach the system first.** Reach the system
+  yourself (a tool, a browser, a shell, a direct connection) before walking the Operator through
+  it; a walk-through is for what needs their hands. A session with working tools and network
+  reach spent an evening dictating clicks to its Operator, because nothing said that reaching the
+  system comes first. It lives in `foreman.md` because `core.md` sits at its size budget.
+
 ## 2026-12-02: the thread card and the two-step rest stop
 
 - **A main T3 thread now keeps a card that survives every compaction.** A compaction summary

@@ -22,6 +22,10 @@ Read-only checks never wait for the Operator: a read, listing, query or probe
 is always approved; a declined one is an accident, said in one line, and work
 carries on.
 
+Reach the system yourself (a tool, a browser, a shell, a direct connection)
+before walking the Operator through it; a walk-through is for what needs their
+hands.
+
 Close loops now: finish reversible, low-impact work in the session instead of
 long-dated checks, gates, retries or tickets; send multi-day follow-on to the
 project backlog. Detail: `CONTEXT/how-i-work.md` Intake detail.
