@@ -1367,6 +1367,7 @@ def local_write(ctx, planned_head, pairs, subject, body, restore=False):
             release_index_lock(git_paths(top, ["index.lock"])["index.lock"], nonce)
             os.unlink(jp)
             raise
+        failed = False
         try:
             try:
                 # Everything again, under the lock: nothing may have changed since the capture.
@@ -1437,6 +1438,9 @@ def local_write(ctx, planned_head, pairs, subject, body, restore=False):
             except OSError as e:
                 raise LandedError(f"commit {new[:12]} is on {ref}, but completing the journal {jp} failed ({e})",
                                   new) from None
+        except BaseException:
+            failed = True
+            raise
         finally:
             # Recovery needs the nonce until Git's lock has been released.
             try:
@@ -1444,10 +1448,14 @@ def local_write(ctx, planned_head, pairs, subject, body, restore=False):
                 if journal["phase"] in ("prepared", "complete"):
                     os.unlink(jp)
             except OSError as e:
-                if landed:
-                    raise LandedError(f"commit {new[:12]} is on {ref}, but cleanup failed ({e}); "
-                                      f"the next run cleans up from {jp}", new) from None
-                raise
+                cleanup = f"cleanup failed ({e}); the next run cleans up from {jp}"
+                if failed:
+                    # Keep the original failure for status and report the cleanup error separately.
+                    sys.stderr.write(f"memory-index: {cleanup}\n")
+                elif landed:
+                    raise LandedError(f"commit {new[:12]} is on {ref}, but {cleanup}", new) from None
+                else:
+                    raise
     return new
 
 

@@ -20,7 +20,12 @@ prehistory is deliberately not part of it.
   commit and counts its moves.
 - **A padded settle setting is refused.** A quoted `MEMORY_SETTLE_MODE`, `MEMORY_SETTLE_ROOT` or
   `MEMORY_SETTLE` value with a blank at either end, in the env file or exported by hand, is refused
-  instead of read differently from systemd (which keeps the blanks, so the timer would skip).
+  with a message naming the blank instead of being read differently from systemd, which keeps the
+  blanks: the timer skips a padded mode or root without running, and a run that starts with a
+  padded pause fails with that message.
+- **A failure after the commit keeps its first cause.** When a settle run fails after its commit
+  landed and the lock cleanup then fails too, the status keeps the first failure and the commit,
+  and the log reports the cleanup error.
 - **Settle docs.** The team box install now checks that the owner's user manager lingers, says
   that rollout day moves nothing (the backfill counts as a recent change), and asks for ten minutes
   or more when a sync run from another machine carries the update. The units test makes its own
