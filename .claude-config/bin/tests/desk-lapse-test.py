@@ -33,7 +33,9 @@ Covered:
   * keep: before the date (kind becomes preference, review date gone, text unchanged), after the lapse
     (the row back as a preference, the archive entry marked restored), twice (no-op), ambiguous;
   * the notice receipt survives a fresh scan, and the counts (record and --counts) carry
-    rulings_lapsed_recent for 7 days.
+    rulings_lapsed_recent for 7 days;
+  * a restored ruling's receipt row is marked restored, by keep and by the daily run, so the notice
+    never asks to keep what is already back.
 
 Run: .claude-config/bin/sandbox-run --no-net --ro-bind <checkout> -- python3 <this file>
 """
@@ -1325,6 +1327,44 @@ class NoticeAndCounts(Case):
         # a restored ruling still lapsed in the period: the weekly line counts it
         self.assertEqual(b.keep("2026-11-20", "Autonomy", today="2026-12-06")[0], 0)
         self.assertEqual(json.loads(self.scan(b, "2026-12-06", "--counts"))["counts"]["rulings_lapsed_recent"], 1)
+
+    def test_a_restored_ruling_is_marked_so_the_notice_never_asks_to_keep_it(self):
+        """A team box rehearsal follow-up (2026-12-04): the one-time notice said "say keep to restore"
+        for a ruling its owner had already brought back. desk keep marks the receipt row restored, the
+        other row of the same lapse stays unmarked, and the daily lapse run marks a restore the
+        committed archive records that the receipt missed."""
+        two = "| 2026-11-21 | Prompts | Ask before each tool call. | setup, review by 2026-12-04 |"
+        b = self.box(rows=(SETUP_ROW, two, PREF_ROW))
+        self.assertEqual(b.lapse()[0], 0)
+        receipt = b.state / "desk-lapse-notice.json"
+        unmarked = receipt.read_bytes()
+        rows = b.notice()["events"][0]["rows"]
+        self.assertEqual(sorted(r["area"] for r in rows), ["Autonomy", "Prompts"])
+        self.assertFalse(any("restored" in r for r in rows))
+        rc, out, err = b.keep("2026-11-20", "Autonomy", today="2026-12-06")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("back in force", out)
+        rows = {r["area"]: r for r in b.notice()["events"][0]["rows"]}
+        self.assertEqual(rows["Autonomy"].get("restored"), "2026-12-06")
+        self.assertNotIn("restored", rows["Prompts"])
+        # The receipt as it was before the keep (a restore it never heard of): the daily run marks it.
+        receipt.write_bytes(unmarked)
+        rc, _out, err = b.lapse(today="2026-12-07")
+        self.assertEqual(rc, 0, err)
+        rows = {r["area"]: r for r in b.notice()["events"][0]["rows"]}
+        self.assertEqual(rows["Autonomy"].get("restored"), "2026-12-06")
+        self.assertNotIn("restored", rows["Prompts"])
+        marked = receipt.read_bytes()
+        self.assertEqual(b.lapse(today="2026-12-08")[0], 0)
+        self.assertEqual(receipt.read_bytes(), marked, "a run with nothing new rewrites nothing")
+
+    def test_keep_with_no_receipt_creates_none(self):
+        b = self.box()
+        self.assertEqual(b.lapse()[0], 0)
+        (b.state / "desk-lapse-notice.json").unlink()
+        rc, _out, err = b.keep("2026-11-20", "Autonomy", today="2026-12-06")
+        self.assertEqual(rc, 0, err)
+        self.assertIsNone(b.notice())
 
     def test_the_scan_no_longer_calls_a_lapsed_row_overdue(self):
         b = self.box()

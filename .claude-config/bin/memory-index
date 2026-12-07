@@ -1688,7 +1688,8 @@ def settle_env_values(path=None):
     those names appear. Raises ValueError, failing closed, when systemd and
     this reader could read those names differently: an assignment with a
     backslash, a "$" or backtick, a quote that does not wrap the whole value,
-    or any other form than NAME=value, and, once a name appears, any
+    a quoted value with a blank at either end, or any other form than
+    NAME=value, and, once a name appears, any
     line in the file that ends in a backslash (a continuation) or carries an
     unbalanced quote (a value systemd would carry across lines). This is a
     check, not a parser: plain single-line assignments are all it reads."""
@@ -1719,6 +1720,14 @@ def settle_env_values(path=None):
         if not m:
             raise ValueError(f"{path}: {l.strip()[:80]!r} is not a plain NAME=value assignment the settle "
                              "reads the same way systemd does (no backslash, $, backtick or partial quote)")
+        quoted = m.group(2) if m.group(2) is not None else m.group(3)
+        if quoted is not None and quoted != quoted.strip():
+            # The second review, 2026-12-04: systemd keeps the blanks inside quotes, so
+            # MEMORY_SETTLE_MODE=" local " is not local to the drop-in's condition and the timer
+            # skips, while a stripped read would run a hand settle in local mode. Refused, so the
+            # two cannot differ.
+            raise ValueError(f"{path}: {l.strip()[:80]!r} has a blank at the start or end of its quoted "
+                             "value, which systemd keeps; write the value without the blank")
         vals[m.group(1)] = next(g for g in m.groups()[1:] if g is not None)
     return vals
 

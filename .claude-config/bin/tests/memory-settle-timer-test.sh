@@ -112,6 +112,13 @@ fi
 # systemd's own static check of both units (documented behaviour: it warns on a directive that has no
 # effect, such as RuntimeMaxSec on a oneshot, and fails on an unknown or malformed one). %h resolves to
 # the temp HOME, so the stub below stands in for the mover and the check never reads a real checkout.
+# systemd-analyze --user needs a user runtime directory: with XDG_RUNTIME_DIR unset (a bare cron or
+# ssh environment, a team box rehearsal of 2026-12-04) it stops at "Failed to lookup RuntimeDirectory
+# path" before reading a unit, which is no verdict on the units. A private empty one under $T lets the
+# same static check run there; an existing runtime dir is used as it is.
+if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
+  mkdir -m 700 "$T/xdg-runtime" && export XDG_RUNTIME_DIR="$T/xdg-runtime"
+fi
 if command -v systemd-analyze >/dev/null 2>&1; then
   VH="$T/vhome"; mkdir -p "$VH/OPS/.claude-config/bin" "$VH/units"
   printf '#!/bin/sh\nexit 0\n' > "$VH/OPS/.claude-config/bin/memory-index"; chmod +x "$VH/OPS/.claude-config/bin/memory-index"

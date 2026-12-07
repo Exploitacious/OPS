@@ -181,6 +181,32 @@ rmdir "$LSTATE/desk-lapse-shown"
 run "$PAYLOAD" OPS_DIR="$BOX" OPS_STATE_DIR="$LSTATE" T3CODE_THREAD_ID='thread:delegated-task:command%3Amcp%3Aabc%3Adelegate-task%3Ax'
 [ "$(notice_lines)" -eq 0 ] && [ ! -e "$LSTATE/desk-lapse-shown" ] && ok "a lane session neither shows nor uses up the notice" || bad "lane consumed the notice" "$out"
 
+# --- a ruling restored before the notice was shown (a team box rehearsal follow-up, 2026-12-04) -----
+# Only the rows still lapsed are counted; an event whose every row is back prints nothing and is marked
+# shown. End to end: a real lapse, then a real desk keep, then the first briefing.
+jq -n --arg r "$BOXR" '{schema: 1, root: $r, events: [{id: "lapse-part", moved: "2026-12-07", commit: null,
+  rows: [{date: "a", area: "b", restored: "2026-12-07"}, {date: "c", area: "d"}]}]}' > "$LSTATE/desk-lapse-notice.json"
+rm -f "$LSTATE/desk-lapse-shown"
+run "$PAYLOAD" OPS_DIR="$BOX" OPS_STATE_DIR="$LSTATE"
+{ has ' Desk:    1 setup ruling lapsed on 2026-12-07; say keep to restore' && [ "$(notice_lines)" -eq 1 ]; } \
+  && ok "a restored row is not counted in the notice" || bad "a restored row was counted" "$out"
+BOX2="$T/box2"; mkdir -p "$BOX2/CONTEXT"
+BOX2R="$(cd "$BOX2" && pwd -P)"
+printf 'core\n' > "$BOX2/CONTEXT/core.md"
+printf '# Standing orders\n\n| Ruling date | Area | Ruling and why | Kind |\n|---|---|---|---|\n| 2026-11-20 | Autonomy | Pause at each step. | setup, review by 2026-12-04 |\n| 2026-11-01 | Backups | Nightly. | preference |\n' \
+  > "$BOX2/CONTEXT/standing-orders.md"
+gitb2() { env HOME="$T/home" GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1 git -C "$BOX2" "$@"; }
+gitb2 init -q -b main && gitb2 add -A && gitb2 commit -q -m box || bad "the second fixture box could not be committed"
+KSTATE="$T/keep-state"
+deskb2() { env HOME="$T/home" GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1 DESK_TODAY="$1" python3 -I "$DESK" "${@:2}" --root "$BOX2" --state-dir "$KSTATE"; }
+deskb2 2026-12-05 lapse >"$T/lapse2-out" 2>&1 || bad "desk lapse failed on the second box" "$(cat "$T/lapse2-out")"
+deskb2 2026-12-06 keep 2026-11-20 Autonomy >"$T/keep-out" 2>&1 || bad "desk keep failed on the second box" "$(cat "$T/keep-out")"
+run "$PAYLOAD" OPS_DIR="$BOX2R" OPS_STATE_DIR="$KSTATE"
+{ [ "$(notice_lines)" -eq 0 ] && [ "$rc" -eq 0 ] \
+  && grep -Fxq "$(jq -r '.events[0].id' "$KSTATE/desk-lapse-notice.json")" "$KSTATE/desk-lapse-shown" 2>/dev/null; } \
+  && ok "a ruling kept before the first briefing is never offered for keep, and its event is marked shown" \
+  || bad "the notice offered a ruling already kept" "$out :: $(cat "$KSTATE/desk-lapse-notice.json" 2>&1)"
+
 echo
 echo "session-briefing-desk-test: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

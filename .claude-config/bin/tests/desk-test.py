@@ -362,6 +362,28 @@ class DeadReferences(DeskCase):
             self.assertNotIn(quiet, refs)
         self.assertFalse([r for r in refs if "lessons" in r])      # a placeholder is not a path
 
+    def test_a_path_named_as_the_condition_is_not_dead(self):
+        """A team box rehearsal (2026-12-04): on a box not yet bootstrapped, "without
+        `CONTEXT/.bootstrapped`" was reported as a dead reference. A path that is itself the condition
+        ("without X", "when X is absent", "unless X exists") is skipped; a plain reference to a missing
+        file, in the same sentence or after an unrelated "without", is still reported."""
+        core = "\n".join([
+            "# Core",
+            "First launch: without `CONTEXT/.bootstrapped`, this copy has never met its Operator.",
+            "Without a [marker](CONTEXT/.linked-marker), the box is new.",
+            "When `CONTEXT/.absent-marker` is absent, run the setup.",
+            "Unless `CONTEXT/.exists-marker` exists, stop here.",
+            "Without `CONTEXT/.first-marker`, read `CONTEXT/required-too.md` first.",
+            "The setup lives in `CONTEXT/plain-missing.md`.",
+            "Do it without asking; the steps are in `CONTEXT/steps-missing.md`.",
+        ]) + "\n"
+        refs = {r for _k, r in self.refs(self.scan(self.plain_root({"CONTEXT/core.md": core})))}
+        for quiet in ("CONTEXT/.bootstrapped", "CONTEXT/.linked-marker", "CONTEXT/.absent-marker",
+                      "CONTEXT/.exists-marker", "CONTEXT/.first-marker"):
+            self.assertNotIn(quiet, refs)
+        for dead in ("CONTEXT/required-too.md", "CONTEXT/plain-missing.md", "CONTEXT/steps-missing.md"):
+            self.assertIn(dead, refs)
+
     def test_a_ban_is_not_a_use_and_the_allowed_ids_are_not_flagged(self):
         refs = {r for _k, r in self.refs(self.scan(self.root()))}
         self.assertNotIn("claude-opus-5", refs)           # "Banned everywhere: ... not 5.5"

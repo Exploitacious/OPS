@@ -407,22 +407,33 @@ desk_line() {
 # other's update. If the shown list cannot be written, the notice shows again next session: a
 # repeat beats a lapse the owner never heard about. Quiet when there is no receipt or it belongs to
 # another checkout; one line naming the file when it cannot be parsed.
+# A row desk marked `restored` (desk keep brought it back, or the daily lapse run read the restore in the
+# archive) is not counted: the line never says "say keep" for a ruling already back in force (a team box
+# rehearsal follow-up, 2026-12-04). An event whose every row is restored prints nothing and is marked
+# shown, so it cannot surface later.
 desk_lapse_notice() {
-  local dir="${OPS_STATE_DIR:-$HOME/.local/state/ops}" f shown here rows id moved n word
+  local dir="${OPS_STATE_DIR:-$HOME/.local/state/ops}" f shown here rows id moved total n word
   f="$dir/desk-lapse-notice.json"; shown="$dir/desk-lapse-shown"
   [ -f "$f" ] || return 0
   command -v jq >/dev/null 2>&1 || return 0
   here="$(cd "$OPS_DIR" 2>/dev/null && pwd -P)" || return 0
   if ! rows="$(jq -r --arg root "$here" 'if .schema == 1 and .root == $root then (.events // [])[]
-        | [(.id | tostring), (.moved | tostring), ((.rows // []) | length | tostring)] | @tsv else empty end' "$f" 2>/dev/null)"; then
+        | [(.id | tostring), (.moved | tostring), ((.rows // []) | length | tostring),
+           ((.rows // []) | map(select((.restored? // null) == null)) | length | tostring)] | @tsv
+        else empty end' "$f" 2>/dev/null)"; then
     printf ' Desk:    lapse notice unreadable (%s); run desk lapse\n' "$f"
     return 0
   fi
-  while IFS=$'\t' read -r id moved n; do
+  while IFS=$'\t' read -r id moved total n; do
     [[ "$id" =~ ^[A-Za-z0-9._-]+$ ]] || continue
     [[ "$moved" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || continue
-    [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -gt 0 ] || continue
+    [[ "$total" =~ ^[0-9]+$ ]] && [ "$total" -gt 0 ] || continue
+    [[ "$n" =~ ^[0-9]+$ ]] || continue
     if [ -f "$shown" ] && grep -Fxq -- "$id" "$shown"; then continue; fi
+    if [ "$n" -eq 0 ]; then
+      printf '%s\n' "$id" >> "$shown" 2>/dev/null || true
+      continue
+    fi
     word="setup rulings"; [ "$n" -eq 1 ] && word="setup ruling"
     printf ' Desk:    %s %s lapsed on %s; say keep to restore (CONTEXT/standing-orders-archive.md)\n' "$n" "$word" "$moved"
     printf '%s\n' "$id" >> "$shown" 2>/dev/null || true

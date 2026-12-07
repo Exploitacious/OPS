@@ -546,6 +546,20 @@ class Controls(Base):
                 self.assertEqual(self.w.status()["last_attempt_result"], "disabled")
                 self.assertEqual(self.w.git(self.w.shared, "rev-parse", "HEAD"), head)
                 self.assertEqual(self.w.snapshot(self.w.store), before)
+        # A padded pause must never start moving entries, in the file or exported by hand: systemd
+        # keeps the blanks inside quotes, so the two readers could disagree on whether it is a pause.
+        base = f"MEMORY_SETTLE_OWNER=1\nMEMORY_SETTLE_MODE=local\nMEMORY_SETTLE_ROOT={self.w.shared}\n"
+        for line, extra in [('MEMORY_SETTLE=" 0 "', None), ("MEMORY_SETTLE=1", {"MEMORY_SETTLE": " 0 "})]:
+            with self.subTest(line=line, extra=extra):
+                self.w.write(env_file, f"{base}{line}\n")
+                dry = self.w.run("--settle", "--dry-run", extra=extra)
+                self.assertEqual(dry.returncode, 1, dry.stdout + dry.stderr)
+                self.assertIn("blank", dry.stderr)
+                run = self.w.run("--settle", extra=extra)
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertIn("blank", self.w.status()["error"])
+                self.assertEqual(self.w.git(self.w.shared, "rev-parse", "HEAD"), head)
+                self.assertEqual(self.w.snapshot(self.w.store), before)
 
     def test_lock_held_by_another_mover(self):
         self.seed_root()
@@ -1014,6 +1028,52 @@ class LocalMode(LocalBase):
         self.assert_untouched(old, snap, "a staged index")
         self.assertEqual(self.w.git(self.top, "diff", "--cached"), cached)
 
+    def test_moved_counts_only_what_a_landed_commit_carries(self):
+        """Status honesty (the review, 2026-12-04): planned and moved are separate counts. A run
+        rolled back before its commit landed reports zero moved; a run that failed after its commit
+        landed (another pool refused) reports the landed moves as moved, since they are."""
+        self.on_main()
+        self.seed()
+        plan = self.plan()
+        pool = os.path.basename(self.w.root)
+        hook = os.path.join(self.w.tmp, "hook.sh")
+        self.w.write(hook, f'cd "{self.top}"\nc=$("$REAL_GIT" commit-tree "HEAD^{{tree}}" -p HEAD -m concurrent)\n'
+                           f'"$REAL_GIT" update-ref refs/heads/main "$c"\n')
+        r = self.mi("--settle", fake="hook-at-update-ref", extra={"FAKE_HOOK": hook})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        st = self.w.status()
+        self.assertEqual(st["last_attempt_result"], "failed")
+        self.assertEqual((st["pools"][pool]["planned"], st["pools"][pool]["moved"]), (len(plan), 0))
+        # A second pool settles while the root pool is refused (its MEMORY.md is staged).
+        ghost = os.path.join(self.w.store, HOST + key("/nowhere/at/all"))
+        for i in range(70):
+            self.w.entry(ghost, f"g{i:03d}", long_desc(i), modified=f"2026-09-{1 + i % 28:02d}T00:00:00Z")
+        MI_index(ghost)
+        self.commit("a second pool")
+        idx = os.path.join(self.w.root, "MEMORY.md")
+        with open(idx, "a") as fh:
+            fh.write("an owner's staged line\n")
+        self.w.git(self.top, "add", self.w.rel(idx))
+        old = self.head()
+        r = self.mi("--settle")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        st = self.w.status()
+        self.assertEqual(st["last_attempt_result"], "failed")
+        self.assertNotEqual(self.head(), old, "the second pool's commit landed")
+        self.assertEqual(st["commit"], self.head())
+        landed = self.tree("HEAD", self.w.rel(ghost) + "/_archive")
+        g = st["pools"][os.path.basename(ghost)]
+        self.assertTrue(landed)
+        self.assertEqual((g["planned"], g["moved"]), (len(landed), len(landed)))
+        self.assertEqual((st["pools"][pool]["planned"], st["pools"][pool]["moved"]), (0, 0))
+        # A clean run: planned and moved agree.
+        self.w.git(self.top, "reset", "-q", "--", self.w.rel(idx))
+        self.w.git(self.top, "checkout", "-q", "--", self.w.rel(idx))
+        r = self.mi("--settle", extra={"MEMORY_SETTLE_NOW": "2026-11-21T03:10:00Z"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        p = self.w.status()["pools"][pool]
+        self.assertEqual((p["planned"], p["moved"]), (len(plan), len(plan)))
+
     def test_a_worktree_index_symlink_is_left_in_place(self):
         self.on_main()
         self.seed()
@@ -1233,6 +1293,21 @@ class LocalMode(LocalBase):
         self.assertEqual(self.w.git(self.top, "ls-files", f"{self.rel_pool}/_archive").split(),
                          [f"{self.rel_pool}/_archive/{fn}" for fn in sorted(plan)])
         self.assertFalse(os.path.exists(self.index_lock()))
+
+    def test_a_failure_after_the_commit_landed_records_it_and_its_moves(self):
+        """Status honesty: when git reports a failure after the compare-and-swap moved the branch, the
+        run still fails (the next run finishes its index), but the status names the landed commit and
+        counts its moves as moved, since they are on the branch."""
+        self.on_main()
+        self.seed()
+        plan = self.plan()
+        r = self.mi("--settle", fake="ref-updated-but-failed")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        st = self.w.status()
+        self.assertEqual(st["last_attempt_result"], "failed")
+        self.assertEqual(st["commit"], self.head(), "the landed commit is recorded")
+        p = st["pools"][os.path.basename(self.w.root)]
+        self.assertEqual((p["planned"], p["moved"]), (len(plan), len(plan)))
 
     def test_a_ref_update_reported_as_failed_after_landing_is_recovered(self):
         self.on_main()
@@ -1504,6 +1579,35 @@ class LocalConfig(LocalBase):
                 r = self.mi("--settle", "--dry-run")
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn("(local mode)", r.stdout)
+
+    def test_a_padded_value_is_refused_as_the_timer_skips_it(self):
+        """One reader for the hand run and the timer (the second review, 2026-12-04): systemd keeps
+        the spaces inside quotes, so MEMORY_SETTLE_MODE=" local " is not local to the drop-in's
+        condition and the timer skips. A hand run must not read it as local either: a quoted value
+        with a leading or trailing blank is refused, in the file and in the environment."""
+        self.on_main()
+        self.seed()
+        t = self.top
+        snap, old = self.owner_snapshot(), self.head()
+        cases = [(f'MEMORY_SETTLE_MODE=" local "\nMEMORY_SETTLE_ROOT={t}\n', None),
+                 (f"MEMORY_SETTLE_MODE=' local'\nMEMORY_SETTLE_ROOT={t}\n", None),
+                 (f'MEMORY_SETTLE_MODE=local\nMEMORY_SETTLE_ROOT=" {t}"\n', None),
+                 (f"MEMORY_SETTLE_MODE=local\nMEMORY_SETTLE_ROOT='{t}\t'\n", None),
+                 (f"MEMORY_SETTLE_MODE=local\nMEMORY_SETTLE_ROOT={t}\n",
+                  {"MEMORY_SETTLE_MODE": " local ", "MEMORY_SETTLE_ROOT": t}),
+                 (f"MEMORY_SETTLE_MODE=local\nMEMORY_SETTLE_ROOT={t}\n",
+                  {"MEMORY_SETTLE_MODE": "local", "MEMORY_SETTLE_ROOT": t + " "})]
+        for body, env in cases:
+            with self.subTest(body=body, env=env):
+                self.configure("MEMORY_SETTLE_OWNER=1\n" + body)
+                r = self.mi("--settle", "--dry-run", extra=env)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("blank", r.stderr)
+                r = self.mi("--settle", extra=env)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("blank", self.w.status()["error"])
+                self.assertFalse(os.path.exists(self.w.clone), "never read as another mode")
+                self.assertEqual((self.head(), self.owner_snapshot()), (old, snap))
 
     def test_an_executable_commit_hook_is_refused_not_skipped(self):
         """Our rule is never to bypass hooks, and local mode commits with plumbing, which runs

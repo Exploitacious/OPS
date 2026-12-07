@@ -124,6 +124,12 @@ HISTORICAL_RE = re.compile(
 NEGATION_RE = re.compile(
     r"\b(banned?|bans|never|not|nothing may|nothing|instead|tripwire|forbidden|avoid|except|must not|do not|"
     r"don't|doesn't|isn't|aren't|without)\b|n't\b", re.I)
+# "without `X`": the path itself is the condition ("First launch: without `CONTEXT/.bootstrapped`, this
+# copy has never met its Operator"), so its absence is the case the sentence describes, not a dead path
+# (a team box rehearsal, 2026-12-04). Read only right before the reference, so a sentence that also names
+# a required path elsewhere still has that path judged. "when `X` is absent" and "unless `X` exists" are
+# conditional through OPTIONAL_RE's words already.
+WITHOUT_BEFORE_RE = re.compile(r"\bwithout\s+(?:an?\s+|the\s+|its\s+|any\s+)?$", re.I)
 PLACEHOLDER_RE = re.compile(r"[<>*{}$?|\\]|\.\.\.|YYYY|NNN|\bXXX\b|<[^>]*>")
 ABBREV_RE = re.compile(r"\b(e\.g\.|i\.e\.|vs\.|etc\.|cf\.|approx\.)", re.I)
 # Directories whose contents are made on demand or cloned later; a missing file under one is not a dead path.
@@ -723,14 +729,14 @@ def check_dead_references(ctx, entries):
                 findings.append({"kind": "retired_model", "file": shown, "line": unit.line_at(off), "ref": mid,
                                  "context": clip(sentence, 160)})
             # literal paths
-            refs = [(m.start(1), m.group(1), False) for m in CODE_SPAN_RE.finditer(utext)]
-            refs += [(m.start(1), m.group(1), True) for m in LINK_RE.finditer(utext)]
-            for off, tok, from_link in refs:
+            refs = [(m.start(1), m.start(), m.group(1), False) for m in CODE_SPAN_RE.finditer(utext)]
+            refs += [(m.start(1), m.start(), m.group(1), True) for m in LINK_RE.finditer(utext)]
+            for off, lead, tok, from_link in refs:
                 target = checkable_path(ctx, tok, base_dir, from_link)
                 if target is None or os.path.lexists(target):
                     continue
                 sentence = sentence_of(utext, off)
-                why = conditional_reason(sentence)
+                why = "optional" if WITHOUT_BEFORE_RE.search(utext[:lead]) else conditional_reason(sentence)
                 if why:
                     ctx.skipped[why] += 1
                     continue
@@ -2707,14 +2713,62 @@ def update_notice(root, state_dir, on, moved, sha):
     for mdate, rows in sorted(missing.items()):
         digest = hashlib.sha1(json.dumps([mdate, rows], sort_keys=True).encode()).hexdigest()[:16]
         events.append({"id": "recovered-" + digest, "moved": mdate, "commit": None, "rows": rows})
+    # A ruling the committed archive says was restored (desk keep, or by hand with its Restored line) is
+    # marked on its row, so the briefing never asks the owner to keep what is already back in force.
+    marked = mark_restored(events, entries)
     rec["events"] = [e for e in events if parse_date(e.get("moved")) is not None
                      and (on - parse_date(e["moved"])).days <= NOTICE_KEEP_DAYS]
-    if moved or missing or problem:
+    if moved or missing or marked or problem:
         try:
             write_json_atomic(path, rec)
         except OSError as exc:
             return "the lapse is committed but its notice could not be written to %s: %s" % (path, clip(exc, 80))
     return problem
+
+
+def mark_restored(events, entries):
+    """Mark each receipt row whose ruling the archive entries say was restored with `restored`: the
+    restore's date (a row matches an entry with its move date and identity). The briefing counts only
+    unmarked rows. Returns how many rows were newly marked."""
+    back = {}
+    for e in entries:
+        if e["reason"] == "lapsed" and e["restored"]:
+            back[(e["moved"],) + identity(e["date"], e["area"])] = str(e["restored"]).split(",")[0].strip()
+    n = 0
+    for ev in events:
+        if not isinstance(ev, dict) or not isinstance(ev.get("rows"), list):
+            continue
+        for r in ev["rows"]:
+            if not isinstance(r, dict) or r.get("restored"):
+                continue
+            when = back.get((ev.get("moved"),) + identity(str(r.get("date", "")), str(r.get("area", ""))))
+            if when:
+                r["restored"] = when
+                n += 1
+    return n
+
+
+def note_restored(root, state_dir, entries):
+    """desk keep's half of the notice: after a restore (or on finding one already done), mark the
+    receipt's rows the archive says are back, under the same checkout lock lapse writes the receipt
+    with. No receipt, or one for another checkout, is nothing to mark. A problem string, or None."""
+    path = notice_path(state_dir)
+    try:
+        with open(path) as fh:
+            rec = json.load(fh)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        return "the notice receipt %s could not be read to mark the restore (%s)" % (path, clip(exc, 60))
+    if not (isinstance(rec, dict) and rec.get("schema") == 1 and isinstance(rec.get("events"), list)
+            and isinstance(rec.get("root"), str) and os.path.realpath(rec["root"]) == root):
+        return None
+    if mark_restored(rec["events"], entries):
+        try:
+            write_json_atomic(path, rec)
+        except OSError as exc:
+            return "the notice receipt %s could not be updated: %s" % (path, clip(exc, 80))
+    return None
 
 
 def cmd_keep(argv):
@@ -2766,6 +2820,14 @@ def cmd_keep(argv):
                 kind, _review = parse_kind(row_cell(table, r, "kind"))
                 if kind != "setup":
                     print("desk keep: %s is already a %s; nothing to do" % (shown, kind or "row with no valid kind"))
+                    # A retry after the restore landed reaches the active row first. Give it
+                    # a chance to finish the receipt write without making another commit.
+                    if any(e["reason"] == "lapsed" and e["restored"]
+                           and identity(e["date"], e["area"]) == want for e in entries):
+                        problem = note_restored(root, state_dir, entries)
+                        if problem:
+                            print(f"desk keep: {problem}", file=sys.stderr)
+                            return 1
                     return 0
                 new_line = replace_cell(lines[r["line"] - 1], kidx, "preference")
                 if new_line is None:
@@ -2780,6 +2842,10 @@ def cmd_keep(argv):
                 restored = [e for e in entries if e["restored"] and identity(e["date"], e["area"]) == want]
                 if restored:
                     print("desk keep: %s was already brought back on %s; nothing to do" % (shown, restored[0]["restored"]))
+                    problem = note_restored(root, state_dir, entries)
+                    if problem:
+                        print("desk keep: %s" % problem, file=sys.stderr)
+                        return 1
                     return 0
                 raise Refused("no ruling is %s, in the table or among the lapsed rulings in the archive" % shown)
             e = lapsed[0]
@@ -2802,6 +2868,16 @@ def cmd_keep(argv):
                            "chore(rulings): restore a lapsed setup ruling as a preference\n\n- %s\n\nBrought back "
                            "by desk keep from %s with its original text and date." % (shown, ARCHIVE_REL))
             print("desk keep: %s is back in force as a preference (commit %s)" % (shown, sha[:12]))
+            # The one-time notice must not ask for a keep that just happened: mark the row restored in the
+            # receipt while the checkout lock is still held. A failure is reported as lapse reports its
+            # own notice failure (exit 1); the restore itself stands.
+            try:
+                problem = note_restored(root, state_dir, parse_archive("\n".join(alines)))
+            except ArchiveError as exc:
+                problem = "the new archive could not be read to update the notice: %s" % clip(exc, 80)
+            if problem:
+                print("desk keep: the ruling is restored, but %s" % problem, file=sys.stderr)
+                return 1
             return 0
     except (Refused, WriteFailed, ScanError) as exc:
         print("desk keep: %s" % exc, file=sys.stderr)
