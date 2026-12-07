@@ -643,9 +643,12 @@ rollout installs it (below); nothing in a template update turns it on.
   `memory-index --settle --dry-run`; start the service once and read its status
   file; then `systemctl --user enable --now memory-settle.timer` and read the next
   run in `systemctl --user list-timers memory-settle.timer`. On rollout day the
-  settle moves nothing, and that is expected: the backfill commit counts as a change
-  within the last 48 hours for every entry it stamped, so the first real moves come
-  two nights later. When the rollout reaches a box through a sync run started from
+  settle moves only entries that already carried a stamp: the backfill commit counts
+  as a change within the last 48 hours for every entry it stamped, so those wait two
+  nights, but an entry stamped earlier whose last commit is older than 48 hours can
+  move on the first run. Read the dry run before the first start, and on a box whose
+  pool is over its budget install paused (`MEMORY_SETTLE=0` in the env file) until
+  the owner has read that list. When the rollout reaches a box through a sync run started from
   another machine, give that run ten minutes or more: a controller timeout shorter
   than the box's run records a box that finished as interrupted.
 - **Turning it off.** Pause the mover but keep the timer: `MEMORY_SETTLE=0` in the
