@@ -4,6 +4,33 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2026-12-07: desk and settle follow-ups
+
+- **The lapse notice never asks you to keep a ruling that is already back.** `desk keep` marks
+  the restored row in the notice receipt, and the daily lapse run marks any restore the committed
+  archive records. The briefing counts only rows still lapsed, and an event whose rulings were all
+  kept before you saw it prints nothing. A keep that restores the ruling but cannot update the
+  receipt exits 1, and a retried keep finishes that update without a second commit.
+- **`desk` no longer reports a conditional path as dead.** A path that is itself the condition
+  ("without `CONTEXT/.bootstrapped`") is skipped; a required path elsewhere in the same sentence is
+  still judged.
+- **The settle status separates planned from moved.** Each pool now reports `planned` (what the
+  run selected) apart from `moved`, which counts only moves on a commit that landed. A run that
+  failed before its commit reports zero moved; one that failed after its commit landed names that
+  commit and counts its moves.
+- **A padded settle setting is refused.** A quoted `MEMORY_SETTLE_MODE`, `MEMORY_SETTLE_ROOT` or
+  `MEMORY_SETTLE` value with a blank at either end, in the env file or exported by hand, is refused
+  with a message naming the blank instead of being read differently from systemd, which keeps the
+  blanks: the timer skips a padded mode or root without running, and a run that starts with a
+  padded pause fails with that message.
+- **A failure after the commit keeps its first cause.** When a settle run fails after its commit
+  landed and the lock cleanup then fails too, the status keeps the first failure and the commit,
+  and the log reports the cleanup error.
+- **Settle docs.** The team box install now checks that the owner's user manager lingers, says
+  that rollout day moves nothing (the backfill counts as a recent change), and asks for ten minutes
+  or more when a sync run from another machine carries the update. The units test makes its own
+  runtime directory when none is set, so its static unit check runs in a bare cron or ssh shell.
+
 ## 2026-12-04: the desk check, rulings that lapse, and the nightly memory settle
 
 - **`desk` checks the AI context a session loads and shows one line in the briefing.** It

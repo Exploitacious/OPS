@@ -85,6 +85,15 @@ class SettleError(Exception):
     """A settle or restore that cannot go on; the message is the reason."""
 
 
+class LandedError(SettleError):
+    """A write that failed after its commit landed on the local branch. It
+    carries the commit, so the status counts its moves as moved."""
+
+    def __init__(self, message, commit):
+        super().__init__(message)
+        self.commit = commit
+
+
 def state_dir():
     return settle_state_dir()  # memory-index's, so its index writer finds the same lock
 
@@ -429,15 +438,22 @@ def reason_class(why):
     return re.sub(r"'[^']*'", "'...'", re.sub(r"\s*\(.*$", "", why))
 
 
-def status_pools(reports, work_store):
+def status_pools(reports, work_store, landed):
+    """The status file's per-pool counts. landed says whether this run's moves
+    reached the branch (the compare-and-swap moved the ref). Status honesty
+    (the review, 2026-12-04): "planned" is what the run selected, "moved" only
+    what a landed commit carries, so a run that failed before its commit
+    landed reports zero moved and never its plan."""
     out = {}
     for name, r in reports.items():
         classes = collections.Counter(reason_class(w) for w in r["protected_overflow"].values())
         # The per-pool keys (total, described, moved,
         # protected_overflow, protected_reasons), then detail: total and
         # described are the pool's own fit after this run's moves.
+        planned = len(r["moves"])
         out[name] = {
-            "total": r.get("after"), "described": r.get("described"), "moved": len(r["moves"]),
+            "total": r.get("after"), "described": r.get("described"),
+            "planned": planned, "moved": planned if landed else 0,
             "protected_overflow": len(r["protected_overflow"]),
             "protected_reasons": dict(sorted(classes.items())),
             "named": r.get("named"), "not_shown": r.get("not_shown"), "fits": r.get("fits"),
@@ -656,18 +672,27 @@ def settle_target(ops_arg, filed=None):
     """("local", MEMORY_SETTLE_ROOT) for this run. The template ships local
     mode only: no MEMORY_SETTLE_MODE, or any value but local, is refused
     (never guessed), as are a local mode with no absolute root and an --ops
-    that names another checkout than the root."""
+    that names another checkout than the root, or either name in the
+    environment with a blank at either end. filed is the env file as
+    read_settle_env read it (read here when not given)."""
     if filed is None:
         filed = read_settle_env()
 
     def pick(name):
         return os.environ[name] if name in os.environ else filed.get(name)
 
+    names = ("MEMORY_SETTLE_MODE", "MEMORY_SETTLE_ROOT")
+    # One rule for the file and the environment (the second review, 2026-12-04): the reader
+    # refuses a padded quoted value in the file, and a padded value exported by hand is refused
+    # too, since the timer's condition compares the exact value and would skip it.
+    padded = [n for n in names if n in os.environ and os.environ[n] != os.environ[n].strip()]
+    if padded:
+        raise SettleError(f"{', '.join(padded)} in the environment has a blank at the start or end; the "
+                          "timer reads the exact value, so write it without the blank")
     # The index writer in every session decides whether to take the settle's
     # lock from the env file (sessions do not carry systemd's environment), so
     # a run is refused unless the file says the same thing the environment
     # does; otherwise the two writers could race unlocked.
-    names = ("MEMORY_SETTLE_MODE", "MEMORY_SETTLE_ROOT")
     differ = [n for n in names if n in os.environ and os.environ[n].strip() != (filed.get(n) or "").strip()]
     if differ:
         raise SettleError(f"{', '.join(differ)} in the environment differs from {settle_env_path()}; local "
@@ -1334,7 +1359,7 @@ def local_write(ctx, planned_head, pairs, subject, body, restore=False):
                "indexes": idx_plan}
     local_journal_phase(jp, journal, "prepared")
     done, wrote = [], []
-    tried_ref = False
+    tried_ref = landed = False
     with deferred_signals():
         try:
             lock = take_index_lock(top, nonce)
@@ -1342,6 +1367,7 @@ def local_write(ctx, planned_head, pairs, subject, body, restore=False):
             release_index_lock(git_paths(top, ["index.lock"])["index.lock"], nonce)
             os.unlink(jp)
             raise
+        failed = False
         try:
             try:
                 # Everything again, under the lock: nothing may have changed since the capture.
@@ -1384,14 +1410,16 @@ def local_write(ctx, planned_head, pairs, subject, body, restore=False):
                     raise SettleError(f"{ref} or HEAD moved while the run wrote; nothing committed")
                 tried_ref = True
                 run_git(top, ["update-ref", "-m", subject, ref, new, old])
+                landed = True
             except BaseException as failure:
                 if tried_ref:
                     # A timeout in a post-update hook can surface as a Git
                     # failure after the compare-and-swap wrote the ref.
                     tip = run_git(top, ["rev-parse", "--verify", ref + "^{commit}"], read_only=True)[1].strip()
                     if local_commit_landed(top, new, tip):
-                        raise SettleError(f"{failure}; commit {new[:12]} landed on {ref}, "
-                                          f"the next run finishes its index from {jp}") from None
+                        landed = True
+                        raise LandedError(f"{failure}; commit {new[:12]} landed on {ref}, "
+                                          f"the next run finishes its index from {jp}", new) from None
                 if journal["phase"] == "moving":
                     try:
                         local_undo(top, done, wrote, dirs)
@@ -1403,14 +1431,31 @@ def local_write(ctx, planned_head, pairs, subject, body, restore=False):
             try:
                 update_real_index(top, changes)
             except (OSError, SettleError) as e:
-                raise SettleError(f"commit {new[:12]} is on {ref}, but the index update for its paths failed "
-                                  f"({e}); the next run finishes it from the journal {jp}") from None
-            local_journal_phase(jp, journal, "complete")
+                raise LandedError(f"commit {new[:12]} is on {ref}, but the index update for its paths failed "
+                                  f"({e}); the next run finishes it from the journal {jp}", new) from None
+            try:
+                local_journal_phase(jp, journal, "complete")
+            except OSError as e:
+                raise LandedError(f"commit {new[:12]} is on {ref}, but completing the journal {jp} failed ({e})",
+                                  new) from None
+        except BaseException:
+            failed = True
+            raise
         finally:
             # Recovery needs the nonce until Git's lock has been released.
-            release_index_lock(lock, nonce)
-            if journal["phase"] in ("prepared", "complete"):
-                os.unlink(jp)
+            try:
+                release_index_lock(lock, nonce)
+                if journal["phase"] in ("prepared", "complete"):
+                    os.unlink(jp)
+            except OSError as e:
+                cleanup = f"cleanup failed ({e}); the next run cleans up from {jp}"
+                if failed:
+                    # Keep the original failure for status and report the cleanup error separately.
+                    sys.stderr.write(f"memory-index: {cleanup}\n")
+                elif landed:
+                    raise LandedError(f"commit {new[:12]} is on {ref}, but {cleanup}", new) from None
+                else:
+                    raise
     return new
 
 
@@ -1487,9 +1532,13 @@ def local_settle_apply(root, pool_args):
         if err:
             raise SettleError(err)
         st = write_status(now, "ok" if moves else "noop", commit=commit, pending=False,
-                          pools=status_pools(reports, ctx.work_store))
+                          pools=status_pools(reports, ctx.work_store, landed=True))
     except (SettleError, DigestError, OSError, UnicodeError) as e:
-        return finish_failed(now, str(e), commit, False, reports, notes, store=store)
+        # The moves landed only when the branch carries the run's commit: local_write
+        # returned it, or failed after the compare-and-swap (LandedError).
+        commit = getattr(e, "commit", None) or commit
+        return finish_failed(now, str(e), commit, False, reports, notes, store=store,
+                             landed=commit is not None)
     finally:
         if rlock is not None:
             os.close(rlock)
@@ -1537,7 +1586,11 @@ def settle_main(args, ops):
         sys.stderr.write(f"memory-index: unexpected settle arg: {bad[0]}\n{USAGE}\n")
         return 2
     filed = {}
+    pause = os.environ.get("MEMORY_SETTLE", "")
     try:
+        if pause != pause.strip():
+            # Refuse the same malformed off switch in the shell as in the env file.
+            raise SettleError("MEMORY_SETTLE in the environment has a blank at the start or end")
         filed = read_settle_env()
         mode, ops = settle_target(ops, filed)
         config_error = None
@@ -1546,7 +1599,7 @@ def settle_main(args, ops):
     del mode  # local is the only mode
     # Hand runs do not inherit systemd's EnvironmentFile. Honor a pause from
     # the file even if the invoking shell still has an older setting.
-    disabled = filed.get("MEMORY_SETTLE") == "0" or os.environ.get("MEMORY_SETTLE") == "0"
+    disabled = filed.get("MEMORY_SETTLE") == "0" or pause == "0"
     if dry:
         if config_error:
             sys.stderr.write(f"memory-index: --settle --dry-run failed: {config_error}\n")
@@ -1633,12 +1686,14 @@ def settle_dry(ops, pool_args, disabled):
     return 1 if refusals else 0
 
 
-def finish_failed(now, error, commit, pending, reports, notes, store=None):
+def finish_failed(now, error, commit, pending, reports, notes, store=None, landed=False):
+    """The failed status. landed: this run's moves reached their branch before
+    the failure (status_pools); without it every pool reports zero moved."""
     for n in notes:
         sys.stdout.write(f"memory settle: {n}\n")
     try:
         store = store or os.path.join(os.devnull, STORE_NAME)
-        pools = status_pools(reports, store) if reports else {}
+        pools = status_pools(reports, store, landed) if reports else {}
         write_status(now if now is not None else time.time(), "failed", error=clean(error)[:1000],
                      commit=commit, pending=pending, pools=pools)
     except (OSError, SettleError) as e:

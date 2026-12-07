@@ -571,8 +571,12 @@ rollout installs it (below); nothing in a template update turns it on.
   root that is not the top of its checkout, or an `--ops` naming another checkout is
   refused. So is any form of the two names that systemd and a hand run could read
   differently (a backslash, `$`, backtick or partial quote, `export`, a continued
-  line). The run commits in that checkout on whatever branch is checked out and
-  never fetches, adds a remote or pushes.
+  line, or a quoted value with a blank at either end: `MEMORY_SETTLE_MODE=" local "`
+  keeps its blanks in systemd, so the timer's condition skips it, and a hand run must
+  not read it as local; the same blank in a value exported by hand is refused too).
+  The off switch `MEMORY_SETTLE` goes through the same reader and the same refusals.
+  The run commits in that checkout on whatever branch is checked out and never
+  fetches, adds a remote or pushes.
 - **Its write path.** The settle lock, then an `flock` on the checkout directory
   (the lock a box sync takes); recovery of a stopped run from its journal; a refusal
   on a detached or unborn HEAD, a merge, rebase, cherry-pick, revert, bisect or
@@ -605,7 +609,11 @@ rollout installs it (below); nothing in a template update turns it on.
 - **Status files**, in `${OPS_STATE_DIR:-~/.local/state/ops}`:
   `memory-settle-status.json` (schema 1: `last_attempt_at`, `last_attempt_result`
   of `ok`, `noop`, `failed` or `disabled`, `last_success_at`, `commit`, `error`, and
-  per pool counts); the exit status is 0 for `ok`, `noop` and `disabled`.
+  per pool counts, among them `planned` and `moved`); the exit status is 0 for `ok`,
+  `noop` and `disabled`. `planned` is what the run selected; `moved` counts only the
+  moves a landed commit carries (the branch moved), so a failed run that landed
+  nothing reports zero moved, never its plan, and a run that failed after its commit
+  landed names that commit and counts its moves.
   `memory-health.tsv` gets one row per run and `memory-dupes.jsonl` the refs, never
   the bodies, of new entries that look like repeats of something already on disk.
 - **Code.** The mover is `bin/memory_settle.py`, which `memory-index` imports only
@@ -626,14 +634,27 @@ rollout installs it (below); nothing in a template update turns it on.
   .claude-config/systemd/memory-settle.env ~/.config/ops/memory-settle.env`, set
   `MEMORY_SETTLE_OWNER=1` and `MEMORY_SETTLE_ROOT` in it; run
   `memory-backfill-modified` on each pool and commit what it stamps; `install -D -m
-  644` the two units and the drop-in under `~/.config/systemd/user/`; `systemctl
-  --user daemon-reload` (not while `t3code.service` awaits one); read back
+  644` the two units and the drop-in under `~/.config/systemd/user/`; confirm the
+  owner's user manager outlives a logout (`loginctl show-user <owner> -p Linger`
+  says `Linger=yes`; without it the timer stops when the last session ends, and
+  `sudo loginctl enable-linger <owner>` turns it on); `systemctl --user
+  daemon-reload` (not while `t3code.service` awaits one); read back
   `systemctl --user show -p ExecStart -p ExecCondition memory-settle.service`; run
   `memory-index --settle --dry-run`; start the service once and read its status
   file; then `systemctl --user enable --now memory-settle.timer` and read the next
-  run in `systemctl --user list-timers memory-settle.timer`.
+  run in `systemctl --user list-timers memory-settle.timer`. On rollout day the
+  settle moves only entries that already carried a stamp: the backfill commit counts
+  as a change within the last 48 hours for every entry it stamped, so those wait two
+  nights, but an entry stamped earlier whose last commit is older than 48 hours can
+  move on the first run. Read the dry run before the first start, and on a box whose
+  pool is over its budget install paused (`MEMORY_SETTLE=0` in the env file) until
+  the owner has read that list. When the rollout reaches a box through a sync run started from
+  another machine, give that run ten minutes or more: a controller timeout shorter
+  than the box's run records a box that finished as interrupted.
 - **Turning it off.** Pause the mover but keep the timer: `MEMORY_SETTLE=0` in the
-  env file (a run records `disabled`, exits 0, and the gate SKIPs). Stop it:
+  env file (a run records `disabled`, exits 0, and the gate SKIPs). A hand run reads
+  that line too, so it pauses even when the shell still has `MEMORY_SETTLE=1`; either
+  one at 0 pauses. Stop it:
   `systemctl --user disable --now memory-settle.timer`, then set
   `MEMORY_SETTLE_OWNER=0` so the gate SKIPs instead of failing on a stale status;
   remove the units and the drop-in and reload to take it off the box. Without the
@@ -701,8 +722,11 @@ What it proves, and what it will not say:
   id from `CONTEXT/model-roles.md` (a built-in copy when the box has none), a
   required literal repo path that does not exist, a required skill that is not
   installed. Examples, fenced code, optional paths ("if it exists", "when the
-  Operator keeps one"), placeholders, bans and history are skipped and counted
-  under `indeterminate_skipped`. Precision over recall.
+  Operator keeps one"), a path that is itself the condition ("without
+  `CONTEXT/.bootstrapped`", "when `X` is absent", "unless `X` exists"; only the
+  path right after "without", so a required path later in the sentence is still
+  judged), placeholders, bans and history are skipped and counted under
+  `indeterminate_skipped`. Precision over recall.
 - `rulings`: rows of `CONTEXT/standing-orders.md` with a Kind column: no valid
   kind, or a `setup` row past its `review by` date (still in the table, so
   `desk lapse` did not move it). A table with no Kind column yet is
@@ -734,6 +758,10 @@ never scans: nothing when the cache is absent, older than 8 days, written for
 another checkout or empty; one line naming the file when the cache cannot be
 parsed. The owner review adds `review`, `commit-review` and `undo`
 to the same file through `COMMANDS`, `parse_rulings_table()` and `CheckedWrite`.
+On a box that takes the template update through a sync run started from another
+machine, give a run that carries desk and its daily stage ten minutes or more: a
+controller timeout shorter than the box's run records a box that finished as
+interrupted.
 
 ### Kinds, and setup rulings that lapse (`desk lapse`, `desk keep`)
 
@@ -773,13 +801,18 @@ desk lapse|keep --root PATH --state-dir PATH --mode owner|team
   Twice is a no-op.
 - **The notice.** A successful lapse adds an event to `desk-lapse-notice.json`
   in the state dir (`{schema, root, events: [{id, moved, commit, rows: [{date,
-  area}]}]}`; events older than 30 days are dropped). It is separate from
+  area, restored?}]}]}`; events older than 30 days are dropped). It is separate from
   `desk-last.json`, so no scan erases it. `session-briefing.sh`
   `desk_lapse_notice` prints `N setup rulings lapsed on <date>; say keep to
   restore` once per event and appends the id to `desk-lapse-shown`; only the
   briefing writes that file. Each lapse run also adds a `recovered-` event for
   any lapse in the committed archive from the last 7 days that the receipt
-  lacks, such as a run killed after its commit.
+  lacks, such as a run killed after its commit. A restored ruling is not
+  offered again: `keep` marks its receipt row `restored: <date>` under the same
+  checkout lock, and each lapse run marks any restore the committed archive
+  records; the briefing counts only unmarked rows, and an event whose every row
+  is restored prints nothing and is recorded as shown. A keep whose receipt
+  update fails exits 1 after the restore, as lapse does for its notice.
 - **Only for migrated tables.** No table, a table with no Kind column, or the
   owner's own layout is "nothing to do" for lapse (exit 0). Both commands
   check for interrupted writes even if the table is missing. With nothing
