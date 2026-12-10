@@ -4,6 +4,18 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2026-12-10: an approval reaches a busy thread mid-turn
+
+- **`approval-wake`.** An agent that asks an approval broker for access and keeps working runs
+  `approval-wake new` and passes the printed `callback_url` and `callback_ref` on the request.
+  When the person decides, the box's one "Approval wake relay" webhook task forwards a fixed
+  sentence to the requesting thread with `t3_thread_send` mode `auto`, so it steers the running
+  turn instead of queueing behind it (a webhook task bound to a thread always queues), and
+  settles its own thread so the owner does not see it. Opt-in per box: the relay needs T3
+  Connect signed in and is set up once from a thread (`bin/README.md`, `approval-wake`); a box
+  without it exits 3 and the agent falls back to a bound task. The relay URL is stored 0600 and
+  printed only to pass to the broker. Retire it when T3 lets a bound task deliver as a steer.
+
 ## 2026-12-09: the Chrome agent browser, and sign-ins go there
 
 - **A browser agents drive from the shell.** `agent-browser install` (once per Linux box) sets
