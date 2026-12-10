@@ -19,10 +19,13 @@ prehistory is deliberately not part of it.
   browser as five systemd user services with a web view (tabs with their owners, a "needs you"
   banner, an "I'm driving" switch that pauses agents, a file drop). Publishing the view over
   Tailscale, and which devices may open it, are each owner's opt-in; without Tailscale the
-  services still run and nothing but the same user can reach the page.
+  services still run and nothing but the same user can reach the page. Install
+  leaves existing Tailscale routes and Funnel ports alone. The view uses its
+  own front page, manifest and icon alongside the installed noVNC files.
 - **Sign-in work goes to that browser.** A PreToolUse guard (`hooks/browser-guard.sh`, registered
   by the Stage-1 settings) blocks T3's built-in browser on sign-in and portal pages while the
-  shared browser is live and the owner's view is published, adds a note when there is no view,
+  shared browser is live and the published view has a running backend and an allowed device,
+  adds a note when there is no view,
   and fails open. The owner can allow the built-in browser for a thread for 12 hours in their own
   words (`browser-default`). The session briefing's `Browser:` line says which state the box is
   in. `browser-guard.conf` ships identity-provider and generic sign-in rules; add your own

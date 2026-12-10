@@ -596,6 +596,50 @@ class Commands(unittest.TestCase):
         publish = [line for line in calls().splitlines() if line.startswith("sudo ")]
         self.assertEqual(publish, [f"sudo -n tailscale serve --bg --https=8443 --set-path /api unix:{RUN}/api.sock"])
 
+    def test_install_leaves_existing_tailscale_services_alone(self):
+        host = "box.example.ts.net:8443"
+        for handlers, funnel in (
+            ({"/": {"Proxy": "http://127.0.0.1:8080"}}, False),
+            ({"/api/": {"Path": "/tmp/existing-files"}}, False),
+            ({"/other": {"Proxy": "http://127.0.0.1:8080"}}, True),
+        ):
+            with self.subTest(handlers=handlers, funnel=funnel):
+                config = {"Web": {host: {"Handlers": handlers}}, "AllowFunnel": {host: funnel}}
+                env = {**ENV, "AGENT_BROWSER_NODE": sys.executable, "TEST_AGENT_BROWSER_SERVE": json.dumps(config)}
+                r = run([VIEW, "install"], env=env)
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                self.assertIn("already", r.stderr)
+                self.assertNotIn("sudo", calls(), "the existing service must not receive any publish command")
+
+    def test_run_web_keeps_its_own_assets_out_of_the_novnc_source(self):
+        novnc = Path(TMP) / "alternate-novnc"
+        novnc.mkdir()
+        default_page = novnc / "vnc.html"
+        default_page.write_text("the distribution's original front page")
+        (novnc / "index.html").symlink_to(default_page)
+        for asset in ("manifest.webmanifest", "icon.svg"):
+            (novnc / asset).write_text("the distribution's original " + asset)
+
+        run_dir = Path(TMP) / "alternate-runtime"
+        run_dir.mkdir(mode=0o700)
+        web_dir = run_dir / "agent-browser-view"
+        web_dir.mkdir(mode=0o700)
+        (web_dir / "vnc.sock").touch()
+        stubs = Path(TMP) / "alternate-tools"
+        stubs.mkdir()
+        wr(stubs / "websockify", "#!/bin/sh\nexit 0\n", 0o755)
+        env = {**ENV, "AGENT_BROWSER_VIEW_NOVNC": str(novnc), "XDG_RUNTIME_DIR": str(run_dir),
+               "PATH": str(stubs) + ":" + ENV["PATH"]}
+
+        r = run([VIEW, "run", "web"], env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(default_page.read_text(), "the distribution's original front page")
+        for asset in ("manifest.webmanifest", "icon.svg"):
+            self.assertEqual((novnc / asset).read_text(), "the distribution's original " + asset)
+            self.assertFalse((web_dir / "webroot" / asset).is_symlink())
+        self.assertFalse((web_dir / "webroot" / "index.html").is_symlink())
+        self.assertIn("Agent browser", (web_dir / "webroot" / "index.html").read_text())
+
     def test_deny_reports_failed_disconnect_and_retries_it(self):
         devices = os.path.join(TMP, "deny-retry-devices")
         wr(devices, "nPC pc\n")
@@ -698,6 +742,30 @@ class OwnersOptIn(unittest.TestCase):
         self.assertEqual(self.snapshot(), before, "published must write nothing")
         self.assertNotIn("sudo", calls())
         self.assertNotRegex(calls(), r"tailscale serve --")
+
+    def test_published_says_no_without_an_allowed_device(self):
+        devices = Path(TMP) / "no-owner-devices"
+        for content in (None, "# comment only\n", "nSERVER server\nnFORMER former\n"):
+            with self.subTest(content=content):
+                if content is not None:
+                    devices.write_text(content)
+                env = self.env(serve=("/", "/api"), AGENT_BROWSER_VIEW_DEVICES=str(devices))
+                r = run([VIEW, "published"], env=env)
+                self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+                self.assertIn("no allowed tailnet device", r.stderr)
+
+    def test_published_says_no_when_the_configured_web_socket_is_stale(self):
+        run_dir = Path(TMP) / "stale-runtime"
+        run_dir.mkdir(mode=0o700)
+        web_dir = run_dir / "agent-browser-view"
+        web_dir.mkdir(mode=0o700)
+        with socket.socket(socket.AF_UNIX) as dead:
+            dead.bind(str(web_dir / "web.sock"))
+        serve = serve_json("/", "/api").replace(RUN, str(web_dir))
+        env = self.env(XDG_RUNTIME_DIR=str(run_dir), TEST_AGENT_BROWSER_SERVE=serve)
+        r = run([VIEW, "published"], env=env)
+        self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+        self.assertIn("web service is not accepting connections", r.stderr)
 
     def test_published_makes_no_runtime_directory_of_its_own(self):
         fallback = f"/tmp/agent-browser-{os.getuid()}"

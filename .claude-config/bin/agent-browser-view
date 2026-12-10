@@ -181,13 +181,13 @@ def run_web(cfg):
     # noVNC's own files, plus a front page that connects by itself and reconnects after any drop.
     shutil.rmtree(cfg["root"], ignore_errors=True)
     cfg["root"].mkdir(mode=0o700)
+    assets = {"index.html": "view.html", "manifest.webmanifest": "manifest.webmanifest", "icon.svg": "icon.svg"}
     for entry in cfg["novnc"].iterdir():
-        (cfg["root"] / entry.name).symlink_to(entry)
-    # Our own front page (clipboard in step over HTTPS, reconnects by itself); noVNC's vnc.html stays reachable.
-    shutil.copyfile(SRC / "view.html", cfg["root"] / "index.html")
-    # What a browser needs to install the page as an app (name, start_url, standalone, an icon), same root, same device check.
-    for asset in ("manifest.webmanifest", "icon.svg"):
-        shutil.copyfile(SRC / asset, cfg["root"] / asset)
+        # Some noVNC installations bundle these names. Writing through a link would modify their files.
+        if entry.name not in assets:
+            (cfg["root"] / entry.name).symlink_to(entry)
+    for name, source in assets.items():
+        shutil.copyfile(SRC / source, cfg["root"] / name)
     cfg["web"].unlink(missing_ok=True)
     env = {**os.environ, "PYTHONPATH": str(SRC)}
     # --web-auth puts the device check on every file as well as on the stream. The heartbeat keeps an idle
@@ -256,16 +256,16 @@ def url(cfg, status=None):
     return f"https://{name}{'' if cfg['port'] == 443 else ':' + str(cfg['port'])}/"
 
 
-def served_routes(cfg, timeout=10):
+def served_routes(cfg, status, timeout=10):
     out = subprocess.run(["tailscale", "serve", "status", "--json"], check=True, capture_output=True, text=True, timeout=timeout)
-    for host, web in (json.loads(out.stdout or "{}").get("Web") or {}).items():
-        if host.endswith(f":{cfg['port']}"):
-            return web.get("Handlers") or {}
-    return {}
+    config = json.loads(out.stdout or "{}")
+    host_port = f"{status['Self']['DNSName'].rstrip('.')}:{cfg['port']}"
+    web = (config.get("Web") or {}).get(host_port) or {}
+    funnel = (config.get("AllowFunnel") or {}).get(host_port, False)
+    return web.get("Handlers") or {}, funnel
 
 
-def unpublished(cfg, timeout=10):
-    handlers = served_routes(cfg, timeout)
+def unpublished(cfg, handlers):
     return [(route, cfg[part]) for route, part in (("/", "web"), ("/api", "api"))
             if handlers.get(route, {}).get("Proxy") != f"unix:{cfg[part]}"]
 
@@ -307,12 +307,16 @@ def cmd_status(cfg):
     else:
         print(f"address   {url(cfg, status)}")
         try:
-            missing = unpublished(cfg)
+            handlers, funnel = served_routes(cfg, status)
+            missing = unpublished(cfg, handlers)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             print(f"entry     UNKNOWN (tailscale serve status failed: {str(getattr(exc, 'stderr', '') or exc).strip()[:120]})")
             bad += 1
         else:
-            if missing:
+            if funnel:
+                print(f"entry     NOT PUBLISHED (port {cfg['port']} uses Tailscale Funnel)")
+                bad += 1
+            elif missing:
                 routes = ", ".join(route for route, _ in missing)
                 print(f"entry     NOT PUBLISHED ({routes}): agent-browser-view install")
                 bad += len(missing)
@@ -340,9 +344,8 @@ def cmd_status(cfg):
 def cmd_published():
     """The address when the owner's view can be opened from the tailnet, else one line of why on stderr and exit 1.
 
-    The sign-in guard hook asks this on every sign-in page open, so it is read-only (no directory is made, nothing
-    is written), spends at most about 2 seconds however the box is wedged, and never raises: any failure to find out
-    is itself an answer ("not published"), because the guard only needs yes or no.
+    The sign-in guard asks on every matching page open. It needs a usable view, so check the listeners and that
+    an eligible device is allowed as well as the routes. Keep the check read-only and bounded to about two seconds.
     """
     deadline = time.monotonic() + 1.8
 
@@ -355,9 +358,28 @@ def cmd_published():
                 print("not published: the view is not installed on this box (agent-browser-view install)", file=sys.stderr)
                 return 1
         status = tailnet(left())
-        if unpublished(cfg, left()):
+        handlers, funnel = served_routes(cfg, status, left())
+        if funnel:
+            print(f"not published: port {cfg['port']} uses Tailscale Funnel", file=sys.stderr)
+            return 1
+        if unpublished(cfg, handlers):
             print("not published: the route is not on the tailnet yet (agent-browser-view install)", file=sys.stderr)
             return 1
+        # Importing the shared parser must not create a bytecode file during this read-only check.
+        sys.dont_write_bytecode = True
+        allowed = read_devices()
+        peers = [status["Self"], *(status.get("Peer") or {}).values()]
+        if not any(peer.get("ID") in allowed and not peer.get("Tags") for peer in peers):
+            print("not published: no allowed tailnet device (agent-browser-view allow NAME)", file=sys.stderr)
+            return 1
+        for part in ("web", "vnc", "api"):
+            try:
+                with socket.socket(socket.AF_UNIX) as probe:
+                    probe.settimeout(left())
+                    probe.connect(str(cfg[part]))
+            except OSError:
+                print(f"not published: the {part} service is not accepting connections", file=sys.stderr)
+                return 1
         print(url(cfg, status))
         return 0
     except NoTailscale as exc:
@@ -488,18 +510,26 @@ def cmd_install(cfg):
     if legacy(cfg):
         print("the browser and display still run outside the services: agent-browser-view cutover (closes every tab)")
     try:
-        tailnet()
+        status = tailnet()
     except NoTailscale as exc:
         print(f"The browser is running as a service on this box. The owner's view is not published, because {exc}.")
         print(f"To publish it later: {'install Tailscale and sign in to it' if exc.absent else 'sign in to Tailscale'}, "
               "run agent-browser-view install again, then agent-browser-view allow <device>.")
         return 0
-    # An upgrade or a retry can already have the web route. Publish only the missing routes.
+    # An upgrade or a retry can already have one route. Serve replaces matching mounts and changes
+    # a Funnel port to private, so refuse conflicts before publishing either route.
     try:
-        todo = unpublished(cfg)
+        handlers, funnel = served_routes(cfg, status)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"the services are running, but tailscale serve status failed: {str(getattr(exc, 'stderr', '') or exc).strip()[:200]}")
         return 1
+    if funnel:
+        raise RuntimeError(f"port {cfg['port']} already uses Tailscale Funnel; choose another AGENT_BROWSER_VIEW_PORT")
+    todo = unpublished(cfg, handlers)
+    for route, _ in todo:
+        if route in handlers or route + "/" in handlers:
+            raise RuntimeError(f"Tailscale route {route} on port {cfg['port']} is already in use; "
+                               "choose another AGENT_BROWSER_VIEW_PORT")
     commands = [["tailscale", "serve", "--bg", f"--https={cfg['port']}", "--set-path", route, f"unix:{target}"]
                 for route, target in todo]
     for i, command in enumerate(commands):

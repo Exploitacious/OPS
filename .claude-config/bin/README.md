@@ -1924,7 +1924,7 @@ Xvfb).
   own passkeys; each open page keeps its own authenticator. `plain`: full
   Chromium, ephemeral, nothing drawn over the page, the one for ordinary
   sign-ins. `plain` takes a name (`agent-browser start plain w1`,
-  `AGENT_BROWSER_NAME=w1 pkc ...`; 1 to 12 of a-z0-9) so parallel workers each
+  `AGENT_BROWSER_MODE=plain AGENT_BROWSER_NAME=w1 pkc ...`; 1 to 12 of a-z0-9) so parallel workers each
   get their own browser. One socket per instance under `$XDG_RUNTIME_DIR`
   (`agent-browser.sock`, `agent-browser-ext.sock`,
   `agent-browser-plain[-name].sock`), mode 600, with a PID file beside it. The
@@ -2032,9 +2032,10 @@ Xvfb).
     enabled on any box that has the apt packages; then, only where Tailscale is
     signed in, the `sudo tailscale serve` entries), `cutover` (replaces a view
     an agent started by hand; closes every tab once). `published` prints the
-    view address and exits 0 only when the units are installed, Tailscale is
-    signed in and both routes are on `tailscale serve`; otherwise it prints one
-    line of reason on stderr and exits 1. It writes nothing, never raises, and
+    view address and exits 0 when both private Serve routes are configured,
+    the view sockets accept connections, and an untagged tailnet device is on
+    the allow list. Otherwise it prints one line of reason on stderr and exits
+    1. It writes nothing, never raises, and
     spends at most about 2 seconds, because the guard asks it on every sign-in
     page open.
   - Tailscale, and so the view, is each owner's opt-in. Without it,
@@ -2083,8 +2084,9 @@ Xvfb).
     Tailscale signed in with HTTPS certificates on, and sudo once.
     `AGENT_BROWSER_VIEW_DISPLAY`, `_PORT`, `_NOVNC` and `_DEVICES` override the
     display, the tailnet port, the noVNC directory and the allow file. To turn
-    it off: `systemctl --user disable --now 'agent-browser-*.service'` and,
-    where it was published, `sudo tailscale serve --https=8443 off`.
+    it off: `systemctl --user disable --now 'agent-browser-*.service'`. If
+    you published the view, remove the `/api` and `/` routes that point to its
+    sockets. For each route, append `off` to its original Serve command.
 - Traps: a daemon dies if a client hangs up before its reply is written (EPIPE)
   unless the socket has an error handler; `tests/manual/agent-browser-test.py`
   runs that case against the real daemon and against a copy without the

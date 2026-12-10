@@ -362,11 +362,15 @@ tailscale serve` entries (the view and its `api/` path), and
 `agent-browser-view allow <device>` names each of the owner's devices that may
 open it. Where it is not, the view is the owner's later opt-in: sign in to
 Tailscale, run `agent-browser-view install` again, then `agent-browser-view
-allow <device>`. Nothing else changes when that happens.
+allow <device>`. If either route already serves something else or the port
+uses Tailscale Funnel, install leaves that configuration alone. Choose an
+unused port with `AGENT_BROWSER_VIEW_PORT` to publish the view.
 
-To turn it off on a box: `systemctl --user disable --now
-'agent-browser-*.service'` and, where the view was published, `sudo tailscale
-serve --https=8443 off`; then `agent-browser stop` each remaining instance
+To turn it off on a box, run `systemctl --user disable --now
+'agent-browser-*.service'`. If you published the view, check `tailscale serve
+status` for the `/api` and `/` routes that point to its sockets. Append `off`
+to the original Serve command for each of those routes. Then run
+`agent-browser stop` for each remaining instance
 (`agent-browser status` lists them), and delete the state directory and the
 three links in `~/.local/bin`. A rerun of `deploy.sh` makes the links again;
 move a file of your own to each path to keep them out. The sign-in guard
