@@ -16,6 +16,13 @@ prehistory is deliberately not part of it.
   without it exits 3 and the agent falls back to a bound task. The relay URL is stored 0600 and
   printed only to pass to the broker. Retire it when T3 lets a bound task deliver as a steer.
 
+## 2026-12-10: human checks are the agent's to clear
+
+- **The harness skill's browser section** now says an agent clears a "verify you are human" box or a
+  captcha itself and raises it to the owner only when it will not clear. Why: handing every check to
+  the owner stalls work on a click the agent can make, and a check that rejects the driven browser
+  loops for the owner as well, so the owner's click was never the fix there.
+
 ## 2026-12-09: the Chrome agent browser, and sign-ins go there
 
 - **A browser agents drive from the shell.** `agent-browser install` (once per Linux box) sets
