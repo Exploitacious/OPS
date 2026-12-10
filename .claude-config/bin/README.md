@@ -1836,8 +1836,7 @@ sign-in and portal work: it holds the owner's saved sessions, and the owner
 can step in through a shared view. T3's built-in browser
 (`mcp__t3-code__preview_open`, `preview_navigate`) is the fallback, for a
 person who has to step in when the owner's view of Chrome is not reachable.
-In the private harness OPS is ported from, a written rule for this failed at
-least six times in two weeks, so the hook blocks. It is a default, not a
+A written rule for this does not hold in practice, so the hook blocks. It is a default, not a
 security boundary: it fails open, and it never gets in the way of a dev
 server or a public lookup.
 

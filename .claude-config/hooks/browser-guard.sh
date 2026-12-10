@@ -12,9 +12,8 @@
 # WHY IT EXISTS (2026-12-09). The Chrome agent browser (`pkc`; bin/README.md, section
 # agent-browser) holds the owner's saved sign-ins and lets them step in through a shared
 # view. T3's built-in browser is headless-ish, has no saved sessions and no extensions, so a
-# sign-in there stalls on a person who cannot reach it. In the private harness this template
-# is ported from, a written rule to use Chrome first failed at least six times in two weeks,
-# so this one blocks.
+# sign-in there stalls on a person who cannot reach it. A written rule to use Chrome first
+# does not hold in practice, so this one blocks.
 #
 # WHEN IT BLOCKS. All three must hold: the URL matches browser-guard.conf (sign-in or portal
 # work; a URL that matches nothing, a local address or a dev server never blocks), the
