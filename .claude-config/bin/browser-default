@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""browser-default: which browser this T3 thread uses for sign-in and portal work.
+
+  browser-default builtin --words "<the owner's exact words>"   use T3's built-in browser (12 hours)
+  browser-default chrome                                        back to the default: the Chrome agent browser
+  browser-default status                                        what this thread has, and for how long
+
+The default is the Chrome agent browser (`pkc`), enforced by hooks/browser-guard.sh. Only the owner
+can ask for the built-in browser, in their own words, and the words are recorded here: run `builtin`
+when they have said so, never on your own judgment. The marker is per thread (T3CODE_THREAD_ID, else
+CLAUDE_CODE_SESSION_ID), kept under ${OPS_STATE_DIR:-~/.local/state/ops}/browser-guard/ as a
+mode 600 file, and the guard honors it while it is under 12 hours old. The key and the directory are
+the same rule as hooks/browser-guard.py thread_key() and state_dir(); the selftest writes a marker with
+this command and reads it back through the guard, so the two cannot drift apart unseen.
+
+See bin/README.md, section browser-guard. Exit 0 done, 1 a failed write, 2 bad usage or no thread key.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+TTL_SECONDS = 12 * 3600  # keep equal to browser-guard.py
+TAG = "browser-guard"
+
+
+def state_dir():
+    base = os.environ.get("OPS_STATE_DIR") or os.path.join(os.path.expanduser("~"), ".local", "state", "ops")
+    return os.path.join(base, "browser-guard")
+
+
+def thread_key():
+    key = os.environ.get("T3CODE_THREAD_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", key.strip())[:128]
+
+
+def log(message):
+    # One syslog line, so the owner can see when and why the default was set aside. A missing logger
+    # is reported, not hidden: the marker is still written.
+    try:
+        subprocess.run(["logger", "-t", TAG, "--", message], check=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as e:
+        sys.stderr.write("browser-default: could not write the log line (%s)\n" % e)
+
+
+def need_key():
+    key = thread_key()
+    if not key:
+        sys.stderr.write("browser-default: no thread key (T3CODE_THREAD_ID and CLAUDE_CODE_SESSION_ID are both unset); "
+                         "the marker belongs to one thread\n")
+        sys.exit(2)
+    return key
+
+
+def cmd_builtin(args):
+    words = None
+    if len(args) == 2 and args[0] == "--words":
+        words = args[1].strip()
+    if not words:
+        sys.stderr.write('usage: browser-default builtin --words "<the owner\'s exact words>"\n')
+        return 2
+    key = need_key()
+    d = state_dir()
+    path = os.path.join(d, key)
+    body = json.dumps({"words": words, "at": int(time.time()), "at_iso": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "key": key}) + "\n"
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        os.chmod(path, 0o600)
+    except OSError as e:
+        sys.stderr.write("browser-default: cannot write %s: %s\n" % (path, e))
+        return 1
+    log("thread %s: built-in browser allowed for 12 hours; owner's words: %s" % (key, words[:200]))
+    print("built-in browser allowed for this thread for 12 hours (%s)" % path)
+    return 0
+
+
+def cmd_chrome(args):
+    if args:
+        sys.stderr.write("usage: browser-default chrome\n")
+        return 2
+    key = need_key()
+    path = os.path.join(state_dir(), key)
+    try:
+        os.unlink(path)
+        removed = True
+    except FileNotFoundError:
+        removed = False
+    except OSError as e:
+        sys.stderr.write("browser-default: cannot remove %s: %s\n" % (path, e))
+        return 1
+    if removed:
+        log("thread %s: back to the Chrome agent browser default" % key)
+    print("Chrome agent browser is the default for this thread" + ("" if removed else " (it already was)"))
+    return 0
+
+
+def cmd_status(args):
+    if args:
+        sys.stderr.write("usage: browser-default status\n")
+        return 2
+    key = need_key()
+    path = os.path.join(state_dir(), key)
+    try:
+        age = time.time() - os.stat(path).st_mtime
+    except FileNotFoundError:
+        print("chrome: the Chrome agent browser is the default for this thread")
+        return 0
+    except OSError as e:
+        sys.stderr.write("browser-default: cannot read %s: %s\n" % (path, e))
+        return 1
+    if age >= TTL_SECONDS:
+        print("chrome: a built-in browser marker exists but is %.1f hours old (over 12), so it no longer applies" % (age / 3600))
+        return 0
+    try:
+        with open(path, encoding="utf-8") as fh:
+            words = json.load(fh).get("words", "")
+    except (OSError, ValueError):
+        words = "(unreadable)"
+    print("builtin: the owner allowed the built-in browser %.1f hours ago, %.1f hours left; their words: %s"
+          % (age / 3600, (TTL_SECONDS - age) / 3600, words))
+    return 0
+
+
+def main(argv):
+    cmds = {"builtin": cmd_builtin, "chrome": cmd_chrome, "status": cmd_status}
+    if len(argv) < 2 or argv[1] not in cmds:
+        sys.stderr.write(__doc__.split("\n\n")[0] + "\n")
+        return 2
+    return cmds[argv[1]](argv[2:])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

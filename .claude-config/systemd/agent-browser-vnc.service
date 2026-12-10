@@ -1,0 +1,18 @@
+[Unit]
+Description=Agent browser view: the picture (x11vnc on a private socket, no TCP port)
+# Restarting this never touches the browser. It waits for the display and comes back by itself when one returns.
+StartLimitIntervalSec=0
+After=agent-browser-display.service agent-browser-ext.service
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/agent-browser/view.env
+ExecStart=@BIN@ run vnc
+# x11vnc can sit on SIGTERM for a minute with a viewer attached (seen 2026-12-04); it holds nothing worth a
+# clean exit, so it gets three seconds.
+TimeoutStopSec=3
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent browser</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#22242a">
+<!-- The view's front page (agent-browser-view copies it over noVNC's files as index.html). It replaces noVNC's own
+     page: the clipboard stays in step with the remote browser (HTTPS, or an origin the browser is told to trust),
+     and through api/ (agent-browser/view_api.py) it shows whose tab is whose, which thread needs the owner, and
+     gives the owner a switch that pauses the agents, a size control, a screenshot and a file drop. Every path is
+     relative, so the page works at / and under a path. The manifest and icon (agent-browser-view copies both into the
+     web root) are what make Edge's "Apps > Install this site as an app" offer a window of its own; they pass the same
+     device check as every other file, and a browser fetching them from the owner's own device passes it. -->
+<style>
+  :root { --bg: #17181c; --bar: #22242a; --line: #33363f; --ink: #dcdde3; --dim: #9698a4; --accent: #6ea8ff; --warn: #e0a72e; --ok: #45b074; --bad: #e0645a; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); font: 14px/1.3 system-ui, "Segoe UI", sans-serif; overflow: hidden; }
+  body { display: flex; flex-direction: column; }
+  button, select { font: inherit; color: var(--ink); background: #2c2f37; border: 1px solid var(--line); border-radius: 6px; padding: 5px 11px; cursor: pointer; }
+  button:hover, select:hover { border-color: #555a68; }
+  #bar { display: flex; align-items: center; gap: 10px; padding: 7px 12px; background: var(--bar); border-bottom: 1px solid var(--line); white-space: nowrap; }
+  #bar.driving { background: #3a2f16; }
+  .dot::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--c, var(--warn)); }
+  #state.act { color: var(--warn); cursor: pointer; text-decoration: underline; }
+  .notice { color: var(--warn); } .notice.ok { color: var(--ink); }
+  .grow { flex: 1; min-width: 0; }
+  #drive.on { background: var(--warn); color: #1b1400; border-color: var(--warn); font-weight: 600; }
+  #tabs { display: flex; gap: 6px; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  .tab { display: flex; gap: 6px; align-items: baseline; flex: 0 1 auto; min-width: 70px; max-width: 240px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 5px; background: #272a31; cursor: pointer; }
+  .tab.front { border-color: var(--accent); background: #26344d; }
+  .tab.asking { border-color: var(--warn); animation: pulse 1.2s ease-in-out infinite; }
+  .tab b { font-weight: 600; color: var(--accent); } .tab.asking b { color: var(--warn); }
+  .tab span { overflow: hidden; text-overflow: ellipsis; color: var(--dim); } .tab b { flex: none; }
+  @keyframes pulse { 50% { background: #4a3a12; } }
+  #asks { background: #3a2f16; border-bottom: 1px solid var(--warn); }
+  #asks:empty { display: none; }
+  .ask { display: flex; gap: 10px; align-items: center; padding: 6px 12px; }
+  .ask b { color: var(--warn); }
+  #screen { flex: 1; min-height: 0; position: relative; }
+  #drop { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(23, 24, 28, .85); border: 3px dashed var(--accent); font-size: 18px; z-index: 5; pointer-events: none; }
+  #filesbox { position: absolute; right: 10px; top: 6px; width: 380px; max-height: 70%; overflow: auto; display: none; background: var(--bar); border: 1px solid var(--line); border-radius: 6px; padding: 10px; z-index: 6; box-shadow: 0 6px 24px rgba(0,0,0,.5); }
+  #filesbox h4 { margin: 8px 0 4px; font-size: 12px; color: var(--dim); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  #filesbox a { color: var(--accent); text-decoration: none; } #filesbox div.f { display: flex; justify-content: space-between; gap: 10px; padding: 2px 0; }
+  #filesbox code { color: var(--dim); font-size: 12px; }
+  #toast { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); background: #000c; padding: 6px 14px; border-radius: 6px; display: none; z-index: 7; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <span id="state" class="dot">connecting</span>
+  <div id="tabs"></div>
+  <button id="drive" title="Pause every agent's clicks and typing while you use the browser. Ends by itself.">I'm driving</button>
+  <select id="size" title="Size of the remote browser. A size that fits your window is sharpest."></select>
+  <button id="shot" title="Save the current screen as a PNG on this computer">Screenshot</button>
+  <button id="filesbtn" title="Files: drop a file anywhere on the page to hand it to the remote browser">Files</button>
+</div>
+<div id="asks"></div>
+<div id="screen">
+  <div id="drop">Drop to send the file to the remote browser</div>
+  <div id="filesbox"></div>
+  <div id="toast"></div>
+</div>
+<script type="module">
+import RFB from './core/rfb.js';
+
+const $ = id => document.getElementById(id);
+const screen = $('screen');
+const api = path => new URL('api/' + path, location.href).href;
+const socketUrl = new URL('websockify', location.href);
+socketUrl.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+const canClip = window.isSecureContext && !!navigator.clipboard;
+let rfb = null, lastToRemote = null, lastFromRemote = null, last = null, seenAsks = new Set(), toastTimer = 0;
+
+// One status for everything: green "connected" only when the picture, the controls and the clipboard are all
+// fine; otherwise the first thing that is not, in amber. A clipboard problem is a click away from fixed.
+const health = { link: 'connecting', api: '', clip: '' };
+function paint() {
+  const problem = health.link !== 'connected' ? health.link : health.api || health.clip;
+  $('state').textContent = problem || 'connected';
+  $('state').style.setProperty('--c', problem ? 'var(--warn)' : 'var(--ok)');
+  $('state').classList.toggle('act', !!problem && problem === health.clip);
+  $('state').title = problem === health.clip && problem ? 'Click to let this page share your clipboard with the remote browser' : '';
+}
+function show(text) { health.link = text; paint(); }
+function toast(text) { const t = $('toast'); t.textContent = text; t.style.display = 'block'; clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.style.display = 'none'; }, 3500); }
+const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
+async function post(path, body, raw) {
+  const r = await fetch(api(path), { method: 'POST', headers: raw ? { 'X-View': '1' } : { 'X-View': '1', 'Content-Type': 'application/json' }, body: raw || JSON.stringify(body) });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || r.statusText);
+  return data;
+}
+
+// ---- the picture and the clipboard --------------------------------------------------------------------------
+// The browser decides whether this page may read the clipboard, and says nothing when it refuses. So the bar
+// shows the browser's own answer, a click on it asks (a click is what makes the browser show its prompt), and a
+// failure is said out loud instead of swallowed.
+function clipLabel(text, bad) { health.clip = bad ? text : ''; paint(); }
+async function clipState() {
+  if (!canClip) return clipLabel('Clipboard not shared (needs HTTPS)', true);
+  let state = 'unknown';
+  try { state = (await navigator.permissions.query({ name: 'clipboard-read' })).state; } catch (e) { /* a browser without this query */ }
+  if (state === 'denied') clipLabel('Clipboard blocked by the browser: allow it from the icon in the address bar', true);
+  else if (state === 'prompt') clipLabel('Clipboard: click here to allow', true);
+  else clipLabel('Clipboard shared');
+  return state;
+}
+async function pushLocal(loud) {
+  if (!canClip || !rfb || !document.hasFocus()) return;
+  try {
+    const text = await navigator.clipboard.readText();
+    if (text && text !== lastToRemote && text !== lastFromRemote) { rfb.clipboardPasteFrom(text); lastToRemote = text; }
+    if (loud === true) { clipState(); toast('Clipboard is shared with the remote browser'); }
+  } catch (e) {
+    clipState();
+    if (loud === true) toast('The browser refused clipboard access: ' + e.message);
+  }
+}
+clipState();
+if (canClip && navigator.permissions) navigator.permissions.query({ name: 'clipboard-read' }).then(p => { p.onchange = clipState; }).catch(() => {});
+$('state').onclick = () => { if (health.clip) pushLocal(true); };
+window.addEventListener('focus', () => pushLocal());
+screen.addEventListener('mouseenter', () => pushLocal());
+// Ctrl or Cmd going down is the last moment before a paste: hand over the clipboard now, ahead of the V.
+window.addEventListener('keydown', e => { if (e.key === 'Control' || e.key === 'Meta') pushLocal(); }, true);
+function connect() {
+  show('connecting');
+  rfb = new RFB(screen, socketUrl.href);
+  rfb.scaleViewport = true;
+  // A new connection may be a new VNC server that has never seen the clipboard: send it again.
+  rfb.addEventListener('connect', () => { show('connected'); lastToRemote = null; rfb.focus(); pushLocal(); });
+  rfb.addEventListener('disconnect', () => { rfb = null; show('reconnecting'); setTimeout(connect, 1500); });
+  rfb.addEventListener('clipboard', async e => {
+    lastFromRemote = e.detail.text;
+    if (canClip) try { await navigator.clipboard.writeText(e.detail.text); } catch (err) { if (document.hasFocus()) toast('Could not copy from the remote browser: ' + err.message); }
+  });
+}
+connect();
+
+// ---- tabs, asks, lights: one poll ---------------------------------------------------------------------------
+function label(p) { return p.tab || (p.tab === '' ? 'shared' : 'unowned'); }
+function showPage(id) { return post('front', { id }).then(poll).catch(e => { toast(e.message); poll(); }); }
+function render(s) {
+  const asking = new Map(s.asks.map(a => [a.tab, a]));
+  $('tabs').replaceChildren(...s.pages.map(p => {
+    const node = el('div', { className: 'tab' + (p.front ? ' front' : '') + (asking.has(p.tab) ? ' asking' : ''), title: p.url },
+      el('b', {}, label(p)), el('span', {}, p.title || p.url.replace(/^https?:\/\//, '')));
+    node.onclick = () => showPage(p.id);
+    return node;
+  }));
+  $('asks').replaceChildren(...s.asks.map(a =>
+    el('div', { className: 'ask' }, el('b', {}, a.tab + ' needs you'), el('span', { className: 'grow' }, a.message),
+      el('button', { disabled: !a.pageId, onclick: () => showPage(a.pageId) }, 'Show tab'),
+      el('button', { onclick: () => post('dismiss', { id: a.id }).then(poll).catch(e => toast(e.message)) }, 'Dismiss'))),
+    ...Object.values(s.lights || {}).filter(l => l.text).map(l => el('div', { className: 'ask notice ' + (l.level || '') }, l.text)));
+  const fresh = s.asks.filter(a => !seenAsks.has(a.id));
+  for (const a of fresh) {
+    seenAsks.add(a.id);
+    if ('Notification' in window && Notification.permission === 'granted' && !document.hasFocus()) {
+      const n = new Notification(a.tab + ' needs you in the agent browser', { body: a.message, tag: 'ask-' + a.id });
+      n.onclick = () => { window.focus(); n.close(); };
+    }
+  }
+  document.title = s.asks.length ? `(${s.asks.length}) Needs you: agent browser` : 'Agent browser';
+  const left = s.hold.on ? Math.max(0, Math.round((s.hold.until - s.now) / 60000)) : 0;
+  $('drive').classList.toggle('on', s.hold.on);
+  $('bar').classList.toggle('driving', s.hold.on);
+  if (s.hold.pending) $('drive').textContent = 'Waiting for agent commands to finish (click to cancel)';
+  else $('drive').textContent = s.hold.on ? `Driving: agents paused, ${left} min left (click to hand back)` : "I'm driving";
+  const cur = `${s.view.w}x${s.view.h}`;
+  if ($('size').dataset.cur !== cur) {
+    const sizes = ['1280x900', '1600x1000', '1920x1080'];
+    if (!sizes.includes(cur)) sizes.push(cur);
+    $('size').replaceChildren(...sizes.map(v => el('option', { value: v, selected: v === cur }, v === '1280x900' ? '1280 x 900 (default)' : v.replace('x', ' x '))), el('option', { value: 'fit' }, 'Fit my window'));
+    $('size').dataset.cur = cur;
+  }
+  $('filesbtn').textContent = s.files.out.length ? `Files (${s.files.out.length})` : 'Files';
+  if ($('filesbox').style.display === 'block') renderFiles(s);
+}
+let pollSeq = 0;
+async function poll() {
+  const mine = ++pollSeq;
+  try {
+    const r = await fetch(api('state'), { cache: 'no-store' });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+    const fresh = await r.json();
+    if (mine !== pollSeq) return;   // a later poll has already been sent: do not paint an older answer over it
+    last = fresh;
+    render(last);
+    health.api = ''; paint();
+  } catch (e) { health.api = 'Controls offline: ' + e.message; paint(); }
+}
+poll();
+setInterval(poll, 2000);
+
+// ---- the owner's controls -----------------------------------------------------------------------------------
+// One browser prompt at a time: the clipboard's first, notifications on a later click.
+document.addEventListener('click', async () => { if ('Notification' in window && Notification.permission === 'default' && await clipState() !== 'prompt') Notification.requestPermission(); });
+$('drive').onclick = () => post('hold', { on: !(last && last.hold.on), minutes: 10 }).then(poll).catch(e => toast(e.message));
+$('size').onchange = async () => {
+  let [w, h] = $('size').value.split('x').map(Number);
+  if ($('size').value === 'fit') {
+    const frame = (last && last.frame) || { w: 0, h: 90 };
+    w = Math.min(2400, Math.max(800, Math.floor(screen.clientWidth - frame.w)));
+    h = Math.min(1300, Math.max(600, Math.floor(screen.clientHeight - frame.h)));
+  }
+  toast(`Resizing the remote browser to ${w} x ${h}`);
+  try { await post('size', { w, h }); } catch (e) { toast(e.message); }
+  $('size').dataset.cur = '';
+  poll();
+};
+$('shot').onclick = () => {
+  if (!rfb) return toast('Not connected');
+  const front = last && last.pages.find(p => p.front);
+  const now = new Date();   // the owner's local time, as they will look for it in a ticket
+  const stamp = new Date(now - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19).replace(/[:T]/g, '-');
+  el('a', { href: rfb.toDataURL('image/png'), download: `agent-browser-${front ? label(front) : 'screen'}-${stamp}.png` }).click();
+};
+function renderFiles(s) {
+  const size = n => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.ceil(n / 1024) + ' KB';
+  const rows = (list, link) => list.length ? list.map(f => el('div', { className: 'f' }, link ? el('a', { href: api('files/' + encodeURIComponent(f.name)), download: f.name }, f.name) : el('span', {}, f.name), el('code', {}, size(f.size))))
+    : [el('code', {}, 'none')];
+  $('filesbox').replaceChildren(el('h4', {}, 'Downloaded by the remote browser (click to save here)'), ...rows(s.files.out, true),
+    el('h4', {}, 'Sent to the remote browser (drop a file anywhere)'), ...rows(s.files.in, false),
+    el('h4', {}, 'Where they are on the box'), el('code', {}, s.files.folder + '/in'));
+}
+$('filesbtn').onclick = () => { const box = $('filesbox'); box.style.display = box.style.display === 'block' ? 'none' : 'block'; if (last) renderFiles(last); };
+let dragDepth = 0;
+window.addEventListener('dragenter', e => { if (e.dataTransfer && [...e.dataTransfer.types].includes('Files')) { dragDepth++; $('drop').style.display = 'flex'; e.preventDefault(); } });
+window.addEventListener('dragover', e => e.preventDefault());
+window.addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; $('drop').style.display = 'none'; } });
+window.addEventListener('drop', async e => {
+  e.preventDefault(); dragDepth = 0; $('drop').style.display = 'none';
+  for (const file of e.dataTransfer.files) {
+    toast(`Sending ${file.name}`);
+    try { const r = await post('upload?name=' + encodeURIComponent(file.name), null, file); toast(`${r.name} is on the box: ${r.saved}`); }
+    catch (err) { toast(`${file.name}: ${err.message}`); }
+  }
+  poll();
+});
+</script>
+</body>
+</html>

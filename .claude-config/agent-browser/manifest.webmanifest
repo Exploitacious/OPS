@@ -1,0 +1,13 @@
+{
+  "name": "Agent browser",
+  "short_name": "Agent browser",
+  "description": "The shared browser the agents on this box drive, and your view of it.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#17181c",
+  "theme_color": "#22242a",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

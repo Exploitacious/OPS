@@ -1,0 +1,15 @@
+[Unit]
+Description=Agent browser view: the page's API (tabs, asks, the driving switch, files)
+# Restarting this never touches the browser. tailscale serve publishes its socket under api/ beside the view.
+StartLimitIntervalSec=0
+After=agent-browser-ext.service
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/agent-browser/view.env
+ExecStart=@BIN@ run api
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

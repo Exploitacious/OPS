@@ -1,0 +1,15 @@
+[Unit]
+Description=Agent browser view: the web page (noVNC behind the tailnet device check)
+# Restarting this never touches the browser. tailscale serve publishes its socket on the tailnet.
+StartLimitIntervalSec=0
+After=agent-browser-vnc.service
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/agent-browser/view.env
+ExecStart=@BIN@ run web
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

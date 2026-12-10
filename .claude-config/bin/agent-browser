@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+# agent-browser: start, stop and list the browsers an agent drives with `pkc` (README.md section "agent-browser").
+#   agent-browser start [mode] [name]   mode ext (default), virtual or plain; name (plain only) gives a parallel instance its own socket
+#   agent-browser stop  [mode] [name]   quit the instance, wait for its socket to go (ext is a service where the view is installed: refused)
+#   agent-browser status                every agent-browser socket in the private runtime directory, live or stale
+#   agent-browser install [--no-browsers]   node dependencies, the two Chromium builds, and the apt packages the shared view needs (printed, never installed)
+# Environment: AGENT_BROWSER_HOME (state: profiles, ext/*, logs, node_modules; default ~/.local/share/agent-browser),
+# XDG_RUNTIME_DIR (sockets), DISPLAY (draw the full builds there instead of running headless).
+set -euo pipefail
+umask 077
+
+HERE="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+SRC="$HERE/../agent-browser"
+STATE="${AGENT_BROWSER_HOME:-$HOME/.local/share/agent-browser}"
+
+die() { echo "agent-browser: $1" >&2; exit "${2:-1}"; }
+usage() { sed -n '2,8p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+need_node() { command -v node >/dev/null || die "node is not installed"; }
+
+# select MODE [NAME]: validate and export the instance the daemon and pkc read; prints nothing.
+select_instance() {
+  [ "$#" -le 2 ] || usage
+  MODE="${1:-ext}"; NAME="${2:-}"
+  case "$MODE" in ext|virtual|plain) ;; *) die "mode must be ext, virtual or plain, not '$MODE'" 2 ;; esac
+  if [ -n "$NAME" ]; then
+    [ "$MODE" = plain ] || die "a name only applies to plain instances" 2
+    [[ "$NAME" =~ ^[a-z0-9]{1,12}$ ]] || die "name must be 1 to 12 characters of a-z and 0-9" 2
+  fi
+  export AGENT_BROWSER_MODE="$MODE" AGENT_BROWSER_HOME="$STATE"
+  if [ -n "$NAME" ]; then export AGENT_BROWSER_NAME="$NAME"; else unset AGENT_BROWSER_NAME; fi
+  # sock.js is the one place that turns the environment into paths; ask it rather than rebuild the names here.
+  local paths
+  local -a P
+  need_node
+  paths="$(node -e 'try { const i = require(process.argv[1]).instance(); console.log(i.sock + "\n" + i.pidfile); } catch (e) { console.error("agent-browser: " + e.message); process.exit(2); }' "$SRC/sock.js")"
+  mapfile -t P <<<"$paths"
+  SOCK="${P[0]}"; PIDFILE="${P[1]}"
+  LOG="$STATE/pkb.log"
+  if [ "$MODE" != virtual ]; then LOG="$STATE/pkb-$MODE${NAME:+-$NAME}.log"; fi
+}
+lock_control() {
+  # The daemon has its own lifetime lock. This lock serializes start and stop callers.
+  exec 9>>"$SOCK.ctl"
+  flock -x 9
+}
+# probe: live, dead or unknown. `ping` is answered by this daemon; a daemon started before ping existed answers
+# "unknown command" (pkc exit 1), and that still means it is alive, so only a refused connection (pkc exit 2)
+# counts as dead. A timeout or a dropped connection is unknown, and nothing is deleted on unknown.
+probe() {
+  local rc=0
+  # The probe asks about the instance, never a tab: a bad AGENT_BROWSER_TAB in the caller makes pkc exit 2, which
+  # would read as dead and let start or stop clear a live daemon's socket. T3CODE_THREAD_ID goes too: it would make
+  # pkc derive a tab, and a daemon older than named tabs answers that with an error that is not a liveness answer.
+  env -u AGENT_BROWSER_TAB -u T3CODE_THREAD_ID timeout 2 "$HERE/pkc" ping >/dev/null 2>&1 || rc=$?
+  case "$rc" in 0|1) echo live ;; 2) echo dead ;; *) echo unknown ;; esac
+}
+daemon_pid() { # The pid file is for display only.
+  local p; p="$(cat "$PIDFILE" 2>/dev/null || true)"
+  if [[ "$p" =~ ^[1-9][0-9]*$ ]]; then echo "$p"; fi
+}
+peer() {
+  # Authenticate the process behind the actual socket. A pidfd keeps a later PID
+  # reuse from redirecting a signal. The held connection lets us detect exit
+  # between SO_PEERCRED and pidfd_open, including for a legacy daemon.
+  python3 - "$1" "$SOCK" "$SRC/pkb.js" "$STATE/pkb.js" <<'PY'
+import os
+from pathlib import Path
+import select
+import signal
+import socket
+import stat
+import struct
+import sys
+
+action, sock, *scripts = sys.argv[1:]
+try:
+    meta = os.lstat(sock)
+    if not stat.S_ISSOCK(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
+        raise ValueError("socket is not private and owned by this user")
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(2)
+        conn.connect(sock)
+        pid, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if pid <= 0 or uid != os.getuid():
+            raise ValueError("socket peer does not belong to this user")
+        fd = os.pidfd_open(pid)
+        poll = select.poll()
+        poll.register(conn, select.POLLRDHUP | select.POLLHUP | select.POLLERR)
+        proc = Path(f"/proc/{pid}")
+        argv = (proc / "cmdline").read_bytes().split(b"\0")
+        if len(argv) < 2 or os.path.basename(argv[0]) not in (b"node", b"nodejs"):
+            raise ValueError("socket peer is not a browser daemon")
+        script = (proc / "cwd" / os.fsdecode(argv[1])).resolve()
+        if script not in [Path(p).resolve() for p in scripts] or poll.poll(0):
+            raise ValueError("could not establish browser daemon identity")
+        token = os.environb.get(b"AGENT_BROWSER_VIEW_TOKEN")
+        peer_env = (proc / "environ").read_bytes().split(b"\0") if token or action == "quit" else []
+        if token and b"AGENT_BROWSER_VIEW_TOKEN=" + token not in peer_env:
+            sys.exit(4)
+        if action == "quit":
+            # A shell can reach the socket even if it cannot reach the user systemd bus. Check the peer before
+            # trying quit, since its refusal would otherwise lead to the SIGTERM fallback below.
+            if any(item.startswith(b"AGENT_BROWSER_SERVICE=") and item != b"AGENT_BROWSER_SERVICE=" for item in peer_env):
+                sys.exit(5)
+            conn.sendall(b'{"cmd":"quit","args":[]}')
+            conn.shutdown(socket.SHUT_WR)
+            try:
+                while conn.recv(4096):
+                    pass
+            except TimeoutError:
+                pass
+            exited = select.poll()
+            exited.register(fd, select.POLLIN)
+            if not exited.poll(20000):
+                try:
+                    signal.pidfd_send_signal(fd, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                if not exited.poll(10000):
+                    raise ValueError("browser daemon did not stop after quit and SIGTERM")
+except (AttributeError, OSError, ValueError) as e:
+    print(f"agent-browser: {e}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+cmd_start() {
+  select_instance "$@"
+  lock_control
+  case "$(probe)" in
+    live)
+      [ -z "${AGENT_BROWSER_VIEW_TOKEN:-}" ] || die "extension browser is already running outside this view"
+      echo "already running: $MODE${NAME:+ $NAME} pid $(daemon_pid) $SOCK"; return 0 ;;
+    unknown) die "$MODE${NAME:+ $NAME} did not answer a probe; leaving $SOCK alone" ;;
+  esac
+  # Where agent-browser-view runs the ext browser as a service, a standalone start here would take the socket
+  # first during a service restart and leave the unit failing. Start the unit instead.
+  if [ "$MODE" = ext ] && [ -z "${AGENT_BROWSER_VIEW_TOKEN:-}" ] && systemctl --user is-enabled --quiet agent-browser-ext.service 2>/dev/null; then
+    systemctl --user start agent-browser-ext.service || die "could not start agent-browser-ext.service"
+    local until=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$until" ]; do
+      if [ "$(probe)" = live ]; then echo "started: ext (service agent-browser-ext.service) pid $(daemon_pid) $SOCK"; return 0; fi
+      sleep 0.25
+    done
+    die "agent-browser-ext.service did not answer within 60 s (journalctl --user -u agent-browser-ext.service)"
+  fi
+  [ -d "$STATE/node_modules/playwright-core" ] || die "playwright-core is not installed under $STATE (run: agent-browser install)"
+  if [ -e "$LOG" ] || [ -L "$LOG" ]; then
+    [[ -f "$LOG" && ! -L "$LOG" && -O "$LOG" ]] || die "log is not an owned regular file: $LOG"
+    chmod 600 -- "$LOG"
+  fi
+  : >"$LOG"
+  # No `cd X && cmd &` here: that backgrounds the whole and-list, and its subshell would hold this command's stdout
+  # open for as long as the daemon lives, hanging any caller that reads the output to the end.
+  setsid nohup node "$SRC/pkb.js" >"$LOG" 2>&1 </dev/null 9>&- &
+  local deadline=$((SECONDS + 60))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if [ "$(probe)" = live ]; then
+      if [ -n "${AGENT_BROWSER_VIEW_TOKEN:-}" ]; then peer check || die "extension browser did not start under this view"; fi
+      echo "started: $MODE${NAME:+ $NAME} pid $(daemon_pid) $SOCK (log $LOG)"; return 0
+    fi
+    if grep -q '^FATAL' "$LOG" 2>/dev/null; then die "$MODE${NAME:+ $NAME} did not start: $(grep -m1 '^FATAL' "$LOG") (log $LOG)"; fi
+    sleep 0.25
+  done
+  die "$MODE${NAME:+ $NAME} did not answer within 60 s (log $LOG): $(tail -n 3 "$LOG" 2>/dev/null | tr '\n' ' ')"
+}
+
+cmd_stop() {
+  select_instance "$@"
+  lock_control
+  if [ ! -S "$SOCK" ]; then echo "not running: $MODE${NAME:+ $NAME}"; return 0; fi
+  local st; st="$(probe)"
+  if [ "$st" != dead ]; then
+    local rc=0
+    peer quit || rc=$?
+    if [ "$rc" = 4 ]; then echo "extension browser belongs to another session"; return 0; fi
+    if [ "$rc" = 5 ]; then die "the browser is a service and stays up; close your own tab with pkc closepage" 4; fi
+    [ "$rc" = 0 ] || die "could not stop the browser listening on $SOCK"
+    echo "stopped: $MODE${NAME:+ $NAME}"
+    return 0
+  fi
+  # Recheck while holding the lifetime lock so a direct daemon launch cannot
+  # replace the stale socket between the probe and unlink.
+  exec 8>>"$SOCK.lock"
+  flock -nx 8 || die "$MODE${NAME:+ $NAME} is starting or stopping"
+  [ "$(probe)" = dead ] || die "$SOCK changed during stop"
+  rm -f -- "$SOCK" "$PIDFILE"
+  echo "removed stale socket: $SOCK"
+}
+
+cmd_status() {
+  [ "$#" -eq 0 ] || usage
+  need_node
+  local run_dir
+  run_dir="$(node -e 'try { console.log(require(process.argv[1]).runtimeDir(process.env)); } catch (e) { console.error("agent-browser: " + e.message); process.exit(2); }' "$SRC/sock.js")"
+  shopt -s nullglob
+  local f base rest mode name state any=0
+  for f in "$run_dir"/agent-browser*.sock; do
+    base="${f##*/}"; rest="${base#agent-browser}"; rest="${rest%.sock}"
+    case "$rest" in
+      "") mode=virtual; name="" ;;
+      -ext) mode=ext; name="" ;;
+      -plain) mode=plain; name="" ;;
+      -plain-?*) mode=plain; name="${rest#-plain-}" ;;
+      *) continue ;;
+    esac
+    if [ -n "$name" ] && ! [[ "$name" =~ ^[a-z0-9]{1,12}$ ]]; then echo "ignored (not a name this command makes): $f"; continue; fi
+    any=1
+    select_instance "$mode" "$name"
+    case "$(probe)" in
+      live) state="live pid $(daemon_pid || true)" ;;
+      dead) state="stale (nothing answers)" ;;
+      *) state="unknown (no reply to a probe)" ;;
+    esac
+    printf '%-8s %-12s %s  %s\n' "$mode" "${name:--}" "$state" "$f"
+  done
+  [ "$any" = 1 ] || echo "no agent browser sockets under $run_dir"
+}
+
+cmd_install() {
+  [ "$#" -le 1 ] || usage
+  local browsers=1
+  case "${1:-}" in "") ;; --no-browsers) browsers=0 ;; *) usage ;; esac
+  if ! command -v node >/dev/null || ! command -v npm >/dev/null; then
+    die "node and npm are required (node 20 or newer)"
+  fi
+  [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 20 ] || die "node 20 or newer is required, found $(node --version)"
+  mkdir -p "$STATE"
+  # The lockfile pins playwright-core; the install lives in the state directory, where the daemon looks first.
+  cp "$SRC/package.json" "$SRC/package-lock.json" "$STATE/"
+  (cd "$STATE" && npm ci --omit=dev --no-audit --no-fund)
+  local version
+  version="$(node -p 'require(process.argv[1]).version' "$(realpath "$STATE/node_modules/playwright-core/package.json")")"
+  echo "node dependencies installed in $STATE/node_modules (playwright-core $version)"
+  if [ "$browsers" = 1 ]; then
+    node "$STATE/node_modules/playwright-core/cli.js" install chromium chromium-headless-shell
+  else
+    echo "browser builds skipped (--no-browsers)"
+  fi
+  local missing=()
+  command -v Xvfb >/dev/null || missing+=(xvfb)
+  command -v xauth >/dev/null || missing+=(xauth)
+  command -v x11vnc >/dev/null || missing+=(x11vnc)
+  command -v websockify >/dev/null || missing+=(websockify)
+  [ -d /usr/share/novnc ] || missing+=(novnc)
+  if [ "${#missing[@]}" -gt 0 ]; then
+    echo "the shared view (agent-browser-view) also needs these apt packages, which this command never installs: xvfb xauth x11vnc novnc websockify"
+    echo "missing here: ${missing[*]}"
+    echo "run by hand: sudo apt install ${missing[*]}"
+  else
+    echo "the shared view's packages (xvfb xauth x11vnc novnc websockify) are present"
+  fi
+  echo "if Chromium will not start for a missing system library, run by hand: sudo node $STATE/node_modules/playwright-core/cli.js install-deps chromium"
+}
+
+case "${1:-}" in
+  start) shift; cmd_start "$@" ;;
+  stop) shift; cmd_stop "$@" ;;
+  status) shift; cmd_status "$@" ;;
+  install) shift; cmd_install "$@" ;;
+  *) usage ;;
+esac
