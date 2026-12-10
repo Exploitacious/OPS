@@ -4,6 +4,35 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2026-12-09: the Chrome agent browser, and sign-ins go there
+
+- **A browser agents drive from the shell.** `agent-browser install` (once per Linux box) sets
+  up Playwright's Chromium behind a private socket; `pkc goto URL`, `pkc text`, `pkc ui` and the
+  rest drive it. With nothing set, `pkc` uses the shared full Chrome (`ext`): a persistent profile
+  that keeps sign-ins across restarts, any password manager extension the owner unpacks under
+  `~/.local/share/agent-browser/ext/`, and in a T3 thread a tab of the thread's own. A box with
+  no extension still gets the browser. `virtual` (a headless browser with its own passkeys) and
+  named `plain` instances (one per parallel worker) are there when a task needs them. Deploy
+  links `agent-browser`, `pkc` and `agent-browser-view` into `~/.local/bin` (step 12) and never
+  replaces a file or link of your own there.
+- **The owner's view of it, if they want one.** `agent-browser-view install` runs the shared
+  browser as five systemd user services with a web view (tabs with their owners, a "needs you"
+  banner, an "I'm driving" switch that pauses agents, a file drop). Publishing the view over
+  Tailscale, and which devices may open it, are each owner's opt-in; without Tailscale the
+  services still run and nothing but the same user can reach the page.
+- **Sign-in work goes to that browser.** A PreToolUse guard (`hooks/browser-guard.sh`, registered
+  by the Stage-1 settings) blocks T3's built-in browser on sign-in and portal pages while the
+  shared browser is live and the owner's view is published, adds a note when there is no view,
+  and fails open. The owner can allow the built-in browser for a thread for 12 hours in their own
+  words (`browser-default`). The session briefing's `Browser:` line says which state the box is
+  in. `browser-guard.conf` ships identity-provider and generic sign-in rules; add your own
+  portals there. To turn the guard off: remove its Stage-1 entry, set `BROWSER_GUARD=off`, or
+  empty the conf.
+- **Tests.** `browser-guard-test.py`, `session-briefing-browser-test.sh` and
+  `deploy-bin-links-test.sh` run in CI. The two real-browser suites need Chromium builds, Xvfb
+  and noVNC that a CI runner lacks, so they live in `bin/tests/manual/` and run by hand
+  (`.claude-config/bin/README.md`, section `agent-browser`).
+
 ## 2026-12-07: desk and settle follow-ups
 
 - **The lapse notice never asks you to keep a ruling that is already back.** `desk keep` marks

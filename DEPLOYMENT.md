@@ -292,6 +292,12 @@ In order:
     brings copies that are already installed current: it never installs a
     first one, never creates the env file and never enables or starts the
     timer, so an update never starts the settle on a box by itself.
+12. **Link the agent browser's commands** (Linux): `agent-browser`, `pkc` and
+    `agent-browser-view` into `~/.local/bin`, so an agent's shell finds them
+    as bare commands. A file or link of your own already at one of those paths
+    is left alone with a warning; only a missing link is made. Links are all
+    deploy does: the browser itself is the per-box step under "Agent browser"
+    below.
 
 On a host where a T3 Code runtime is present, deploy ends with a pointer to the
 one-time browser setup ("T3 Code hosts" below); it never runs it.
@@ -316,7 +322,55 @@ CLI reads as step 9); and a Git Bash pin plus the guard self-test (its
 is slow under Git Bash).
 
 **Windows parity gap:** the root wrapper is Linux-only (a root/user lock is
-meaningless on single-user Windows).
+meaningless on single-user Windows). So is the agent browser (step 12 and
+"Agent browser" below): it needs Linux pidfds and Xvfb.
+
+### Agent browser (Linux, one step per box)
+
+The agent browser is the box's shared Chrome: agents drive it from the shell
+with `pkc`, and it is their default for sign-in and portal work, because its
+profile keeps sign-ins and the owner can step in through a view of it
+(`.claude-config/bin/README.md`, sections `agent-browser` and
+`hooks/browser-guard.sh`). Deploy only links its commands (step 12). The
+browser is a node install plus two Chromium downloads (about 300 MB), so each
+box that wants it runs, once:
+
+```bash
+agent-browser install        # npm ci from the lockfile, then Playwright's chromium and chromium-headless-shell
+```
+
+It needs node 20 or newer with npm, and Python 3.9 or newer with Linux pidfd
+support to stop a live browser. The state directory is
+`~/.local/share/agent-browser` (`AGENT_BROWSER_HOME` moves it). Chromium may
+ask for system libraries (`sudo node
+~/.local/share/agent-browser/node_modules/playwright-core/cli.js install-deps
+chromium`). Check the install with `agent-browser start virtual &&
+AGENT_BROWSER_MODE=virtual pkc goto about:blank && agent-browser stop virtual`
+(the headless passkey browser, which needs nothing else on the box). A bare
+`agent-browser start` and `pkc` mean the shared `ext` browser, which loads any
+unpacked extension under `~/.local/share/agent-browser/ext/*` and runs without
+one when there is none: which password manager, if any, goes there is the
+owner's choice.
+
+The shared browser's permanent services are a second, per-box step that needs
+no Tailscale. It needs five apt packages, which `agent-browser install` lists
+and never installs: `sudo apt install xvfb xauth x11vnc novnc websockify`.
+Then `agent-browser-view install` installs, enables and starts five systemd
+user services (display, browser, VNC, web and API), says so and exits 0. Where
+Tailscale is signed in it also publishes the owner's view with two `sudo
+tailscale serve` entries (the view and its `api/` path), and
+`agent-browser-view allow <device>` names each of the owner's devices that may
+open it. Where it is not, the view is the owner's later opt-in: sign in to
+Tailscale, run `agent-browser-view install` again, then `agent-browser-view
+allow <device>`. Nothing else changes when that happens.
+
+To turn it off on a box: `systemctl --user disable --now
+'agent-browser-*.service'` and, where the view was published, `sudo tailscale
+serve --https=8443 off`; then `agent-browser stop` each remaining instance
+(`agent-browser status` lists them), and delete the state directory and the
+three links in `~/.local/bin`. A rerun of `deploy.sh` makes the links again;
+move a file of your own to each path to keep them out. The sign-in guard
+needs no step: with no live browser it allows everything.
 
 ### Verifying Stage 2
 
@@ -484,6 +538,26 @@ prints nothing, and `rest-stop`, `session-end pause` and the context-watch nag g
 back to the hand-written baton and `compact-cycle.sh` line. Card files stay
 readable and editable.
 
+**The browser guard.** On a box with the agent browser ("Agent browser"
+above), sign-in and portal work goes there, not to T3's headless browser:
+`hooks/browser-guard.sh` blocks `preview_open` and `preview_navigate` on a
+sign-in or portal URL while the shared browser is live and the owner's view is
+published, allows it with a note when there is no view (the built-in browser
+is then the only way a person can step in), and allows everything when the
+browser is not running. The session briefing's `Browser:` line says which
+state the box is in. The Stage-1 settings register it on PreToolUse, inert
+until this checkout ships the file:
+
+```json
+{"matcher": "mcp__t3-code__preview_open|mcp__t3-code__preview_navigate", "hooks": [{"type": "command", "command": "H=\"$HOME/COWORK\"; [ -d \"$H\" ] || H=\"$HOME/OPS\"; [ ! -x \"$H/.claude-config/hooks/browser-guard.sh\" ] || \"$H/.claude-config/hooks/browser-guard.sh\"", "timeout": 10}]}
+```
+
+When the owner asks for the built-in browser in their own words,
+`~/OPS/.claude-config/bin/browser-default builtin --words "<their words>"`
+allows it for that thread for 12 hours. To turn the guard off, remove the
+entry from the Stage-1 `settings.json`, set `BROWSER_GUARD=off` in the session
+environment, or empty `.claude-config/hooks/browser-guard.conf` of rules.
+
 ## Hooks and the drift gate (activated outside Stage 2)
 
 Three pieces of OPS machinery ship in the repo but are **not** wired by the
@@ -493,7 +567,7 @@ Stage 2 deploy scripts.
   foreman-context, lane-rules, pre-compact snapshot, the thread card print,
   post-compact resume with the deferred-tool re-select list, handoff-check, memory-index, memory-digest,
   memory-hint, report-lint, askuser-cancel, model-fallback-watch, the context-watch ladder and
-  readout, and the secrets/git guards) are registered
+  readout, the secrets/git guards, and the browser guard) are registered
   in `settings.json`, a **Level 1 file owned by Stage 1**. Its hook entries
   point at these scripts by path, so they come alive once Stage 1 has deployed
   `settings.json` and this repo is at `~/OPS`. Editing a hook script here takes

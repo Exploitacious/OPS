@@ -31,7 +31,8 @@
     $PROFILE (a shim/symlink tied to the PUBLIC linuxploitacious repo).
 
     Note: claude-root-wrapper.sh (root permission mode, shared-host lock) is Linux-only -- Windows
-    runs single-user so the wrapper isn't needed here.
+    runs single-user so the wrapper isn't needed here. So is the agent browser (deploy.sh step 12
+    links its commands): it needs Linux pidfds and Xvfb, so nothing here links or installs it.
 
     Idempotent -- safe to re-run after any OPS git pull.
     Full procedure: see ~/OPS/DEPLOYMENT.md.

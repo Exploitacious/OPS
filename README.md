@@ -389,8 +389,9 @@ OPS/
 ├── .claude-config/        # Stage 2 deploy + the machinery it does not itself install
 │   ├── deploy.sh / deploy.ps1  #   Stage 2 deployer (links, core rule, memory sync, ...)
 │   ├── hooks/                  #   SessionStart briefing + foreman doctrine + lane rules + memory digest, pre-compact snapshot + branch-gc +
-│   │                           #   tool re-select, context-watch, memory hint, report-lint, askuser-cancel, model-fallback flag, secrets/git guards
-│   ├── systemd/                #   ops-verify timer (nightly drift gate) + optional tmux-main
+│   │                           #   tool re-select, context-watch, memory hint, report-lint, askuser-cancel, model-fallback flag, secrets/git/browser guards
+│   ├── agent-browser/          #   the Chrome agent browser's daemon and the owner's view (driven with pkc; Linux, installed per box)
+│   ├── systemd/                #   ops-verify timer (nightly drift gate) + optional tmux-main + the agent browser view's units
 │   ├── remote-sessions/        #   hand-run tmux sessions you remote-control (see its README)
 │   ├── agents/ + workflows/    #   sub-agent definitions + multi-lane workflow scripts
 │   └── bin/                    #   memory-index/-init, branch-gc, sandbox-run, verify-ops, lane-class, await, tests/ (and more)

@@ -1,0 +1,615 @@
+#!/usr/bin/env python3
+"""The owner's permanent view of the extension browser, run as five systemd user services.
+
+  agent-browser-view status            the address, who may open it, and each part's state
+  agent-browser-view url               the address alone (needs Tailscale signed in on this box)
+  agent-browser-view published         the address, only when installed, Tailscale is signed in and the route is published
+  agent-browser-view start             start any part that is down; never restarts a running one
+  agent-browser-view stop              refused and logged: the view is a service and stays up
+  agent-browser-view allow|deny NAME   add or remove a tailnet device that may open the view
+  agent-browser-view install           the services (any box), then the tailnet address when Tailscale is signed in
+  agent-browser-view cutover           move a view an agent started by hand under the services
+  agent-browser-view run PART          what a unit executes: display, browser, vnc, web or api
+
+See bin/README.md, section agent-browser.
+"""
+
+import getpass
+import json
+import os
+import re
+import secrets
+import select
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SRC = HERE.parent / "agent-browser"
+UNIT_SRC = HERE.parent / "systemd"
+AB = os.environ.get("AGENT_BROWSER_BIN") or HERE / "agent-browser"
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+DEVICES = Path(os.environ.get("AGENT_BROWSER_VIEW_DEVICES") or CONFIG / "agent-browser/view-devices")
+ENV_FILE = CONFIG / "agent-browser/view.env"
+# Start order. The display is the root: Chromium is its X client, so a display restart ends the browser and
+# every tab. vnc and web carry only the picture and restart freely.
+PARTS = ("display", "browser", "vnc", "web", "api")
+UNITS = {part: f"agent-browser-{'ext' if part == 'browser' else part}.service" for part in PARTS}
+LEGACY_SERVICES = ("websockify", "x11vnc", "Xvfb")
+TOKEN = "AGENT_BROWSER_VIEW_TOKEN"
+TAG = "agent-browser-audit"
+
+
+class Refused(RuntimeError):
+    pass
+
+
+def runtime_dir(create=True):
+    # The same rule as agent-browser/sock.js runtimeDir(), restated because a unit may start before node is on PATH.
+    # `published` passes create=False: it is asked on every sign-in page open and must write nothing.
+    requested = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/agent-browser-{os.getuid()}"
+    path = Path(os.path.abspath(requested))
+    if create and not os.environ.get("XDG_RUNTIME_DIR"):
+        path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise RuntimeError(f"runtime directory must be private and owned by this user: {path}")
+    return path
+
+
+def settings(create=True):
+    display = os.environ.get("AGENT_BROWSER_VIEW_DISPLAY") or ":77"
+    if not re.fullmatch(r":[0-9]{1,5}", display):
+        raise ValueError("display must be a local X display number, such as :77")
+    port = int(os.environ.get("AGENT_BROWSER_VIEW_PORT") or "8443")
+    if not 0 < port <= 65535:
+        raise ValueError("the view port must be between 1 and 65535")
+    run = runtime_dir(create) / "agent-browser-view"
+    return {"display": display, "port": port, "run": run, "auth": run / "Xauthority",
+            "vnc": run / "vnc.sock", "web": run / "web.sock", "root": run / "webroot", "api": run / "api.sock",
+            "daemon": run.parent / "agent-browser-ext.sock",
+            "x": Path(f"/tmp/.X11-unix/X{display[1:]}"),
+            "novnc": Path(os.environ.get("AGENT_BROWSER_VIEW_NOVNC") or "/usr/share/novnc")}
+
+
+def private_dir(path):
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise RuntimeError(f"view directory must be private and owned by this user: {path}")
+
+
+def wait_for(path, what, seconds=60):
+    deadline = time.monotonic() + seconds
+    while not path.exists():
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"{what} did not appear at {path}")
+        time.sleep(0.25)
+
+
+def node():
+    found = os.environ.get("AGENT_BROWSER_NODE") or shutil.which("node")
+    if not found or not os.access(found, os.X_OK):
+        raise RuntimeError("node not found: run agent-browser-view install from a shell that has it")
+    return found
+
+
+# ---- what the units run -------------------------------------------------------------------------------------
+
+def run_display(cfg):
+    private_dir(cfg["run"])
+    with socket.socket(socket.AF_UNIX) as probe:
+        probe.settimeout(1)
+        try:
+            probe.connect(str(cfg["x"]))
+        except (ConnectionRefusedError, FileNotFoundError):
+            # Xvfb cleans up its stale socket and lock after a crash. Leave both for it to validate.
+            pass
+        else:
+            raise RuntimeError(f"display {cfg['display']} is already in use (agent-browser-view cutover moves it)")
+    cfg["auth"].unlink(missing_ok=True)
+    subprocess.run(["xauth", "-q", "-f", cfg["auth"]], check=True, timeout=5, text=True, capture_output=True,
+                   input=f"add {cfg['display']} MIT-MAGIC-COOKIE-1 {secrets.token_hex(16)}\n")
+    # The screen is the largest the view may grow to; the picture is cropped to the browser window (run_vnc).
+    os.execvp("Xvfb", ["Xvfb", cfg["display"], "-screen", "0", "2560x1440x24", "-nolisten", "tcp",
+                       "-auth", str(cfg["auth"])])
+
+
+def run_browser(cfg):
+    wait_for(cfg["x"], "the display")
+    env = {**os.environ, "DISPLAY": cfg["display"], "XAUTHORITY": str(cfg["auth"]), "AGENT_BROWSER_MODE": "ext",
+           # The daemon refuses `quit` under this: an agent's stop must not end the owner's sessions and tabs.
+           "AGENT_BROWSER_SERVICE": UNITS["browser"]}
+    env.pop("AGENT_BROWSER_NAME", None)
+    env.pop("AGENT_BROWSER_TAB", None)
+    binary = node()
+    env["PATH"] = f"{Path(binary).parent}:{env.get('PATH', '/usr/bin:/bin')}"
+    os.execve(binary, [binary, str(SRC / "pkb.js")], env)
+
+
+def window_clip(cfg):
+    """x11vnc's crop to the browser window, asked of the daemon; the whole screen when it cannot say."""
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline:
+        try:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(5)
+                s.connect(str(cfg["daemon"]))
+                s.sendall(b'{"cmd":"viewsize","args":[]}')
+                s.shutdown(socket.SHUT_WR)
+                data = b""
+                while chunk := s.recv(65536):
+                    data += chunk
+            window = json.loads(json.loads(data)["result"]).get("window") or {}
+            if window.get("width") and window.get("height"):
+                return ["-clip", f"{int(window['width'])}x{int(window['height'])}+0+0"]
+            return []
+        except (OSError, ValueError, KeyError, TypeError):
+            time.sleep(1)
+    return []
+
+
+def run_api(cfg):
+    cfg["api"].unlink(missing_ok=True)
+    env = {**os.environ, "VIEW_DAEMON_SOCK": str(cfg["daemon"]), "VIEW_DEVICES": str(DEVICES), "VIEW_VNC_UNIT": UNITS["vnc"]}
+    # The system Python: the device check shells out to tailscale and needs nothing else.
+    os.execve("/usr/bin/python3", ["/usr/bin/python3", str(SRC / "view_api.py"), str(cfg["api"])], env)
+
+
+def run_vnc(cfg):
+    wait_for(cfg["x"], "the display")
+    wait_for(cfg["auth"], "the display's authority file")
+    cfg["vnc"].unlink(missing_ok=True)
+    clip = window_clip(cfg)
+    # No TCP port at all: the socket's mode is the access rule, so no VNC password exists to lose. libvncserver
+    # opens TCP6 5900 unless -rfbportv6 0 is given, even with -rfbport 0 (seen 2026-12-04).
+    os.execvp("x11vnc", ["x11vnc", "-norc", "-display", cfg["display"], "-auth", str(cfg["auth"]),
+                         "-rfbport", "0", "-rfbportv6", "0", "-no6", "-noipv6", "-unixsock", str(cfg["vnc"]),
+                         "-nopw", "-noremote", "-forever", "-shared", "-noxdamage", *clip])
+
+
+def run_web(cfg):
+    websockify = shutil.which("websockify")
+    if not websockify or not cfg["novnc"].is_dir():
+        raise RuntimeError("missing websockify or novnc (apt: novnc websockify)")
+    wait_for(cfg["vnc"], "the VNC socket")
+    # noVNC's own files, plus a front page that connects by itself and reconnects after any drop.
+    shutil.rmtree(cfg["root"], ignore_errors=True)
+    cfg["root"].mkdir(mode=0o700)
+    for entry in cfg["novnc"].iterdir():
+        (cfg["root"] / entry.name).symlink_to(entry)
+    # Our own front page (clipboard in step over HTTPS, reconnects by itself); noVNC's vnc.html stays reachable.
+    shutil.copyfile(SRC / "view.html", cfg["root"] / "index.html")
+    # What a browser needs to install the page as an app (name, start_url, standalone, an icon), same root, same device check.
+    for asset in ("manifest.webmanifest", "icon.svg"):
+        shutil.copyfile(SRC / asset, cfg["root"] / asset)
+    cfg["web"].unlink(missing_ok=True)
+    env = {**os.environ, "PYTHONPATH": str(SRC)}
+    # --web-auth puts the device check on every file as well as on the stream. The heartbeat keeps an idle
+    # stream from being dropped between here and the owner's browser.
+    os.execve(websockify, [websockify, "--web", str(cfg["root"]), "--web-auth", "--file-only",
+                           "--auth-plugin", "view_auth.TailnetDevice", "--auth-source", str(DEVICES),
+                           "--heartbeat", "30", "--unix-listen", str(cfg["web"]), "--unix-target", str(cfg["vnc"])],
+              env)
+
+
+# ---- state ---------------------------------------------------------------------------------------------------
+
+def systemctl(*args, check=True, timeout=120):
+    return subprocess.run(["systemctl", "--user", *args], check=check, capture_output=True, text=True, timeout=timeout)
+
+
+def unit_state(part, timeout=120):
+    out = systemctl("show", UNITS[part], "-p", "LoadState,ActiveState,ActiveEnterTimestamp,NRestarts",
+                    check=False, timeout=timeout).stdout
+    return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+
+def installed(timeout=120):
+    return all(unit_state(part, timeout).get("LoadState") == "loaded" for part in PARTS)
+
+
+def legacy(cfg):
+    """A view an agent started by hand with the earlier command: its record files are still in the directory."""
+    return (cfg["run"] / "Xvfb").exists()
+
+
+OPT_IN = "owner opt-in: sign in to Tailscale, then agent-browser-view install"
+
+
+class NoTailscale(RuntimeError):
+    """Tailscale is absent, down or signed out here. Not a fault: the view is the owner's opt-in (2026-12-09), and
+    everything else about the browser works without it. The message is the one line an agent or owner reads."""
+
+    def __init__(self, message, absent=False):
+        super().__init__(message)
+        self.absent = absent  # not installed at all, so "sign in" alone would not be the whole next step
+
+
+def tailnet(timeout=10):
+    """`tailscale status --json` of a box that is signed in; NoTailscale, with the reason, when it is not."""
+    try:
+        done = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        raise NoTailscale("Tailscale is not installed on this box", absent=True) from None
+    except subprocess.TimeoutExpired:
+        raise NoTailscale("Tailscale did not answer in time on this box") from None
+    # A signed-out box answers with exit 0 and a BackendState of NeedsLogin; a stopped tailscaled answers with
+    # exit 1 and no JSON. Both read as "not signed in" to the one who has to act on it.
+    try:
+        status = json.loads(done.stdout)
+    except ValueError:
+        raise NoTailscale("Tailscale is not signed in on this box (tailscaled is not answering)") from None
+    state = status.get("BackendState")
+    if state != "Running" or not (status.get("Self") or {}).get("DNSName"):
+        raise NoTailscale(f"Tailscale is not signed in on this box (state {state or 'unknown'})")
+    return status
+
+
+def url(cfg, status=None):
+    name = (status or tailnet())["Self"]["DNSName"].rstrip(".")
+    return f"https://{name}{'' if cfg['port'] == 443 else ':' + str(cfg['port'])}/"
+
+
+def served_routes(cfg, timeout=10):
+    out = subprocess.run(["tailscale", "serve", "status", "--json"], check=True, capture_output=True, text=True, timeout=timeout)
+    for host, web in (json.loads(out.stdout or "{}").get("Web") or {}).items():
+        if host.endswith(f":{cfg['port']}"):
+            return web.get("Handlers") or {}
+    return {}
+
+
+def unpublished(cfg, timeout=10):
+    handlers = served_routes(cfg, timeout)
+    return [(route, cfg[part]) for route, part in (("/", "web"), ("/api", "api"))
+            if handlers.get(route, {}).get("Proxy") != f"unix:{cfg[part]}"]
+
+
+def read_devices():
+    # The parser the check itself uses, so the list shown is the list enforced.
+    sys.path.insert(0, str(SRC))
+    try:
+        import view_auth
+    finally:
+        sys.path.pop(0)
+    return view_auth.read_allowed(DEVICES)
+
+
+def log(message):
+    subprocess.run(["logger", "-t", TAG, "--", message], check=False, timeout=5)
+
+
+def caller():
+    thread = os.environ.get("T3CODE_THREAD_ID")
+    return f"T3 thread {thread}" if thread else f"a shell of {getpass.getuser()} (pid {os.getppid()})"
+
+
+# ---- commands ------------------------------------------------------------------------------------------------
+
+def cmd_status(cfg):
+    if not installed():
+        print("not installed: agent-browser-view install")
+        return 1
+    old = legacy(cfg)
+    bad = 0
+    try:
+        status = tailnet()
+    except NoTailscale as exc:
+        # Not a fault: without Tailscale the browser and its page run, and nobody but this user can open the page.
+        status = None
+        print(f"address   none: {exc}")
+        print(f"entry     not published ({OPT_IN})")
+    else:
+        print(f"address   {url(cfg, status)}")
+        try:
+            missing = unpublished(cfg)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"entry     UNKNOWN (tailscale serve status failed: {str(getattr(exc, 'stderr', '') or exc).strip()[:120]})")
+            bad += 1
+        else:
+            if missing:
+                routes = ", ".join(route for route, _ in missing)
+                print(f"entry     NOT PUBLISHED ({routes}): agent-browser-view install")
+                bad += len(missing)
+            else:
+                print("entry     tailnet only, HTTPS")
+    devices = read_devices()
+    none = "NONE: agent-browser-view allow NAME" if status else "NONE (agent-browser-view allow NAME works once Tailscale is signed in)"
+    print(f"devices   {', '.join(sorted(devices.values())) or none}")
+    for part in PARTS:
+        state = unit_state(part)
+        if old and part in ("display", "browser") and state.get("ActiveState") != "active":
+            print(f"{part:<9} running outside the service, started by an agent (agent-browser-view cutover)")
+            continue
+        active = state.get("ActiveState") == "active"
+        bad += not active
+        since = state.get("ActiveEnterTimestamp") or "never"
+        print(f"{part:<9} {'up' if active else 'DOWN'} since {since}, restarted {state.get('NRestarts', '?')} times")
+    journal = subprocess.run(["journalctl", "--user", "-t", TAG, "-n", "5", "--no-pager", "-o", "short-iso"],
+                             capture_output=True, text=True, timeout=10).stdout.strip().splitlines()
+    for line in (l for l in journal if TAG in l):
+        print(f"log       {line}")
+    return 1 if bad else 0
+
+
+def cmd_published():
+    """The address when the owner's view can be opened from the tailnet, else one line of why on stderr and exit 1.
+
+    The sign-in guard hook asks this on every sign-in page open, so it is read-only (no directory is made, nothing
+    is written), spends at most about 2 seconds however the box is wedged, and never raises: any failure to find out
+    is itself an answer ("not published"), because the guard only needs yes or no.
+    """
+    deadline = time.monotonic() + 1.8
+
+    def left():
+        return max(0.1, deadline - time.monotonic())
+    try:
+        cfg = settings(create=False)
+        for part in PARTS:
+            if unit_state(part, left()).get("LoadState") != "loaded":
+                print("not published: the view is not installed on this box (agent-browser-view install)", file=sys.stderr)
+                return 1
+        status = tailnet(left())
+        if unpublished(cfg, left()):
+            print("not published: the route is not on the tailnet yet (agent-browser-view install)", file=sys.stderr)
+            return 1
+        print(url(cfg, status))
+        return 0
+    except NoTailscale as exc:
+        print(f"not published: {exc}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - deliberately broad: the contract is "never raises"; the reason is printed
+        print(f"not published: could not tell ({type(exc).__name__}: {str(exc)[:100]})", file=sys.stderr)
+    return 1
+
+
+def start_parts(cfg):
+    if not installed():
+        raise RuntimeError("not installed: agent-browser-view install")
+    for part in PARTS:
+        if legacy(cfg) and part in ("display", "browser"):
+            continue
+        if unit_state(part).get("ActiveState") != "active":
+            systemctl("start", UNITS[part])
+            log(f"{part} started by {caller()}")
+
+
+def print_address(cfg):
+    try:
+        print(url(cfg))
+    except NoTailscale as exc:
+        print(f"the browser is running as a service; the view is not published: {exc} ({OPT_IN})")
+        return
+    print("always on, no password; open it from a device in: agent-browser-view status")
+
+
+def cmd_start(cfg):
+    start_parts(cfg)
+    print_address(cfg)
+    return 0
+
+
+def cmd_stop(cfg):
+    log(f"stop refused, asked by {caller()}")
+    raise Refused("the view is a service and stays up; nothing was stopped. Close your own tab with pkc "
+                  "closepage. Only the owner stops it: systemctl --user stop 'agent-browser-*.service'")
+
+
+def find_device(name):
+    status = tailnet()
+    for peer in [status["Self"], *(status.get("Peer") or {}).values()]:
+        if peer["DNSName"].split(".")[0].lower() == name.lower():
+            if peer.get("Tags"):
+                raise ValueError(f"{name} is a tagged device; only a person's own device may open the view")
+            return peer["ID"], peer["DNSName"].split(".")[0]
+    raise ValueError(f"no tailnet device named {name} (tailscale status lists them)")
+
+
+def cmd_allow(cfg, name, allow):
+    private_dir(DEVICES.parent)
+    devices = read_devices()
+    if allow:
+        node_id, shown = find_device(name)
+        devices[node_id] = shown
+        changed = True
+    else:
+        # By what the file says first: a device that left the tailnet or was retagged must still come off.
+        stored = [key for key, value in devices.items() if name.lower() in (key.lower(), value.lower())]
+        if stored:
+            shown = devices[stored[0]]
+        else:
+            try:
+                node_id, shown = find_device(name)
+            except NoTailscale:
+                # No tailnet to ask: the file is all there is, and it does not name this device.
+                node_id, shown = None, name
+            stored = [node_id] if node_id in devices else []
+        for key in stored:
+            del devices[key]
+        changed = bool(stored)
+    if changed:
+        body = "# Devices that may open the agent browser view: <tailnet stable node id> <name>.\n"
+        body += "".join(f"{key} {value}\n" for key, value in sorted(devices.items(), key=lambda item: item[1]))
+        temp = DEVICES.with_suffix(".new")
+        temp.write_text(body)
+        temp.replace(DEVICES)
+    if not allow:
+        # An open stream ends only with the web part. Retry even if a previous deny already removed this device.
+        try:
+            systemctl("restart", UNITS["web"])
+        except (OSError, subprocess.SubprocessError) as exc:
+            detail = (getattr(exc, "stderr", None) or str(exc)).strip()
+            raise RuntimeError(f"{shown} is off the allow list, but existing streams may still be open. "
+                               f"Retry systemctl --user restart {UNITS['web']}. {detail}") from exc
+    if changed:
+        log(f"{shown} {'allowed' if allow else 'removed'} by {caller()}")
+    if allow:
+        print(f"{shown} may now open {url(cfg)}")
+    else:
+        print(f"{shown} may no longer open the view" if changed else f"{shown} was already off the allow list")
+    return 0
+
+
+def extension_warning():
+    """A box with no extension runs a bare Chrome with a persistent profile; say where the owner's own extension goes."""
+    state = Path(os.environ.get("AGENT_BROWSER_HOME") or Path.home() / ".local/share/agent-browser")
+    if any(manifest.is_file() for manifest in (state / "ext").glob("*/manifest.json")):
+        return None
+    return (f"note: no unpacked extension under {state / 'ext'}, so the browser runs without one and keeps sign-ins in its "
+            "profile; the owner's own password manager extension, unpacked there, loads at the next browser start")
+
+
+def cmd_install(cfg):
+    # Tailscale is not needed here: the services run on any box, and publishing is the owner's later opt-in.
+    missing = [name for name in ("Xvfb", "xauth", "x11vnc", "websockify") if not shutil.which(name)]
+    if not cfg["novnc"].is_dir():
+        missing.append("novnc")
+    if missing:
+        raise RuntimeError(f"missing {' '.join(missing)} (apt: xvfb xauth x11vnc novnc websockify)")
+    private_dir(DEVICES.parent)
+    private_dir(ENV_FILE.parent)
+    ENV_FILE.write_text(f"AGENT_BROWSER_NODE={node()}\n")
+    dest = CONFIG / "systemd/user"
+    dest.mkdir(parents=True, exist_ok=True)
+    for part in PARTS:
+        text = (UNIT_SRC / UNITS[part]).read_text().replace("@BIN@", str(HERE / "agent-browser-view"))
+        (dest / UNITS[part]).write_text(text)
+    systemctl("daemon-reload")
+    systemctl("enable", *UNITS.values())
+    private_dir(cfg["run"])
+    start_parts(cfg)
+    warning = extension_warning()
+    if warning:
+        print(warning)
+    if legacy(cfg):
+        print("the browser and display still run outside the services: agent-browser-view cutover (closes every tab)")
+    try:
+        tailnet()
+    except NoTailscale as exc:
+        print(f"The browser is running as a service on this box. The owner's view is not published, because {exc}.")
+        print(f"To publish it later: {'install Tailscale and sign in to it' if exc.absent else 'sign in to Tailscale'}, "
+              "run agent-browser-view install again, then agent-browser-view allow <device>.")
+        return 0
+    # An upgrade or a retry can already have the web route. Publish only the missing routes.
+    try:
+        todo = unpublished(cfg)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"the services are running, but tailscale serve status failed: {str(getattr(exc, 'stderr', '') or exc).strip()[:200]}")
+        return 1
+    commands = [["tailscale", "serve", "--bg", f"--https={cfg['port']}", "--set-path", route, f"unix:{target}"]
+                for route, target in todo]
+    for i, command in enumerate(commands):
+        done = subprocess.run(["sudo", "-n", *command], check=False, capture_output=True, text=True, timeout=60)
+        if done.returncode:
+            print("run these once as the owner: " + " ; ".join("sudo " + " ".join(step) for step in commands[i:]))
+            return 1
+    return 0
+
+
+# ---- moving a hand-started view under the services -----------------------------------------------------------
+
+def terminate(pid, token):
+    """Signal the launched process even if its recorded PID has since been reused."""
+    if not isinstance(pid, int) or pid <= 1:
+        raise ValueError("invalid process ID in view state")
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        if f"{TOKEN}={token}".encode() not in env:
+            return
+        gone = select.poll()
+        gone.register(fd, select.POLLIN)
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+        if not gone.poll(5000):
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+            if not gone.poll(5000):
+                raise RuntimeError(f"process {pid} did not exit")
+    except (FileNotFoundError, ProcessLookupError):
+        pass
+    finally:
+        os.close(fd)
+
+
+def stop_legacy(run):
+    info = run.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise RuntimeError(f"view directory must be private and owned by this user: {run}")
+    if any(run.glob("*.pid")):
+        raise RuntimeError(f"stop the oldest view with its original command before reusing {run}")
+    errors = []
+    for service in (*LEGACY_SERVICES[:2], "browser", "Xvfb"):
+        try:
+            value = (run / service).read_text()
+        except FileNotFoundError:
+            continue
+        try:
+            pid, token = (None, value) if service == "browser" else json.loads(value)
+            if not isinstance(token, str) or not re.fullmatch("[0-9a-f]{32}", token):
+                raise ValueError("invalid process token in view state")
+            if service == "browser":
+                subprocess.run([AB, "stop", "ext"], env={**os.environ, TOKEN: token},
+                               stdout=subprocess.DEVNULL, check=True, timeout=65)
+            else:
+                terminate(pid, token)
+        except (OSError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            errors.append(f"{service}: {exc}")
+    if errors:
+        raise RuntimeError("could not stop the earlier view: " + "; ".join(errors))
+    shutil.rmtree(run)
+
+
+def cmd_cutover(cfg):
+    if not installed():
+        raise RuntimeError("not installed: agent-browser-view install")
+    if not legacy(cfg):
+        print("nothing to move: the services already own the display and the browser")
+        return cmd_start(cfg)
+    log(f"cutover by {caller()}: the hand-started view and its browser are being replaced by the services")
+    systemctl("stop", UNITS["api"], UNITS["web"], UNITS["vnc"])
+    stop_legacy(cfg["run"])
+    wait_gone = time.monotonic() + 15
+    while cfg["x"].exists() and time.monotonic() < wait_gone:
+        time.sleep(0.25)
+    for part in PARTS:
+        systemctl("start", UNITS[part])
+    print_address(cfg)
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    simple = {"status": cmd_status, "url": lambda cfg: print(url(cfg)) or 0, "start": cmd_start, "stop": cmd_stop,
+              "install": cmd_install, "cutover": cmd_cutover}
+    runs = {"display": run_display, "browser": run_browser, "vnc": run_vnc, "web": run_web, "api": run_api}
+    os.umask(0o077)
+    try:
+        if args == ["published"]:
+            return cmd_published()
+        if len(args) == 1 and args[0] in simple:
+            return simple[args[0]](settings())
+        if len(args) == 2 and args[0] in ("allow", "deny"):
+            return cmd_allow(settings(), args[1], args[0] == "allow")
+        if len(args) == 2 and args[0] == "run" and args[1] in runs:
+            return runs[args[1]](settings())
+        print(__doc__.split("\n\n")[1], file=sys.stderr)
+        return 2
+    except Refused as exc:
+        print(f"agent-browser-view: {exc}", file=sys.stderr)
+        return 4
+    except NoTailscale as exc:
+        print(f"agent-browser-view: {exc}; the view is not published ({OPT_IN})", file=sys.stderr)
+        return 3
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"agent-browser-view: {exc}", file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

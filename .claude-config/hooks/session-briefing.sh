@@ -443,6 +443,27 @@ desk_lapse_notice() {
 desk_line
 desk_lapse_notice
 
+# --- browser: where sign-in and portal work goes (2026-12-09) ---
+# The Chrome agent browser (pkc) is the default for sign-in and portal work on every box where it
+# is installed, and hooks/browser-guard.sh blocks the built-in browser for it once the `ext`
+# instance is live and the owner's view is published. This line says which of four states the box
+# is in, so a thread does not find out by being blocked. browser-guard.py builds it, since it owns
+# the socket and view checks the guard uses and the line and the block cannot then disagree.
+# Common case: one python start and a socket connect, plus two short agent-browser-view calls only
+# when the instance is live. Capped at 4 s (-k 1) and never fatal: a failing, hung or absent
+# helper, or a box with no agent browser tooling at all, prints nothing. This hook has no resume
+# short form, so the one call below covers a resumed session too.
+browser_line() {
+  local helper="$HOOK_DIR/browser-guard.py" py to out
+  [ -f "$helper" ] || return 0
+  py=/usr/bin/python3; [ -x "$py" ] || py="$(hook_python)" || return 0
+  if to="$(hook_timeout)"; then out="$("$to" -k 1 4 "$py" -I "$helper" briefing 2>/dev/null)" || out=""
+  else out="$("$py" -I "$helper" briefing 2>/dev/null)" || out=""; fi
+  [ -n "$out" ] && printf '%s\n' "$out" | head -n 1
+  return 0
+}
+browser_line
+
 # --- memory health (two-tier: soft flush budget, hard platform ceiling) ---
 # Charter § Eviction: routine drainage happens at every closeout, by the thread
 # that closes; a deeper prune is for drift, not maintenance.

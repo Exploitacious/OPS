@@ -25,6 +25,8 @@
 #  10. Seed the trust anchor
 #  11. Keep the nightly memory settle's units current where a rollout installed
 #      them (never installs, enables or starts them; opt-in by presence)
+#  12. Link the agent browser's commands (agent-browser, pkc, agent-browser-view)
+#      into ~/.local/bin (Linux; never replaces a file or link already there)
 #
 # Flags:
 #   --no-system   skip every step that writes outside $HOME (the root rc
@@ -841,6 +843,53 @@ keep_memory_settle_units() {
 echo ""
 c_yel "Checking the nightly memory settle units..."
 keep_memory_settle_units
+
+# --- The agent browser's commands in ~/.local/bin (Linux) ---
+# `agent-browser` starts and stops the Chrome agent browser, `pkc` drives it and
+# `agent-browser-view` runs the owner's shared view of it (.claude-config/bin/README.md,
+# section agent-browser). They must resolve as bare commands in the non-interactive
+# shells agents get, and ~/.local/bin is on that PATH wherever claude itself is
+# installed there, so each is one symlink, not a PATH export. Links are all deploy
+# does: the browser is a node install and two Chromium downloads, so a box gets it
+# only from `agent-browser install`, which the owner runs (deploy stays offline and
+# fast). `browser-default`, the guard's override, is not linked: the guard's message
+# names it by its full path. Linux only: the browser uses Linux pidfds and Xvfb.
+# The template adds and never takes away: a file or a link of the owner's own at one
+# of these paths is left alone with a warning, and only a missing link is created.
+link_bin_command() {
+  local name="$1" real="${CONFIG_DIR}/bin/$1" dir="${HOME}/.local/bin" link
+  link="$dir/$name"
+  if [[ ! -x "$real" ]]; then
+    msg_bad "$real is missing or not executable; ~/.local/bin/$name not linked"
+    DEPLOY_FAILED="$DEPLOY_FAILED bin-links"
+    return 0
+  fi
+  if [[ -L "$link" && "$(readlink -f "$link")" == "$(readlink -f "$real")" ]]; then
+    msg_ok "Already linked: ~/.local/bin/$name"
+    return 0
+  fi
+  if [[ -e "$link" || -L "$link" ]]; then
+    msg_warn "~/.local/bin/$name is already there and is not this checkout's; left it alone (move it aside and rerun to use $real)"
+    return 0
+  fi
+  if ! mkdir -p "$dir" || ! ln -s "$real" "$link"; then
+    msg_bad "Could not link ~/.local/bin/$name"
+    DEPLOY_FAILED="$DEPLOY_FAILED bin-links"
+    return 0
+  fi
+  msg_ok "Linked ~/.local/bin/$name -> $real"
+  case ":${PATH:-}:" in
+    *":$dir:"*) ;;
+    *) msg_warn "$dir is not on this shell's PATH; add it so the bare '$name' resolves" ;;
+  esac
+}
+if [[ "$(uname -s)" == Linux ]]; then
+  echo ""
+  c_yel "Linking the agent browser's commands into ~/.local/bin..."
+  link_bin_command agent-browser
+  link_bin_command pkc
+  link_bin_command agent-browser-view
+fi
 
 # --- T3 Code hosts: the headless browser (pointer only) ---
 # T3 Code's headless browser needs a one-time `sudo <t3 binary> browser setup`

@@ -1,0 +1,52 @@
+#!/usr/bin/env node
+// Client for the agent browser daemon (.claude-config/agent-browser/pkb.js). Usage: pkc <cmd> [args...]; an
+// argument of "-" is read from stdin, so a secret can be piped in without touching argv or disk:
+//   <your password manager's CLI, printing one secret> | pkc fill '#pw' -
+// The instance is named by the environment (AGENT_BROWSER_MODE, AGENT_BROWSER_NAME, XDG_RUNTIME_DIR), the same
+// way the daemon reads it; with no AGENT_BROWSER_MODE it is the shared full Chrome (ext). AGENT_BROWSER_TAB=name sends
+// page commands to that tab within the instance. With no AGENT_BROWSER_TAB, an ext client in a T3 thread
+// (T3CODE_THREAD_ID set) gets the tab derived from the thread id; anything else uses the shared page. `pkc tab`
+// prints which tab this environment resolves to and never connects. Exit 0 ok, 1 the browser reported an error,
+// 2 no browser listening or a bad instance or tab name, 3 an unsafe socket or a failed connection or reply.
+const net = require('net'), path = require('path'), fs = require('fs');
+// Resolve the link first: the command is reached as ~/.local/bin/pkc, and the shared module sits beside the daemon.
+const { instance, privateSocket, tabInfo, TAB_PREFIX } = require(path.join(path.dirname(fs.realpathSync(__filename)), '../agent-browser/sock.js'));
+let SOCK, TAB, TAB_SOURCE;
+try { SOCK = instance().sock; ({ name: TAB, source: TAB_SOURCE } = tabInfo()); } catch (e) { console.error('ERR ' + e.message); process.exit(2); }
+const [cmd, ...raw] = process.argv.slice(2);
+if (!cmd) { console.error('usage: pkc <cmd> [args...]   (an argument of - is read from stdin)'); process.exit(2); }
+// Answered here, before any socket check: the derived name is the client's, and this is how a thread finds out what it is.
+if (cmd === 'tab') { console.log(TAB === undefined ? 'none (shared page: no AGENT_BROWSER_TAB, and no T3 thread for the ext browser)' : `${TAB} (from ${TAB_SOURCE})`); process.exit(0); }
+try { privateSocket(SOCK); } catch (e) { console.error('ERR ' + e.message); process.exit(3); }
+const fromStdin = raw.includes('-');
+const stdin = fromStdin ? fs.readFileSync(0, 'utf8').replace(/\r?\n$/, '') : '';
+const args = raw.map(a => a === '-' ? stdin : a);
+const wireCmd = TAB === undefined ? cmd : TAB_PREFIX + cmd;
+const s = net.connect(SOCK); let buf = '';
+s.setEncoding('utf8');
+s.on('connect', () => s.end(JSON.stringify({ cmd: wireCmd, args, tab: TAB })));
+s.on('data', d => { buf += d; });
+s.on('end', () => {
+  if (!buf) { console.error('ERR agent browser closed the connection without a reply'); process.exit(3); }
+  let r;
+  try { r = JSON.parse(buf); } catch {}
+  if (r?.ok === true) {
+    console.log(r.result);
+  } else if (r?.ok === false) {
+    if (TAB !== undefined && r.error === 'unknown command ' + wireCmd) {
+      console.error('ERR restart the agent browser to enable named tabs');
+      process.exit(1);
+    }
+    // Browser and JSON errors can quote their input, including parts of a secret.
+    console.error(fromStdin ? 'ERR browser command failed with stdin input' : 'ERR ' + r.error);
+    process.exit(1);
+  } else {
+    console.error('ERR invalid reply from agent browser');
+    process.exit(3);
+  }
+});
+s.on('error', e => {
+  const absent = e.code === 'ENOENT' || e.code === 'ECONNREFUSED';
+  console.error('ERR ' + (absent ? 'agent browser not running: ' : 'agent browser connection failed: ') + e.message);
+  process.exit(absent ? 2 : 3);
+});

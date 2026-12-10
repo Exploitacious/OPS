@@ -1,0 +1,18 @@
+[Unit]
+Description=Agent browser: the shared extension browser (owner's sessions, every thread's tabs)
+StartLimitIntervalSec=0
+BindsTo=agent-browser-display.service
+After=agent-browser-display.service
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/agent-browser/view.env
+ExecStart=@BIN@ run browser
+# SIGTERM reaches the daemon first so it closes Chromium and the profile is written out cleanly.
+KillMode=mixed
+TimeoutStopSec=30
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

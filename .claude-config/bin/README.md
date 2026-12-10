@@ -1706,6 +1706,13 @@ socket that only it starts and stops.
 your HOME (nvm, fnm), which the sandbox hides, and says so; run it bare then.
 In GitHub Actions a missing `node` fails it instead.
 
+`tests/manual/` holds suites that CI and the contributing loop do not run,
+because they need what a CI runner does not have and would fail there as a
+suite that did not run: `agent-browser-test.py` (Chromium builds and an npm
+registry or cache) and `agent-browser-view-test.py` (Xvfb, x11vnc, websockify
+and noVNC). Run them by hand on a box with the agent browser installed after
+changing it; the commands are in the `agent-browser` section below.
+
 ## `harness-update-scan.sh`: template sync for a copy
 
 A copy of OPS shares no git history with the public template, so `git merge`
@@ -1820,3 +1827,297 @@ enabled in the admin console.
 export PATH="$HOME/OPS/.claude-config/bin:$PATH"
 ```
 Otherwise call it by path, or let your Claude Code session invoke it for you.
+
+## `hooks/browser-guard.sh` and `browser-default`: sign-in and portal work goes to the Chrome agent browser
+
+A PreToolUse hook (2026-12-09). On a box where the Chrome agent browser is
+installed (`pkc`; section `agent-browser` below), it is the default for
+sign-in and portal work: it holds the owner's saved sessions, and the owner
+can step in through a shared view. T3's built-in browser
+(`mcp__t3-code__preview_open`, `preview_navigate`) is the fallback, for a
+person who has to step in when the owner's view of Chrome is not reachable.
+In the private harness OPS is ported from, a written rule for this failed at
+least six times in two weeks, so the hook blocks. It is a default, not a
+security boundary: it fails open, and it never gets in the way of a dev
+server or a public lookup.
+
+| File | Role |
+|---|---|
+| `hooks/browser-guard.sh` | The thin wrapper: exit contract (0 allow, 2 block with the reason on stderr), fail open on bad input, no Python, a crashed helper or an odd exit status, `BROWSER_GUARD=off`. |
+| `hooks/browser-guard.py` | The decision: URL from `tool_input.url` or `target.url` (`target.kind` `url`), the pattern file, the ext socket probe, the `agent-browser-view published` probe, the override marker. Its `briefing` argument builds the session briefing's `Browser:` line. |
+| `hooks/browser-guard.conf` | What counts as sign-in or portal work: `host`, `allow`, `label`, `path` and `url` lines, documented at the top of the file. |
+| `bin/browser-default` | The override: `builtin --words "<the owner's exact words>"`, `chrome`, `status`. |
+| `hooks/browser-guard-test.py` | Drives the wrapper with fixture payloads against a throwaway ext socket and stub view and logger commands. |
+| `tests/session-briefing-browser-test.sh` | The briefing line in its four states, on a startup, a resume and a lane session. |
+
+**Registration.** Stage 1 owns `settings.json`; its PreToolUse entry for the
+matcher `mcp__t3-code__preview_open|mcp__t3-code__preview_navigate` runs the
+script only when it is present and executable, so the entry is inert on a copy
+that predates it (DEPLOYMENT.md, "T3 Code hosts").
+
+**When it blocks.** All three hold: the URL matches `browser-guard.conf`; the
+`ext` instance answers on `$XDG_RUNTIME_DIR/agent-browser-ext.sock` (connect
+and close, nothing sent, 1 s); and `agent-browser-view published` exits 0
+within 3 s (anything else, including an older view with no such subcommand,
+counts as not published). The reason names the command to run instead
+(`pkc goto <url>`, then `pkc text` or `pkc ui`, and `pkc ask` to bring the
+owner in through `agent-browser-view url`) and the override.
+
+**Always allowed.** No URL (a blank tab), a dev-server target
+(`environment-port`), loopback, private and link-local addresses, Tailscale
+addresses (100.64.0.0/10), a single-label host, `*.ts.net`, `.local`, `.lan`,
+`.home.arpa`, `.internal`, `file:` and `about:`, and any URL that matches
+nothing in the conf. With the instance live but no published view the call is
+allowed and the hook adds a note (`hookSpecificOutput.additionalContext`): the
+built-in browser is then the only way a person can step in. With no live
+instance it allows silently.
+
+**The override.** When the owner asks for the built-in browser in their own
+words, run `browser-default builtin --words "<their exact words>"` (by path:
+`~/OPS/.claude-config/bin/browser-default`, which the block message prints).
+It writes a mode 600 marker for this thread (`T3CODE_THREAD_ID`, else
+`CLAUDE_CODE_SESSION_ID`) under
+`${OPS_STATE_DIR:-~/.local/state/ops}/browser-guard/` and logs one
+`browser-guard` line to syslog. The guard allows while that marker is under 12
+hours old; lanes of the thread share its environment and so its marker, and
+another thread has none. `browser-default chrome` removes it and `status`
+shows it. Never run `builtin` on your own judgment.
+
+**The conf.** The template ships the Microsoft and other identity-provider
+sign-in hosts, generic sign-in labels and paths, and the public-site `allow`
+lines. It ships no vendor portals: add one `host` line for each portal your
+work signs in to, and one `allow` line for a vendor's public site. Keep client
+names and tenant hostnames out of it.
+
+**Turn it off.** Remove its PreToolUse entry from `settings.json` (Stage 1), or
+empty `browser-guard.conf` of rules (nothing then matches), or set
+`BROWSER_GUARD=off` in the session's environment.
+
+**Codex and OpenCode.** Not wired: whether those providers expose T3's preview
+tools under the same names is not verified.
+
+## `agent-browser`, `pkc` and `agent-browser-view`: a browser an agent drives from the shell
+
+T3's built-in browser is `chrome-headless-shell` started with
+`--disable-extensions`: it cannot load an extension, cannot take a passkey,
+and there is one of it. This one is Playwright's Chromium behind a private
+unix socket, so a shell command is all an agent needs, and it can show the
+owner the same browser to click a human check. Linux only (Linux pidfds,
+Xvfb).
+
+- Source: `.claude-config/agent-browser/` (`pkb.js` the daemon, `sock.js` the
+  instance-to-socket rules the daemon and `pkc` share, `package.json` and its
+  lockfile, and the view's page, API and lights). Commands: `agent-browser`
+  (start, stop, status, install), `pkc` (the client), `agent-browser-view`
+  (the shared view). `deploy.sh` links the three into `~/.local/bin` (step 12;
+  a file or link of your own at one of those paths is left alone); the browser
+  itself comes from `agent-browser install` (DEPLOYMENT.md, "Agent browser").
+- Three modes, chosen by `AGENT_BROWSER_MODE` for `pkc` and by the first
+  argument for `agent-browser`. With neither given the mode is `ext`
+  (2026-12-09: the shared full Chrome, with the owner's signed-in sessions and
+  any extension, is the default browser for every agent, with no variable to
+  set; before that the default was `virtual`). `ext`: full Chromium, a
+  persistent profile, every unpacked extension under `ext/*` of the state
+  directory (a directory with `manifest.json`), no virtual authenticator so an
+  extension answers passkey requests. `virtual` (explicit:
+  `AGENT_BROWSER_MODE=virtual`, `agent-browser start virtual`): headless shell,
+  ephemeral, a CDP virtual authenticator, so the agent can create and use its
+  own passkeys; each open page keeps its own authenticator. `plain`: full
+  Chromium, ephemeral, nothing drawn over the page, the one for ordinary
+  sign-ins. `plain` takes a name (`agent-browser start plain w1`,
+  `AGENT_BROWSER_NAME=w1 pkc ...`; 1 to 12 of a-z0-9) so parallel workers each
+  get their own browser. One socket per instance under `$XDG_RUNTIME_DIR`
+  (`agent-browser.sock`, `agent-browser-ext.sock`,
+  `agent-browser-plain[-name].sock`), mode 600, with a PID file beside it. The
+  runtime directory must be private and owned by the current user; with no
+  `XDG_RUNTIME_DIR` the commands share `/tmp/agent-browser-<uid>`. An invalid
+  mode, name or tab name fails before connecting.
+- Commands: `agent-browser start [mode] [name]` (detached, waits until it
+  answers, idempotent), `stop [mode] [name]` (asks the verified socket peer to
+  quit, then signals that same process through a Linux pidfd if it stays up;
+  clears a stale socket), `status` (every socket under the runtime directory:
+  live with its pid, or stale), `install [--no-browsers]` (npm ci from the
+  lockfile into the state directory, Playwright's `chromium` and
+  `chromium-headless-shell`, then it prints the apt packages the view needs and
+  the `install-deps` line; it never runs sudo). `pkc <cmd> [args]`: `goto`,
+  `fill`, `type`, `click`, `press`, `text`, `ui`, `shot`, `eval`, `wait`,
+  `waitfor`, `pages`, `use`, `newpage`, `closepage`, `frames`, `fclick`,
+  `ffill`, `ftext`, `mouse X Y`, `show`, `ask`, `unask`, `hold`, `state`,
+  `deeptext`, `upload`, `viewsize`, `creds`, `credinfo`, `addcred`,
+  `clearcreds`, `extid`, `ping`, `quit`, and `tab` (answered by the client
+  without connecting: which tab this environment resolves to, and why). An
+  argument of `-` is read from stdin, so `<a command that prints the secret> |
+  pkc fill '#pw' -` keeps a secret out of argv. Exit codes are 0 for success,
+  1 for a browser error, 2 for an absent browser or invalid instance, and 3 for
+  an unsafe socket or a failed connection or reply. Commands that read stdin
+  suppress browser error details because those details can contain the
+  submitted value.
+- Each T3 thread gets its own tab with nothing set. With no
+  `AGENT_BROWSER_TAB`, `T3CODE_THREAD_ID` set and the mode `ext` (the default),
+  `pkc` names the tab `t-` plus the first 10 hex characters of the SHA-256 of
+  the thread id (`pkc tab` prints it and where it came from). The client
+  derives it and the daemon takes it as any other name, checking its shape on
+  every request. An explicit `AGENT_BROWSER_TAB` always wins; set but empty is
+  an error; with neither variable (not in a T3 thread) the shared page is used;
+  `virtual` and `plain` never derive a tab, since they are one worker's own
+  browser. Subagents inherit the thread id, so they share their thread's tab: a
+  parallel helper that must not touch the foreman's page sets its own
+  `AGENT_BROWSER_TAB`. `agent-browser`'s liveness probe drops
+  `T3CODE_THREAD_ID`, so a thread id never decides whether an instance reads as
+  alive.
+- Named tabs pick a page within a running instance, so agents can share one
+  `ext` instance (and its extension) without sharing a page. Names contain 1 to
+  24 characters from `a-z`, `0-9` and `-`. `ping`, `extid` and `quit` apply to
+  the whole instance. The first command that needs a page opens one for the
+  name; `newpage` opens another. `pages` marks the caller's current page with
+  `*` and lists owners as `[tab name]`. `use N` can select a page owned by the
+  caller or a free page; the shared page and pages still opening or handling a
+  shared command are reserved. A popup with a known named opener stays in that
+  tab. `closepage` returns to its opener if still open, or to the last page in
+  the tab. A tab with no pages or creations pending is dropped. After the
+  instance has used a named tab, pages with no known opener appear as
+  `[unassigned]` until selected with `use N`. In a `virtual` instance the
+  WebAuthn authenticator is per page: `addcred`, `creds` and `credinfo` act on
+  the caller's page only, so a named tab that must answer a passkey prompt
+  loads its own credential. Cookies are shared, so other tabs ride the session.
+- `agent-browser start` from a T3 thread's shell lands in that thread's cgroup,
+  so a thread restart kills the daemon. For a browser that must outlive the
+  thread, start it in its own scope: `systemd-run --user --scope --collect
+  --unit=agent-browser-virtual-$(date +%H%M)
+  ~/OPS/.claude-config/bin/agent-browser start virtual` (where the view is
+  installed, `ext` is a service and needs none of this). The daemon handles
+  connections independently, so waiting in one tab leaves other tabs
+  responsive.
+- State: `$AGENT_BROWSER_HOME`, default `~/.local/share/agent-browser`:
+  `node_modules`, `ext/`, `profile-ext/` and `pkb*.log`. Chromium builds are
+  found through `PLAYWRIGHT_BROWSERS_PATH` (default `~/.cache/ms-playwright`):
+  the build playwright-core names in `browsers.json` when installed, else the
+  newest numbered directory there, so no build number is written in the code.
+  The daemon refuses to start on a socket something already answers on.
+- No extension is a valid box. Which password manager a person uses is theirs:
+  with nothing under `ext/*` of the state directory, `ext` mode starts a bare
+  full Chromium on the same persistent profile, so sign-ins still survive
+  restarts. An owner who wants their password manager unpacks its extension
+  under `ext/<name>/` (a directory holding `manifest.json`); it loads at the
+  next browser start. `agent-browser-view install` prints a note when it finds
+  none.
+- `agent-browser-view` is the owner's permanent view of the `ext` browser:
+  five systemd user services, each `Restart=always` and enabled at boot (units
+  in `.claude-config/systemd/agent-browser-*.service`, each running
+  `agent-browser-view run <part>`): `agent-browser-display` (Xvfb `:77`),
+  `agent-browser-ext` (the browser daemon on that display), `agent-browser-vnc`
+  (x11vnc on a private unix socket, no TCP port, no VNC password),
+  `agent-browser-web` (websockify and noVNC on a private unix socket) and
+  `agent-browser-api` (the page's controls). Where Tailscale is signed in,
+  `tailscale serve` publishes the web socket at
+  `https://<box>.<tailnet>.ts.net:8443/`, tailnet only. The front page
+  (`agent-browser/view.html`, copied over noVNC's files as `index.html`)
+  connects and reconnects by itself and, over HTTPS, keeps the owner's
+  clipboard and the remote browser's in step. Chromium is an X client of the
+  display, so only a display or browser restart closes tabs; `vnc` and `web`
+  restart freely.
+  - Who gets in: devices named in `~/.config/agent-browser/view-devices`
+    (`<tailnet stable node id> <name>`), checked by
+    `agent-browser/view_auth.py` on every page and on the stream. `tailscale
+    serve` replaces a client-sent `X-Forwarded-For` with the caller's tailnet
+    address; the check asks tailscaled who owns it. A tagged device is refused
+    even if listed. A request whose `Origin` is not the address the view was
+    opened at is refused too, on the stream and the API. The Tailscale login is
+    not the rule, because every box the owner signed in to carries it, agent
+    boxes included. A removed device is cut off at once (the web part
+    restarts); a newly allowed one may wait 30 seconds for a cached refusal to
+    expire.
+  - Commands: `status`, `url`, `published`, `start` (starts a part that is
+    down, never restarts one), `allow NAME` and `deny NAME`, `install` (the five
+    units and the node path in `~/.config/agent-browser/view.env`, started and
+    enabled on any box that has the apt packages; then, only where Tailscale is
+    signed in, the `sudo tailscale serve` entries), `cutover` (replaces a view
+    an agent started by hand; closes every tab once). `published` prints the
+    view address and exits 0 only when the units are installed, Tailscale is
+    signed in and both routes are on `tailscale serve`; otherwise it prints one
+    line of reason on stderr and exits 1. It writes nothing, never raises, and
+    spends at most about 2 seconds, because the guard asks it on every sign-in
+    page open.
+  - Tailscale, and so the view, is each owner's opt-in. Without it,
+    `agent-browser-view install` still installs, enables and starts the five
+    services, prints that the view is not published and the steps to publish
+    later (sign in to Tailscale, installing it first if it is missing, run
+    `agent-browser-view install` again, then `agent-browser-view allow
+    <device>`), exits 0 and runs no `sudo`. Nothing on such a box can open the
+    page but the same Linux user (the web socket is mode 600 in a private
+    directory). `status` then shows the parts and `entry     not published
+    (owner opt-in: ...)` and exits 0; `url` and `allow` exit 3 with the reason
+    in one line; `deny` works from the allow file alone; the device check
+    refuses everyone.
+  - Install as an app: the front page names a web manifest and an SVG icon, so
+    a Chromium-based browser's "Install this site as an app" gives the view a
+    window of its own. Both pass the same device check as every other file.
+  - Nothing an agent runs ends it: `agent-browser-view stop` exits 4 and stops
+    nothing, `agent-browser stop ext` refuses while the unit is active, and the
+    daemon refuses `pkc quit` when run by the unit. This is a convention with a
+    record, not a wall: every agent is the same Linux user. Who did what:
+    `journalctl --user -t agent-browser-audit` and `journalctl --user -u
+    agent-browser-web -g '^view:'`.
+  - The page's controls (`agent-browser/view_api.py`, published under `api/`
+    beside the view; a write must also carry `X-View: 1`, which another site
+    cannot send across origins): a tab strip naming each page's owner, a "needs
+    you" banner, an "I'm driving" switch, status lights, a size control, a
+    screenshot button and a file drop.
+    - A thread asks for the owner with `pkc ask "what you need"` (one open ask
+      per tab; the banner, the tab title count and a desktop notification show
+      it) and clears it with `pkc unask`. `pkc show` puts the caller's tab on
+      top.
+    - While the owner's switch is on (10 minutes, ends by itself, at most 60),
+      every command that acts on a page fails with exit 1 and "the owner is
+      driving the browser until HH:MM": wait and retry. Reads still answer.
+    - `pkc deeptext` returns the text inside shadow roots, closed ones
+      included: this is how a password manager's passkey dialog is read without
+      a screenshot. The lights (`agent-browser/view_lights.py`) use it on the
+      page on top and on pages with an open ask, and also flag a locked
+      password manager page and the accounts a Microsoft sign-in page shows.
+    - Files: what the owner drops on the page lands in
+      `~/agent-browser-files/in` (`pkc upload SELECTOR NAME` puts one into a
+      file input); what the browser downloads lands in
+      `~/agent-browser-files/out`. `AGENT_BROWSER_FILES` moves the folder.
+    - Size: `pkc viewsize [W H]` (800x600 to 2400x1300, default 1280x900).
+  - Needs `xvfb xauth x11vnc novnc websockify` to install; publishing needs
+    Tailscale signed in with HTTPS certificates on, and sudo once.
+    `AGENT_BROWSER_VIEW_DISPLAY`, `_PORT`, `_NOVNC` and `_DEVICES` override the
+    display, the tailnet port, the noVNC directory and the allow file. To turn
+    it off: `systemctl --user disable --now 'agent-browser-*.service'` and,
+    where it was published, `sudo tailscale serve --https=8443 off`.
+- Traps: a daemon dies if a client hangs up before its reply is written (EPIPE)
+  unless the socket has an error handler; `tests/manual/agent-browser-test.py`
+  runs that case against the real daemon and against a copy without the
+  handler, which must die. `DISPLAY` set means the full builds draw on that
+  display, so a test or a lane that inherits `:77` opens windows on the owner's
+  view: unset it for a private browser. x11vnc can sit on SIGTERM for a minute
+  with a viewer attached, so its unit has `TimeoutStopSec=3`, and it opens TCP6
+  port 5900 unless `-rfbportv6 0` is given, even with `-rfbport 0`.
+  websockify's auth plugin covers only the stream unless `--web-auth` is given.
+  Playwright's pages all report themselves visible, so which tab is on top
+  comes from an extension's `chrome.tabs`.
+- Tests: `tests/manual/agent-browser-test.py` (commands against a local page,
+  the stdin argument, the disconnect with its red proof, socket modes, named
+  sockets and tabs, a virtual-authenticator passkey created, exported, cleared
+  and loaded back, ext mode with two unpacked extensions and a persistent
+  profile, the defaults with no variable set, install, and a service browser
+  refusing `quit`) and `tests/manual/agent-browser-view-test.py` (the real
+  Xvfb, x11vnc and websockify on display `:97` with tailscale and systemctl
+  stubbed: who is admitted and refused, no TCP listener, `stop` refused,
+  `start` never restarting, cutover, and a box with no Tailscale session). Both
+  run every instance in their own `mktemp -d` runtime and state directory with
+  no `DISPLAY`, and end each by pid. They are manual suites (`tests/`, above).
+  Run them in `sandbox-run` with the checkout, Node and the Chromium builds
+  visible inside, for example with Node installed through nvm:
+
+  ```bash
+  node_dir="$(dirname "$(dirname "$(readlink -f "$(command -v node)")")")"
+  .claude-config/bin/sandbox-run --ro-bind "$PWD" --ro-bind "$node_dir" \
+    --ro-bind "$HOME/.cache/ms-playwright" -- python3 .claude-config/bin/tests/manual/agent-browser-test.py
+  .claude-config/bin/sandbox-run --ro-bind "$PWD" -- /usr/bin/python3 .claude-config/bin/tests/manual/agent-browser-view-test.py
+  ```
+
+  For an offline run with a populated npm cache, add `--no-net --ro-bind
+  "$HOME/.npm/_cacache"` and put `env npm_config_offline=true` before
+  `python3`.

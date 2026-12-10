@@ -1,0 +1,16 @@
+[Unit]
+Description=Agent browser view: the display the shared browser draws on (Xvfb)
+# Installed by `agent-browser-view install`, which fills in the command path. Chromium is an X client of this
+# display, so a restart here ends the browser and every tab; Upholds brings the browser back after one.
+StartLimitIntervalSec=0
+Upholds=agent-browser-ext.service
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/agent-browser/view.env
+ExecStart=@BIN@ run display
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
