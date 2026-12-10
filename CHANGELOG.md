@@ -4,6 +4,13 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2026-12-10: human checks are the agent's to clear
+
+- **The harness skill's browser section** now says an agent clears a "verify you are human" box or a
+  captcha itself and raises it to the owner only when it will not clear. Why: handing every check to
+  the owner stalls work on a click the agent can make, and a check that rejects the driven browser
+  loops for the owner as well, so the owner's click was never the fix there.
+
 ## 2026-12-09: the Chrome agent browser, and sign-ins go there
 
 - **A browser agents drive from the shell.** `agent-browser install` (once per Linux box) sets
