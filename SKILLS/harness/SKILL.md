@@ -53,6 +53,7 @@ Pick by what they need:
 - A thread wakes only on a message, a task notice or a schedule. "I will check later" with nothing armed means it never happens. Arm `schedule_task` bound to this thread, and have its prompt delete the schedule when done.
 - A background command stops after 30 minutes unless the call passes a longer `timeout` (2 hours at most).
 - To wait on a background command you started, use `t3_background_wait`. To wait on a pull request, `watch_pull_request`. Never a sleep loop.
+- Waiting on a person's approval while you keep working: where the box has it, `approval-wake new` prints a `callback_url` and `callback_ref` to pass on the request, and the decision arrives as a message mid-turn. Exit 3 means the box has no relay: bind a webhook task to the thread and end the turn.
 
 ## Helper agents and other threads
 

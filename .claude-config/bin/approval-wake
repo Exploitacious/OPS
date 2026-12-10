@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# approval-wake - get an approval broker callback that reaches this T3 thread as a steer.
+#
+# Why: a T3 webhook task bound to a thread always queues its message, so an approval decided
+# while the agent is mid-turn waits for the turn to end. A box can run one unbound
+# "Approval wake relay" webhook task instead; its short run forwards the broker's event to the
+# requesting thread with t3_thread_send mode auto (steer a running turn, else start one) and
+# settles its own thread so it leaves the owner's list when the run ends. Measured on one box:
+# a steer about 20 to 30 seconds after the approval. Retire this when T3 lets a bound task
+# deliver as a steer (pingdotgg/t3code pull request 52176, `sendMode`).
+#
+# Usage:
+#   approval-wake new [label]   register a ref for this thread; prints callback_url and
+#                               callback_ref to pass on an approval request
+#   approval-wake set-url       read the relay task's webhookUrl from stdin and store it (0600)
+#   approval-wake status        say whether the relay URL is stored and count live refs
+#
+# The relay URL is a bearer credential for the relay task: it is stored 0600, printed only by
+# `new` (the agent must pass it to the broker), and never logged. A ref maps to a thread id
+# only; the relay sends a fixed sentence, so a forged call can at most nudge a thread to read
+# a status it already owns. Refs older than a day are pruned on `new`.
+set -euo pipefail
+
+DIR="${OPS_STATE_DIR:-$HOME/.local/state/ops}/approval-wake"
+URL_FILE="$DIR/relay-url"
+REFS="$DIR/refs"
+
+die() { printf 'approval-wake: %s\n' "$1" >&2; exit "${2:-1}"; }
+
+setup() { umask 077; mkdir -p "$REFS"; chmod 700 "$DIR" "$REFS"; }
+
+case "${1:-}" in
+  set-url)
+    setup
+    IFS= read -r url || true
+    [[ "$url" =~ ^https://relay\.t3\.codes/v1/hooks/[A-Za-z0-9_~%.-]+/[A-Za-z0-9_~%.-]+/[A-Za-z0-9_~%.-]+$ ]] \
+      || die "that is not a T3 webhook URL (https://relay.t3.codes/v1/hooks/<key>/<task>/<token>)" 2
+    printf '%s' "$url" > "$URL_FILE.tmp" && mv "$URL_FILE.tmp" "$URL_FILE"
+    echo "approval-wake: relay URL stored"
+    ;;
+  new)
+    setup
+    [[ -s "$URL_FILE" ]] || die "no relay on this box (no stored relay URL): bind a webhook task to your thread instead" 3
+    thread="${T3CODE_THREAD_ID:-}"
+    [[ -n "$thread" ]] || die "T3CODE_THREAD_ID is not set: not in a T3 thread" 3
+    label="${2:-wake}"
+    [[ "$label" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,23}$ ]] || die "label: 1 to 24 letters, digits, dot, underscore or dash" 2
+    find "$REFS" -name '*.json' -mmin +1440 -delete 2>/dev/null || true
+    ref="${label}-$(date -u +%Y%m%dT%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+    python3 -I -c 'import json,sys; json.dump({"threadId": sys.argv[1], "createdAt": sys.argv[2]}, open(sys.argv[3], "w"))' \
+      "$thread" "$(date -u +%FT%TZ)" "$REFS/$ref.json"
+    printf '{"callback_url": "%s", "callback_ref": "%s"}\n' "$(cat "$URL_FILE")" "$ref"
+    ;;
+  status)
+    if [[ -s "$URL_FILE" ]]; then echo "relay URL: stored"; else echo "relay URL: none"; fi
+    echo "live refs: $(find "$REFS" -name '*.json' 2>/dev/null | wc -l)"
+    ;;
+  *)
+    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac
