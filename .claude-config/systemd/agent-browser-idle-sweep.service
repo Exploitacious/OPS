@@ -1,0 +1,13 @@
+[Unit]
+Description=Agent browser: close tabs nobody has used for 24 hours
+# Reads and closes through the browser's own socket, and does nothing when the browser is down. No Wants= on the
+# browser: the sweep must never start a browser the owner stopped. Opt-in per box (bin/README.md, agent-browser).
+
+[Service]
+Type=oneshot
+TimeoutStartSec=300
+# agent-browser-view install writes AGENT_BROWSER_NODE (an absolute path) to view.env, because a node installed
+# under HOME (nvm, fnm) is not on the user manager's PATH; without that file, `node` from the manager's PATH runs it.
+# systemd turns $$ into a literal $, so the shell sees ${AGENT_BROWSER_NODE:-node} and "$0" (the script's path).
+EnvironmentFile=-%h/.config/agent-browser/view.env
+ExecStart=/bin/sh -c 'exec "$${AGENT_BROWSER_NODE:-node}" "$$0"' %h/OPS/.claude-config/bin/agent-browser-idle-sweep

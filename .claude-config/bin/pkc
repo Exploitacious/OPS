@@ -22,6 +22,22 @@ const fromStdin = raw.includes('-');
 const stdin = fromStdin ? fs.readFileSync(0, 'utf8').replace(/\r?\n$/, '') : '';
 const args = raw.map(a => a === '-' ? stdin : a);
 const wireCmd = TAB === undefined ? cmd : TAB_PREFIX + cmd;
+// Stamp the tab as used, so bin/agent-browser-idle-sweep closes only a tab nobody has used for its idle limit. The
+// read-only listings (ping, pages, state) do not count as use. Best effort: a stamp that cannot be written never stops
+// the command, but it says so, because a tab with no stamp and no navigation can be closed while a thread still
+// holds it.
+if (TAB !== undefined && !['ping', 'pages', 'state'].includes(cmd)) {
+  try {
+    const dir = path.join(process.env.XDG_STATE_HOME || path.join(process.env.HOME || '', '.local/state'), 'agent-browser', 'tab-activity');
+    if (!path.isAbsolute(dir)) throw new Error('no HOME or XDG_STATE_HOME');  // never stamp into the working directory
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const now = new Date();
+    fs.closeSync(fs.openSync(path.join(dir, TAB), 'a', 0o600));
+    fs.utimesSync(path.join(dir, TAB), now, now);
+  } catch (e) {
+    console.error(`WARNING could not record this tab's use for the idle sweep (${e.message})`);
+  }
+}
 const s = net.connect(SOCK); let buf = '';
 s.setEncoding('utf8');
 s.on('connect', () => s.end(JSON.stringify({ cmd: wireCmd, args, tab: TAB })));
