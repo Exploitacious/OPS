@@ -4,6 +4,39 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2026-12-17: agents ask less, close sooner, and lanes dodge four more traps
+
+- **Fewer questions.** `how-i-work.md` Intake detail no longer says "ask in rounds until no
+  decision is left open": ask only what no tool or record settles, batch what remains into one
+  list (options, your pick, the default), and do a reversible internal step you would recommend
+  instead of asking about it. Asks are for what is irreversible, outward-facing, spends money or
+  is a real design fork. Why: agents in one copy asked "I recommend yes; if you say nothing,
+  nothing changes" about reversible work for a month, and the person typed "1. Yes 2. Yes"
+  hundreds of times. A person is also not a blocker when the ruling, the change and the access
+  are already in hand: do it, read it back, tell them. `foreman.md` Intake carries the short form.
+- **Post-close checks.** A ticket, task or project closes once its work is done and logged;
+  verify before the close within a couple of days, never weeks, and run a check that must wait
+  as a post-close check (a scheduled task or its own thread that logs no time, leaves the item
+  closed and ends silently when nobody needs to know). Why: items sat open for weeks for one
+  late check. `how-i-work.md` Intake detail, with one line in `foreman.md` Close loops now.
+- **One review rule, not two.** `how-i-work.md` Review pickup sent "the rest of the code" to a
+  standing Sonnet refutation lane while `foreman.md` landed it on verification; it now lands on
+  verification in both, with a refutation lane only for a claim the foreman cannot probe
+  cheaply. Plans no longer go to the reviewer: the written plan of a risky or multi-lane build
+  goes to the consult (the second mind), and `model-roles.md` and `foreman.md` say the same.
+- **Full-tool-scope lanes.** `ops-investigator` and `ops-auditor` have only files and the shell,
+  so a lane of either type cannot call an MCP tool; `foreman.md`, P8, P11 and both agent
+  descriptions now send a read through an MCP tool to `ops-worker` or `general-purpose` (in a
+  workflow, leave the agent type unset).
+- **Four more lane traps in the lane block** (`hooks/lane-rules.sh`, carried by the three agent
+  definitions): never `git stash` (one stash list serves every worktree), check `git log -1`
+  against the base commit the brief names, stage exact paths and never a folder other lanes write
+  into, and never edit a script a background run is executing. The foreman-side ones (diff a
+  lane's output against rulings made after it launched, check workflow lane results for
+  placeholder output, and `resumeFromRunId` replaying only the unchanged prefix) are in
+  `how-i-work.md` P8 and P12. The block's size cap in `tests/lane-rules-test.sh` moves from
+  about 1,200 to about 1,400 characters.
+
 ## 2026-12-10: an approval reaches a busy thread mid-turn
 
 - **`approval-wake`.** An agent that asks an approval broker for access and keeps working runs

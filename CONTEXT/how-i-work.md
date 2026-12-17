@@ -16,8 +16,18 @@ always-on layer stays short and this file carries the depth.
 
 ## Intake detail
 
-Ask in rounds, each question with a recommendation, until no decision is
-left open. The question tool depends on the provider and mode: Claude Code's
+Ask only what no tool or record settles, each question with a
+recommendation. Batch the decisions that remain into one list, each with its
+options, your pick, and the default that applies if the Operator says
+nothing. A reversible, internal step you would recommend is done, not asked:
+do it, read it back, and log it in one line so the Operator can veto it.
+Asks are for what is irreversible, outward-facing, spends money, or is a real
+design fork no record settles. Why: in a month of one OPS copy's sessions,
+agents asked "I recommend yes; if you say nothing, nothing changes" about
+reversible internal work, and the person typed "1. Yes 2. Yes" hundreds of
+times; each of those questions cost a round trip and decided nothing.
+
+The question tool depends on the provider and mode: Claude Code's
 AskUserQuestion takes concrete options with a recommended default; where no
 such tool exists, ask in numbered prose with each question's choices spelled
 out. Offer a choice, not an empty prompt:
@@ -35,15 +45,32 @@ Close loops now; do not schedule them. Scope to what the assignment needs and
 finish it in the session: reversible, low-impact work with a read-back and an
 instant rollback beats a multi-day audit, a next-day verification, or a
 recurring retry. A wait or gate needs a named external blocker and a risk that
-justifies it. One ticket per piece of work, closed when its quick part is
-done; fleet-wide or multi-day follow-on goes to the owning project's backlog,
-not to new long-dated tickets or plan blocks. Answer questions from tools and
-records first; put to the Operator only what no source settles, and to their
-team nothing the Operator could answer. Why: in the harness OPS is ported
-from, a pass meant to close the easy findings of a security report grew
-three-day audits, next-day checks, daily retries and fleet policy plans,
-when most of its changes could have been made, read back and closed the same
-day.
+justifies it. A person is not that blocker when the durable answer or fix is
+already in hand (their ruling, the exact change, the access to make it): do
+it, read it back, and tell them, with a note where their own agent will see
+it so the work is not done twice. A step that is outward-facing or hard to
+undo still waits for the Operator. One ticket per piece of work, closed when
+its quick part is done; fleet-wide or multi-day follow-on goes to the owning
+project's backlog, not to new long-dated tickets or plan blocks. Answer
+questions from tools and records first; put to the Operator only what no
+source settles, and to their team nothing the Operator could answer. Why: in
+the harness OPS is ported from, a pass meant to close the easy findings of a
+security report grew three-day audits, next-day checks, daily retries and
+fleet policy plans, when most of its changes could have been made, read back
+and closed the same day; and a finished fix once sat reported as waiting on a
+teammate's go to their own agent, though the ruling, the edit and the access
+were all in hand.
+
+Post-close checks. A ticket, task or project closes once its work is done
+and its time is logged; a later check never holds it open. Verify what you
+can before the close, within a couple of days, never weeks. A check that
+truly must wait is a post-close check: a scheduled task (or its own thread)
+that runs it, logs no time, leaves the item closed, and ends silently when
+there is nothing for the Operator or anybody else to know. Only new work it
+finds opens a new item. Keep them rare. Why: in the harness OPS is ported
+from, a finished project sat on hold for two weeks for one count an agent
+wanted to re-run later, and the board filled with items kept open for checks
+scheduled far in the future.
 
 ## Reporting to the Operator
 
@@ -193,23 +220,28 @@ the expensive kind).
   brief) plus the Operator's own read of the diff before it merges. Neither
   alone replaces the second vendor's independence; together they are the
   fallback, and the Operator's read is not optional.
-- **Sonnet 5.5 refutation lane:** the rest of the code. Internal tooling,
-  offline and read-only scripts whose failure is visible and reversible,
-  harness lifecycle code, refactors proven by tests.
-- **Land on verification, no second review:** docs, doctrine, context files,
-  skills, memory, READMEs, changelogs; design docs, decisions, and Operator
-  rulings recorded as config; front-end content and styling; tests-only
-  changes, config checkable in one read, generated files, lockfiles,
-  fixtures; live-incident hotfixes (their code rides the next review).
+- **Land on the foreman's verification, no second review:** the rest of the
+  code (internal tooling, offline and read-only scripts whose failure is
+  visible and reversible, harness lifecycle code, refactors proven by tests);
+  docs, doctrine, context files, skills, memory, READMEs, changelogs; design
+  docs, decisions, and Operator rulings recorded as config; front-end content
+  and styling; tests-only changes, config checkable in one read, generated
+  files, lockfiles, fixtures; live-incident hotfixes (their code rides the
+  next review). A Sonnet 5.5 refutation lane (`ops-auditor`) is for a claim
+  in this bucket the foreman cannot probe cheaply, not a standing pass.
 
-Plan review: before the first build lane of a risky or big build (code bound
-for the second vendor, or any multi-lane build or workflow), the written plan
-(the goal, what is settled, the build split, the gates, the open questions)
-goes to the second vendor as the digest with no diff, or with none to an Opus
-5.5 refutation lane. The foreman pushes back where it disagrees and brings the
-Operator only the disagreements that survive, as questions. Routine fixes skip
-it. Why: scope is cheapest to change before the build, and a review that only
-sees the finished diff can no longer move it.
+Plans go to the second mind, never the reviewer. Before the first build lane
+of a risky or big build (code bound for the second vendor, or any multi-lane
+build or workflow), the written plan (the goal, what is settled, the build
+split, the gates, the open questions) goes to the consult
+([model-roles.md](model-roles.md), the second mind's first moment), worded as
+a challenge to its premise. The foreman pushes back where it disagrees and
+brings the Operator only the disagreements that survive, as questions.
+Routine fixes skip it, and so does a seat without the consult model. Why:
+scope is cheapest to change before the build, which is why the plan still
+gets an outside read. The harness OPS is ported from retired plan review by
+the reviewer for good: the reviewer is for finished code, and challenging a
+plan's premise is the consult's job.
 
 One review per finished body of work, one round: send the whole verified
 package after its own fixes land, so no reviewer reads code that is about to
@@ -553,16 +585,35 @@ bypassed hooks, or "see source" in place of the requested artifact.
 What a lane cannot know unless its brief says so: the skills to load, by exact
 name, since skill hints never reach a lane and a read-scoped type has no Skill
 tool (give it the `SKILLS/<name>/SKILL.md` path); that a change bound for the
-second vendor opens its PR and stops, never merges; and its own worktree and
+second vendor opens its PR and stops, never merges; its own worktree and
 `mktemp -d` scratch directory, removed by exact path, never a glob (a glob once
-deleted sibling lanes' live directories). Lane traps: `ops-investigator` and
-`ops-auditor` cannot write files, so they return text; a lane's background
+deleted sibling lanes' live directories); and the base commit its worktree
+should start from, which it checks with `git log -1` before building (a
+worktree made right after a merge has come up one merge behind, and the
+lane's report then measured the older tree). Lane traps: `ops-investigator`
+and `ops-auditor` cannot write files, so they return text, and their only
+tools are files and the shell, so they reach no MCP tool: a read of a live
+system through an MCP tool goes to `ops-worker` or `general-purpose`, and a
+workflow lane that needs one leaves its agent type unset (lanes typed
+read-only have come back "no tools" and burned a round); a lane's background
 command never wakes it, so gates and long steps run in the foreground, and a
 stop, change and restart of a live service run in one call behind a trap that
 restores it; a workflow lane cannot write a report file and its structured
 output fails to parse from about 4 KB, so ask for short typed fields; and a
 lane never runs `git config`, because a scope-less one from a worktree became
-the shared repo's identity.
+the shared repo's identity. The lane-rules hook gives every lane the shell
+and git traps it hits itself (`.claude-config/hooks/lane-rules.sh`); the
+ones below are the foreman's.
+
+A lane knows only the rulings in its brief. When the Operator rules on
+something while a lane or workflow runs, write the ruling down with the check
+it implies, and diff the lane's output against it before landing or sending
+it on. Why: a fix lane once wired a coverage gap into a health verdict
+minutes after the Operator ruled such gaps are by design; only the written
+check caught it. While lanes write into a tree, stage only the exact paths
+you mean (a lane's folder after it reports done), never the parent: a
+foreman's `git add` of a shared folder once committed two lanes' half-written
+files.
 
 ### P9. Tests scale with the work
 
@@ -624,9 +675,10 @@ Operator, and "one capable lane beats three"
 ([foreman: Orchestration](foreman.md#orchestration)) stays the cost rule.
 Why: a lane the work needs is part of the assigned work, and asking first
 stalls work the Operator already handed over. In Claude Code, thorough reads
-use the `ops-*` lanes or `general-purpose`; reserve the built-in `Explore`
-for one-shot symbol lookups, because its excerpt reads have produced
-fabricated counts.
+use the `ops-*` lanes or `general-purpose`, and a read that needs an MCP tool
+uses a full-tool-scope lane (`ops-worker` or `general-purpose`; P8 lane
+traps); reserve the built-in `Explore` for one-shot symbol lookups, because
+its excerpt reads have produced fabricated counts.
 
 ### P12. Orchestration tiers: match the primitive to the work
 
@@ -637,6 +689,17 @@ agents or orchestration worth codifying. When the
 answer's value does not justify a workflow, use the cheaper viable tier.
 Refutation workflows use the same briefing and verification discipline as
 manual delegation.
+
+Two workflow traps. Check every lane's result for degenerate output (a
+placeholder such as "test claim", an empty summary, a missing field) before
+synthesis, and rerun a bad lane as a direct Agent call whose brief says that
+placeholder values are a failure: a lane has returned its own probe of the
+output schema as its final answer, and only the verify stage noticed.
+`resumeFromRunId` replays cached results only for the longest unchanged
+prefix of agent calls, in call order, so editing an early lane reruns every
+later one, finished lanes included (reruns once merged main into branches
+already under review); to rerun a subset, write a script that holds only
+those lanes.
 
 Lanes run as high as the work needs. Briefs split work for parallelism, never
 to save context: every continuation lane re-pays its reading, a restart cost
