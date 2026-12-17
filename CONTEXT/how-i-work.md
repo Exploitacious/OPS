@@ -243,18 +243,65 @@ gets an outside read. The harness OPS is ported from retired plan review by
 the reviewer for good: the reviewer is for finished code, and challenging a
 plan's premise is the consult's job.
 
-One review per finished body of work, one round: send the whole verified
-package after its own fixes land, so no reviewer reads code that is about to
-change. The second vendor gets a digest (each part's what and why, the
-decisions already made, the tests already run, known failures to ignore) and
-no list of claims, so it is not steered. A finding in expensive-miss code
-found by a refutation lane moves into that review. Fixes for findings ride
-the next package, except secrets and guards, where a short review of just
-the fix earns its cost. A continued reviewer thread remembers its earlier
-verdicts, so each batch prompt asks for a fresh adversarial read of the new
-delta and states which earlier findings the foreman kept or reverted, and
-why. Disagreements between a reviewer and the foreman go to the Operator
+One review per finished body of work: send the whole verified package after
+its own fixes land, so no reviewer reads code that is about to change. The
+second vendor gets a digest (each part's what and why, the decisions already
+made, the tests already run, known failures to ignore) and no list of claims,
+so it is not steered. A finding in expensive-miss code found by a refutation
+lane moves into that review. A continued reviewer thread remembers its
+earlier verdicts, so each batch prompt asks for a fresh adversarial read of
+the new delta and states which earlier findings the foreman kept or reverted,
+and why. Disagreements between a reviewer and the foreman go to the Operator
 with both positions and a recommendation.
+
+**The bar.** The reviewer advises; the foreman decides. `second-vendor-review`
+states the bar in its prompt, so the reviewer sorts every finding into one of
+two classes, and the foreman holds every finding to the same line, whichever
+reviewer raised it:
+
+- **Must fix:** a defect a user, our data or our deployment would actually hit
+  on a path the code takes today, or a serious security problem. Proven with
+  its path: the caller, input or schedule that reaches it, and what the person
+  or system then sees. A case nobody can tie to such a path is a Must fix only
+  when its outcome would be critical (data loss, an auth or tenant boundary
+  crossed, secrets exposed, production down).
+- **Noted, no action expected:** at most five one-liners (low impact,
+  hardening against a case nobody has shown, a missing feature, anything
+  outside the change); none is a fine answer. Findings are graded against
+  what exists today, not against perfect: a gap that behaves the same without
+  the change is not its defect, and a feature, tooling or redesign the mission
+  does not ask for is one Noted line.
+
+The foreman judges each finding on its merits. It fixes a Must fix that
+holds, and always a finding it judges high. It declines in one line, with the
+reason, a finding that needs an implausible premise, guards a case that does
+not occur here, or buys a theoretical gain with complexity. A real but
+low-impact finding goes into the PR body and the repo's Follow-ups with a
+line on why, not into the diff. Why: in the harness OPS is ported from, the
+reviewer was asked to report every finding and leave the filtering to the
+foreman; it raised about 2.5 findings a pass, and foremen chased the edge
+cases round after round, so each pass grew the change's scope (measured
+2026-12-10). A reviewer told what counts, and a foreman told what to decline,
+keep a review to the defects people would hit.
+
+**The round rule.** Only a Must fix justifies a re-send of the same package,
+and only when its fix changed real logic; the re-send's digest says why. Other
+fixes ride the next package; secrets and guards are where a short review of
+just the fix earns its cost. Round two and later reviews the fixes only: a new
+point on code that did not change since the last round goes to Follow-ups
+unless the foreman judges it high. The re-send's digest says which round it
+is, what changed since the last review, and each declined point with its
+one-line reason; a point raised again without new evidence stays declined. A
+third round on one workstream first takes a shape check from the second mind
+([model-roles.md](model-roles.md), its after-a-miss moment): one question, "is
+this converging, or is the design wrong?", and its one-line answer goes into
+the third round's digest. A copy without the consult model has Opus 5.5 answer
+it. Rounds are not capped, because later rounds do catch real defects; the
+rule ends the loop in which each pass raises new edge cases on code that never
+changed (in the week before that measurement, about one workstream in twelve
+ran three or more rounds). `second-vendor-review` carries the rule to the
+reviewer through the digest: its prompt tells a later round to review the
+fixes only and to leave a declined point alone without new evidence.
 
 The refutation lane tries to break the foreman's numbered claims about a
 change; it does not "review the branch". Stating the claims forces the

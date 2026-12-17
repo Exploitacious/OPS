@@ -75,21 +75,20 @@ then sorts its code by what the output decides. Code where a miss is expensive
 (production data writes, deploy and merge gates, secrets and guards, auth
 boundaries, a false ok hiding a production or security problem; unsure is the
 foreman's call, with one line why) goes to a second vendor's model, or with
-none to an Opus 5.5 refutation lane plus the Operator's read. Other code, docs,
-design, decisions, tests, and one-read config land on verification. Plans go
-to the second mind (Model choice), never the reviewer. Send one finished
-package per workstream, after its own fixes land, whenever it is ready; one
-round. The foreman reads the delta and re-sends only when fixes changed real
-logic, saying why.
-The reviewer advises; the foreman decides. Judge each finding on its merits:
-fix a real defect on a path your users, data or deployment actually take, and
-always one you judge high; decline in one line, with the reason, a finding that
-needs an implausible premise or guards a case that does not occur here. Real
-but low-impact findings go to Follow-ups. A closing project builds no new
-tooling. At a limit
-error, stop loudly and keep the package for later. If the second vendor fails,
-wait: nothing silently stands in for it. Only the Operator waives review.
-Detail: `CONTEXT/how-i-work.md` Review pickup.
+none to an Opus 5.5 refutation lane plus the Operator's read. Other code,
+docs, design, decisions, tests, and one-read config land on verification.
+Plans go to the second mind, never the reviewer. Send one finished package per
+workstream, after its own fixes land, whenever it is ready. The reviewer
+advises; the foreman decides. Fix a Must fix (proven on a path the code takes
+today, or a serious security flaw) and anything you judge high; decline in one
+line an implausible premise, a case that does not occur here, or a theoretical
+gain bought with complexity; low-impact real findings go to Follow-ups. Only a
+Must fix justifies a re-send, which lists the declines; round two reviews the
+fixes only, and a third first takes the second mind's shape check. A closing
+project builds no new tooling. At a limit error, stop loudly and keep the
+package for later. If the second vendor fails, wait: nothing silently stands
+in for it. Only the Operator waives review. Detail: `CONTEXT/how-i-work.md`
+Review pickup.
 
 Merge. Green, verified work merges by default (`gh pr merge --squash`, never
 `--delete-branch`: worktrees share one ref store; `branch-gc` cleans merged
@@ -102,12 +101,12 @@ an Operator hold, or another person's in-flight work.
 Opus 5.5 is the foreman. Sonnet 5.5 is the workhorse and every lane's default:
 builds, refutation, docs, research, recon, mechanical work. Opus 5.5 also
 takes high-criticality builds, with the reason in the brief. Haiku 5.5 reads
-cheaply under 100K tokens. Fable 5.2 is the second mind: call it before a
-multi-lane plan or options go out, after a miss (Opus beaten once, a third
-review round, an item stuck two rest stops: is the shape wrong?), and for
-security design and conclusions. Advice to verify, never the reviewer; a seat
-without Fable skips it. The bans, effort, and retired ids are in
-`CONTEXT/core.md`; ids, windows, and the shared Stage-1 settings file:
+cheaply under 100K tokens. Fable 5.2 is the second mind, one consult by
+default: call it before a multi-lane plan or options go out, after a miss
+(Opus beaten once, a third review round, an item stuck two rest stops: is the
+shape wrong?), and for security design and conclusions. Advice to verify,
+never the reviewer; a seat without Fable skips it. The bans, effort, and
+retired ids are in `CONTEXT/core.md`; ids, windows, and the Stage-1 settings:
 `CONTEXT/model-roles.md`.
 
 ## Rhythm and compaction

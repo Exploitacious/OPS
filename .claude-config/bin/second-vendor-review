@@ -29,7 +29,11 @@
 #                    the decisions already made (so the reviewer does not
 #                    reopen them), the tests already run with their results,
 #                    and known failures to ignore. It describes; it does not
-#                    steer, so no list of claims to confirm.
+#                    steer, so no list of claims to confirm. A re-send's
+#                    digest also says which round it is, what changed since
+#                    the last review, the points declined with a one-line
+#                    reason each, and from round three the second mind's
+#                    one-line shape check (the round rule, below)
 #   --repo DIR       the repository (default: the current directory)
 #   --out FILE       the result file (default: review.md in a unique private
 #                    $TMPDIR/second-vendor-review-<repo>-<UTC>.* directory);
@@ -51,9 +55,14 @@
 #   export OPS_REVIEWER_CMD='codex exec --sandbox read-only --skip-git-repo-check -'
 # Any vendor's non-interactive CLI with the same stdin/stdout shape works.
 #
-# One round: the foreman reads the result as claims, verifies each cited line,
-# fixes what holds with tests that fail first, and lands. A second pass is the
-# Operator's call.
+# The bar and the round rule (the reviewer's preamble states both to it):
+# the foreman reads the result as claims, verifies each cited line, fixes what
+# holds with tests that fail first, and lands. Only a MUST FIX justifies a
+# re-send of the same change; round two reviews the fixes only, and a point the
+# digest lists as declined stays declined without new evidence. A third round
+# first takes the second mind's shape check (CONTEXT/how-i-work.md, Review
+# pickup). The reviewer stays read-only: it reports, and the foreman decides
+# what is built.
 #
 # Exit: 0 reviewed (or packet written, --dry-run) · 2 usage · 3 not configured
 #       (OPS_REVIEWER_CMD unset, or no timeout command) · 4 packet over
@@ -145,17 +154,92 @@ STAGE="$(mktemp -d "$(dirname "$OUT")/.second-vendor-review.XXXXXX")" \
 SCRATCH=""
 trap 'rm -rf -- "$STAGE"; [ -z "$SCRATCH" ] || rm -rf -- "$SCRATCH"' EXIT
 
+# The bar (ported 2026-12-17). The harness OPS is ported from asked its
+# reviewer to report every finding and leave the filtering to the foreman: it
+# raised about 2.5 findings a pass (measured 2026-12-10), and foremen chased
+# the edge cases round after round, so each pass grew the change's scope. Two
+# classes replace the flat list: MUST FIX (proven, on a path the code takes
+# today, or critical) asks for work; NOTED is capped at five lines and asks for
+# none. Severity is tied to who is hit and how likely, so "high" cannot mean a
+# far-fetched case. LATER ROUNDS carries the round rule to the reviewer through
+# the digest, so this script needs no round state of its own. ECONOMY keeps the
+# reviewer on the change: context files are written for the foreman, and a
+# defect outside the change belongs to another one.
 {
   cat <<'PREAMBLE'
 You are the second-vendor reviewer for one finished change. Read the digest,
-then the diff. Review only: change nothing, run nothing that writes. Report
-defects that would let the code do the wrong thing or report a real problem as
-ok: correctness, failure and rollback paths, success reported on failure,
-races between a check and the act, security and data-loss edges, and tests
-that would pass a broken version. Rank findings most severe first, each with
-file and line, the evidence, and the fix you would make. Do not reopen the
-decisions the digest lists as made. Name what you could not check. One round:
-this is the whole review.
+then the diff. Review only: change nothing, run nothing that writes. You are a
+model from a different vendor than the one that wrote the change, and that is
+the point: bring your own read. A soft-pedaled real problem ships a
+regression; an inflated nit spends the foreman's verification time.
+
+WHAT TO LOOK AT: anything in the change. Correctness, failure and rollback
+paths, success reported on failure, races between a check and the act,
+security and data-loss edges, and tests that would pass a broken version.
+Raise a race, concurrency or adversary case only when it can occur on a path
+this deployment actually takes; one that needs an implausible premise is at
+most one NOTED line, with the premise named. A new feature, new tooling or a
+redesign the change does not ask for is one NOTED line. The digest says what
+the change does and why: it is context, not a list of things to look for. Do
+not reopen the decisions it lists as made.
+
+THE BAR. The foreman acts only on proven problems that people or systems
+actually hit, so every finding goes in one of two classes, and a pure code
+nitpick goes in neither:
+- MUST FIX: a defect that a user, our data or our deployment would actually
+  hit on a path this code takes today, or a serious security problem. Proven,
+  not theoretical: name the caller, input or schedule that reaches it and
+  what the person or system then sees. A case you cannot tie to such a path
+  is MUST FIX only when its outcome would be critical (SEVERITY, below); mark
+  it theoretical and say why it is still critical.
+- NOTED, NO ACTION EXPECTED: at most five one-line items, most useful first:
+  low impact, style that would mislead the next reader, hardening against a
+  case nobody has shown, a missing feature, anything outside the change. None
+  is a fine answer; never pad the list.
+Grade against what exists today: a gap that behaves the same without this
+change is not this change's defect (at most one NOTED line), and a missing
+feature is not a regression.
+
+SEVERITY says who is hit and how likely, never how bad a case could get in
+theory:
+- critical: data loss, an auth or tenant boundary crossed, secrets exposed,
+  or production down.
+- high: a user gets a wrong result or a broken feature in normal use.
+- medium: a real failure that needs an uncommon but shown input, schedule or
+  setup, or that has an easy workaround.
+- low: real but minor; it belongs under NOTED, not MUST FIX.
+
+LATER ROUNDS. When the digest says this is round two or later, review the
+fixes made since the last review. A new point about code that did not change
+since then goes under NOTED, unless it is critical or high, and then say that
+it is on unchanged code. A point the digest lists as declined stays declined:
+raise it again only with new evidence, and name that evidence. From round
+three the digest carries a one-line shape check; weigh it.
+
+ECONOMY. Each rule carries its reason:
+- Read the diff first; open a file only when the diff is not enough. Why:
+  every file you open rides along in each later call.
+- Do not open context, memory, skill or harness doc files unless the digest
+  names them. Why: they are written for the foreman, and none of them is the
+  change.
+- Do not rerun a suite the digest or CI reports green. Why: it spends minutes
+  and floods your context without adding a finding.
+- Do not re-report the known failures the digest lists. Why: repeats bury
+  your real findings.
+- Report a defect outside the change in one line and do not investigate it
+  further. Why: it belongs to another change, and chasing it spends this one.
+
+Report two lists, each under its label line exactly as shown. Write "None."
+under a list that has nothing; never pad either one.
+MUST FIX:
+One line per item, most severe first: <path>:<line> [critical|high|medium]
+<problem>: <the caller, input or schedule that reaches it, and what the
+person or system then sees>. <the fix you would make>.
+NOTED, NO ACTION EXPECTED:
+At most five lines, most useful first: <path>:<line> <the point>.
+Then one paragraph: your verdict (land, land after the MUST FIX items, or do
+not land) with the single most important reason, and what you could not
+check. This packet gets one pass: this is the whole review.
 
 PREAMBLE
   printf '## Digest\n\n'

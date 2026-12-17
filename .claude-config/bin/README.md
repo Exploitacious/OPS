@@ -215,6 +215,15 @@ reviewer sees the packet and never your tree. Without `OPS_REVIEWER_CMD` it
 exits 3 and names the fallback (an Opus 5.5 refutation lane plus the
 Operator's read). Nothing runs it on its own.
 
+The preamble states the review bar (`CONTEXT/how-i-work.md`, Review pickup):
+the reviewer stays read-only and sorts each finding into MUST FIX (a defect
+proven on a path the code takes today, or a serious security problem) or
+NOTED, NO ACTION EXPECTED (at most five lines), graded against what exists
+today, and keeps out of context files and defects outside the change. A
+re-send's digest says which round it is, what changed, and what the foreman
+declined; the preamble tells a later round to review the fixes only and to
+leave a declined point alone without new evidence.
+
 ```
 second-vendor-review --base REF --digest FILE [--repo DIR] [--out FILE] [--exclude SPEC]... [--max-kb N] [--timeout S] [--dry-run]
 export OPS_REVIEWER_CMD='codex exec --sandbox read-only --skip-git-repo-check -'   # one example
