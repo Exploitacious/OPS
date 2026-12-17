@@ -1670,10 +1670,18 @@ thread gets the foreman boot. So the rules ride in what fires.
   command per call in an isolated worktree with `git -C`, never `pkill -f` or
   `pgrep -f` by pattern (kill an exact PID or use `safe-pkill`), the tool is
   `Bash` with a capital B, load a deferred tool with `ToolSearch select:<exact
-  name>` after a compaction, and print and check a variable path before
-  `rm -rf`. The `ops-worker`, `ops-investigator` and `ops-auditor` agent
-  definitions carry the same block, and a lane whose definition has it is not
-  told twice; `lane-rules.sh --block` prints the text, which
+  name>` after a compaction, print and check a variable path before
+  `rm -rf`, never `git stash` (every worktree of a repo shares one stash
+  list), check `git log -1` against the base commit the brief names before
+  building, stage exact paths and never a folder other lanes write into, and
+  never edit a script a background run is executing (bash reads it as it
+  runs, so the run skips steps and still exits 0). Traps only the foreman can
+  act on (a ruling made after a lane launched, a workflow lane's placeholder
+  output, a resume that reruns finished lanes) are in `CONTEXT/how-i-work.md`
+  P8 and P12, not in the block every lane pays for. The `ops-worker`,
+  `ops-investigator` and `ops-auditor` agent definitions carry the same block,
+  and a lane whose definition has it is not told twice; `lane-rules.sh
+  --block` prints the text, which
   `tests/lane-rules-test.sh` compares to the agent definitions. This is context
   injected at lane start, not a command gate: nothing in it refuses or rewrites
   a command. The Stage-1 settings register it on `SubagentStart` and

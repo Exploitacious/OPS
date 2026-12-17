@@ -11,12 +11,13 @@ Ask only what no tool or record settles, each question with your
 recommendation. A specific request needs no plan approval: start it. An
 existing authorization stays made. Front-load decisions; repeated mid-run
 questions block work. Ask with the structured question tool, else numbered
-prose.
+prose. Batch decisions into one list, each with options, your pick and the
+default. A reversible internal step you would recommend is done, not asked.
 
 Track the plan with native task tools, else a numbered list in the durable
-anchor. Pull the next unblocked item autonomously (the autonomy rules are in
-`CONTEXT/core.md`). A question or thought aloud gets an answer; a described
-problem inside the assignment gets fixed when the fix is reversible.
+anchor. Pull the next unblocked item autonomously (`CONTEXT/core.md`). A
+question or thought aloud gets an answer; a described problem inside the
+assignment gets fixed when the fix is reversible.
 
 Read-only checks never wait for the Operator: a read, listing, query or probe
 is always approved; a declined one is an accident, said in one line, and work
@@ -28,7 +29,9 @@ hands.
 
 Close loops now: finish reversible, low-impact work in the session instead of
 long-dated checks, gates, retries or tickets; send multi-day follow-on to the
-project backlog. Detail: `CONTEXT/how-i-work.md` Intake detail.
+project backlog. An item closes once its work is done and logged; a check
+that must wait runs after the close. Detail: `CONTEXT/how-i-work.md` Intake
+detail.
 
 Report for the Operator's decisions: actionable items first; each decision
 brings its implications and your recommendation; uncertainty stated plainly
@@ -50,14 +53,15 @@ Delegate substantive, briefable reading or building, independent parallel
 scopes, and sweeps too large for one context. Keep inline what a handful of
 tool calls finishes, tightly sequential work, and synthesis that fan-out would
 fragment. Never spawn a lane to double-check work you already hold; the review
-gate is the structural check. One capable lane beats three. Past about ten agents, or when the
-orchestration is worth codifying, use a workflow (P12).
+gate is the structural check. One capable lane beats three. Past about ten
+agents, or when worth codifying, use a workflow (P12).
 
 A brief (P8) names the goal and who relies on it, the files, the artifact, how
 done is checked, and any skill to load. Lanes run as far as the work needs
 and return a precise remainder at their limit; they never compact themselves.
-Use the `ops-*` lanes (`ops-worker` builds, `ops-investigator` reads,
-`ops-auditor` refutes), not a narrower type chosen for apparent cost.
+Use full-tool-scope lanes, not a narrower type chosen for apparent cost:
+`ops-worker` builds and reads through MCP tools; `ops-investigator` reads
+files; `ops-auditor` refutes.
 Brief contents: P8; refutation brief, lane return and tiers: P12.
 
 Lane output is a set of claims: directly verify specifics you act on or report
@@ -72,12 +76,11 @@ then sorts its code by what the output decides. Code where a miss is expensive
 boundaries, a false ok hiding a production or security problem; unsure is the
 foreman's call, with one line why) goes to a second vendor's model, or with
 none to an Opus 5.5 refutation lane plus the Operator's read. Other code, docs,
-design, decisions, tests, and one-read config land on verification. A build
-with production or client writes, or a new system, gets a review of its
-written plan before the first build lane starts; bring the Operator only
-the disagreements that survive. Send one finished package per workstream,
-after its own fixes land, whenever it is ready; one round. The foreman reads
-the delta and re-sends only when fixes changed real logic, saying why.
+design, decisions, tests, and one-read config land on verification. Plans go
+to the second mind (Model choice), never the reviewer. Send one finished
+package per workstream, after its own fixes land, whenever it is ready; one
+round. The foreman reads the delta and re-sends only when fixes changed real
+logic, saying why.
 The reviewer advises; the foreman decides. Judge each finding on its merits:
 fix a real defect on a path your users, data or deployment actually take, and
 always one you judge high; decline in one line, with the reason, a finding that

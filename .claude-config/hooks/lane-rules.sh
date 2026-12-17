@@ -19,11 +19,21 @@
 # the lane's own shell (the kill takes the caller down, exit 144, and it can hit a
 # sibling lane too), `bash` typed for the `Bash` tool, an `rm -rf` of an unset
 # variable, and MCP tools called without being selected again after a compaction
-# dropped their schemas. Each one is usually in a memory note already, and lanes
-# never load memory: an in-process lane gets the core rules and nothing else, and a
-# T3-delegated lane gets the foreman boot, which is the wrong content. A note did
-# not stop a measured stumble; changing what fires does. This is context injected
-# at lane start, not a command gate: nothing here refuses or rewrites a command.
+# dropped their schemas. Four git and script traps cost work rather than a refusal:
+# a `git stash` in one worktree changes the one stash list every worktree of the repo
+# shares (a pop can apply another session's work); a worktree made right after a
+# merge can start one merge behind, so a lane checks `git log -1` against the base
+# its brief names; a `git add` of a parent folder commits other lanes' half-written
+# files; and bash reads a script as it runs, so editing one a background run is
+# executing makes that run skip steps and still exit 0. Each one is usually in a
+# memory note already, and lanes never load memory: an in-process lane gets the
+# core rules and nothing else, and a T3-delegated lane gets the foreman boot,
+# which is the wrong content. A note did not stop a measured stumble; changing
+# what fires does. This is context injected at lane start, not a command gate:
+# nothing here refuses or rewrites a command. The block is paid in every lane's
+# context, so it holds only traps a lane hits on its own; the foreman's (a ruling
+# made after a lane launched, a workflow's placeholder output) are in
+# CONTEXT/how-i-work.md, P8 and P12.
 #
 # Agent definitions (agents/ops-worker.md and the other lane agents) may carry the
 # same block in their bodies. The hook skips an agent whose installed definition
@@ -43,13 +53,17 @@ HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 block() {
   cat <<'EOF'
-Lane shell rules (each prevents a refusal or a self-kill seen in real lane sessions):
+Lane shell rules (each prevents a refusal, a self-kill or lost work seen in real lane sessions):
 - Never "sleep N; check". Wait with ~/OPS/.claude-config/bin/await --timeout SEC -- <check>, a Monitor until-loop, or run_in_background.
 - In an isolated worktree (a path under /.claude/worktrees/) run one simple command per call and use git -C <worktree>; no cd chains, compound commands, time, subshells or heredoc-fed bash. For several steps, Write a script and run bash <literal path>.
 - Never pkill -f, pgrep -f or killall by pattern (self-kills; it also hits sibling lanes). Kill an exact PID you recorded, or use ~/OPS/.claude-config/bin/safe-pkill.
 - The tool is Bash, capital B.
 - After a compaction, load a deferred MCP tool with ToolSearch select:<exact name> before its first call; copy names, never type them.
 - rm -rf of a variable path: print and check the path first, then use "${VAR:?}" or a literal path.
+- Never git stash: every worktree of a repo shares one stash list. Compare with git show <ref>:<path> into a temp dir.
+- Before building, check git log -1 against the base commit your brief names; on a mismatch, stop and report.
+- Stage exact paths, never a folder other lanes may be writing into.
+- Never edit a script a background run is executing (bash reads it as it runs); edit or run a copy.
 EOF
 }
 

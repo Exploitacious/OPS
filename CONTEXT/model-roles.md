@@ -70,7 +70,7 @@ Fable 5.2 (`claude-fable-5-2`) is the consult: a second mind beside the Opus 5.5
 
 Call it at three moments, without asking, and name which in the brief:
 
-1. Before: a multi-lane build plan or a new system, ahead of its plan review (routine fixes skip both); options going to the Operator on a design decision; a visual or UX direction the Operator will judge by eye, before it is built.
+1. Before: a multi-lane build plan or a new system, before its first build lane (the plan's only outside read; it never goes to the reviewer; routine fixes skip it); options going to the Operator on a design decision; a visual or UX direction the Operator will judge by eye, before it is built.
 2. After a miss: a problem that beat Opus once (a fix that did not hold, evidence against the answer, or two answers that disagree); a third review round coming on one workstream; or an item carried "not done" across two rest stops. The question is why it keeps happening and whether the shape is wrong (split, cut, restart smaller). Send the attempt and the evidence, not a fresh start; an error a retry fixes is an ordinary obstacle, not a miss.
 3. Security: a security design before it is built, or a high-stakes conclusion ("safe to expose", "contained") as a refutation with numbered claims.
 

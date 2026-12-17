@@ -2,9 +2,14 @@
 # lane-rules-test.sh: behavior tests for hooks/lane-rules.sh, the lane shell-rule
 # block.
 #
-# Pinned: the block stays under about 1,200 characters and names each remedy
+# Pinned: the block stays under about 1,400 characters and names each remedy
 # (await, git -C, safe-pkill, capital-B Bash, ToolSearch select after a
-# compaction, rm -rf of a variable); it names no private tool or system and no
+# compaction, rm -rf of a variable, no git stash, the base commit checked with
+# git log -1, exact-path staging, a copy of a script a background run is
+# executing). The cap was 1,200 until those four git and script traps were
+# added; it stays a cap because every lane pays for the block in its context,
+# and the foreman-side traps live in how-i-work.md instead. It names no private
+# tool or system and no
 # measured count; it has no em dash, en dash or non-ASCII character; any agent
 # definition that carries the block's heading carries the whole block, exactly
 # once (a stale partial copy is a defect); a SubagentStart payload gets it as
@@ -45,11 +50,13 @@ BLOCK="$(bash "$HOOK" --block)"
 
 # --- 1. the text ---------------------------------------------------------------
 n="${#BLOCK}"
-[ "$n" -gt 500 ] && [ "$n" -le 1200 ] && ok "the block is $n characters (limit about 1,200)" || bad "block is $n characters"
-for need in 'sleep N; check' 'bin/await' 'git -C' 'worktrees' 'pkill -f' 'safe-pkill' 'capital B' 'ToolSearch select:' 'compaction' 'rm -rf' 'VAR:?' 'Monitor' 'run_in_background'; do
-  case "$BLOCK" in *"$need"*) ;; *) bad "block lacks '$need'" ;; esac
+[ "$n" -gt 500 ] && [ "$n" -le 1400 ] && ok "the block is $n characters (limit about 1,400)" || bad "block is $n characters"
+missing=0
+for need in 'sleep N; check' 'bin/await' 'git -C' 'worktrees' 'pkill -f' 'safe-pkill' 'capital B' 'ToolSearch select:' 'compaction' 'rm -rf' 'VAR:?' 'Monitor' 'run_in_background' \
+            'Never git stash' 'one stash list' 'git show <ref>:<path>' 'git log -1' 'base commit' 'Stage exact paths' 'other lanes' 'background run is executing' 'run a copy'; do
+  case "$BLOCK" in *"$need"*) ;; *) bad "block lacks '$need'"; missing=$((missing + 1)) ;; esac
 done
-ok "the block names every remedy (await, git -C, safe-pkill, Bash, ToolSearch, rm -rf)"
+[ "$missing" -eq 0 ] && ok "the block names every remedy (await, git -C, safe-pkill, Bash, ToolSearch, rm -rf, stash, base commit, staging, script copy)"
 python3 -I - "$BLOCK" <<'PY' && ok "no em dash, en dash or non-ASCII character in the block" || bad "the block holds a non-ASCII character"
 import sys
 assert all(ord(c) < 128 for c in sys.argv[1]), [c for c in sys.argv[1] if ord(c) >= 128]
