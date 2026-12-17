@@ -1,0 +1,237 @@
+#!/usr/bin/env node
+// Closes the shared agent browser's named tabs that nobody has used for 24 hours. Why: every T3 thread gets a tab of
+// its own in the shared ext browser (sock.js, tabInfo), few threads close theirs, and the view's tab strip fills with
+// dead sessions the owner then clears by hand. Run by the user timer agent-browser-idle-sweep.timer every 15 minutes
+// (opt-in per box: bin/README.md, agent-browser); safe to run by hand.
+//
+// A tab counts as used when any of these happens:
+//   - a pkc command named it: bin/pkc touches $STATE/tab-activity/<tab> on every page command;
+//   - its pages' addresses changed between two sweeps (a navigation, a redirect, or the owner clicking through the view);
+//   - it has an open ask (pkc ask): the clock restarts when the ask is answered or cleared.
+// A tab the sweep has never seen before starts its clock at that sweep, so a deploy or a browser restart never
+// closes anything early. The clocks live on disk ($STATE), so they survive a browser restart and a reboot.
+//
+// Unassigned pages (no tab owns them: mostly popups whose opening tab closed first, such as a remote-support host
+// window or a portal's "open in new window") get the same clock, kept per page and moved only by an address change,
+// since no pkc command can name them. Why: expired-session popups otherwise sit in the strip with nothing to close
+// them. To close one the sweep binds it to its own tab (SWEEP_TAB) with `use`, checks the daemon bound the page it
+// meant, then closes that tab; `use` brings the page to the front for a moment.
+//
+// Never closed: a tab with an open ask, anything while the owner is driving (the view's hold), the shared page
+// (no tab name) and the browser's last page. It talks to the daemon (agent-browser/pkb.js) through its existing
+// commands, so it needs no browser restart.
+//
+// Usage: agent-browser-idle-sweep [--dry-run] [--hours N] [--only TAB | --only unassigned]
+//   --dry-run   report what would close; writes nothing and closes nothing
+//   --hours N   idle limit in hours, at least 1 (default 24, or AGENT_BROWSER_IDLE_HOURS)
+//   --only X    consider one tab, or only the unassigned pages, for closing (for tests); every clock is still kept
+// Exit 0 done (also when the browser is down: the next run looks again), 1 a failure, 2 bad usage, 3 an unsafe socket.
+// Log: $STATE/idle-sweep.log, one line per closed tab, addresses as origin and path only; $STATE is
+// ${XDG_STATE_HOME:-~/.local/state}/agent-browser. Test: tests/agent-browser-idle-sweep-test.py.
+'use strict';
+const net = require('net'), fs = require('fs'), path = require('path'), crypto = require('crypto');
+const { spawnSync } = require('child_process');
+const { instance, privateSocket, TAB_RE, TAB_PREFIX } = require(path.join(path.dirname(fs.realpathSync(__filename)), '../agent-browser/sock.js'));
+
+const argv = process.argv.slice(2);
+const opt = { dry: false, hours: Number(process.env.AGENT_BROWSER_IDLE_HOURS || 24), only: null };
+for (let i = 0; i < argv.length; i++) {
+  if (argv[i] === '--dry-run') opt.dry = true;
+  else if (argv[i] === '--hours') opt.hours = Number(argv[++i]);
+  else if (argv[i] === '--only') opt.only = argv[++i];
+  else { console.error('usage: agent-browser-idle-sweep [--dry-run] [--hours N] [--only TAB|unassigned]'); process.exit(2); }
+}
+// A tiny limit run for real would close every tab without an ask; a dry run may look at any limit.
+if (!(opt.hours > 0) || (!opt.dry && opt.hours < 1)) { console.error('ERR --hours must be at least 1 (any positive number with --dry-run)'); process.exit(2); }
+if (opt.only !== null && !TAB_RE.test(opt.only || '')) { console.error('ERR --only needs a tab name'); process.exit(2); }
+
+const BASE = process.env.XDG_STATE_HOME || path.join(process.env.HOME || '', '.local/state');
+if (!path.isAbsolute(BASE)) { console.error('ERR no HOME or XDG_STATE_HOME to keep the clocks in'); process.exit(2); }
+const STATE = path.join(BASE, 'agent-browser');
+const ACTIVITY = path.join(STATE, 'tab-activity');
+const RECORD = path.join(STATE, 'idle-sweep.json');
+const LOG = path.join(STATE, 'idle-sweep.log');
+const LIMIT_MS = opt.hours * 3600 * 1000;
+const STAMP_KEEP_MS = 7 * 24 * 3600 * 1000;
+
+fs.mkdirSync(ACTIVITY, { recursive: true, mode: 0o700 });
+
+// One sweep at a time (a run by hand can meet the timer's). flock acts on the open file description, which this
+// process keeps open until it exits; the same pattern as pkb.js.
+const lockFd = fs.openSync(path.join(STATE, 'idle-sweep.lock'), fs.constants.O_CREAT | fs.constants.O_NOFOLLOW | fs.constants.O_RDWR, 0o600);
+const locked = spawnSync('flock', ['-n', '-E', '75', '3'], { stdio: ['ignore', 'ignore', 'inherit', lockFd] });
+if (locked.status === 75) { console.log('another sweep is running; nothing to do'); process.exit(0); }
+if (locked.status !== 0) { console.error('ERR could not take the sweep lock'); process.exit(1); }
+
+function log(line) {
+  const text = `${new Date().toISOString()} ${opt.dry ? '[dry-run] ' : ''}${line}`;
+  console.log(text);
+  if (opt.dry) return;
+  try {
+    if (fs.statSync(LOG, { throwIfNoEntry: false })?.size > 1024 * 1024) fs.renameSync(LOG, LOG + '.1');
+    fs.appendFileSync(LOG, text + '\n', { mode: 0o600 });
+  } catch (e) { console.error('WARNING could not write the log:', e.message); }
+}
+
+// Sign-in addresses carry codes and tokens in the query and the fragment, and some in a user:password part.
+// The log keeps origin and path only; the record keeps a hash of the full address, never the address.
+function shown(u) {
+  try { const x = new URL(u); return (x.origin === 'null' ? x.protocol : x.origin + x.pathname).slice(0, 120); }
+  catch { return String(u || '').split(/[?#]/)[0].replace(/\/\/[^/@]*@/, '//').slice(0, 120); }
+}
+const digest = u => crypto.createHash('sha256').update(String(u || '')).digest('hex').slice(0, 16);
+
+let SOCK;
+try { SOCK = instance({ ...process.env, AGENT_BROWSER_MODE: 'ext', AGENT_BROWSER_NAME: '' }).sock; privateSocket(SOCK); }
+catch (e) { console.error('ERR ' + e.message); process.exit(3); }
+
+function call(cmd, args = [], tab) {
+  return new Promise((resolve, reject) => {
+    const s = net.connect(SOCK);
+    let buf = '';
+    s.setEncoding('utf8');
+    s.setTimeout(30000, () => s.destroy(new Error('no reply in 30 s')));
+    s.on('connect', () => s.end(JSON.stringify(tab === undefined ? { cmd, args } : { cmd: TAB_PREFIX + cmd, args, tab })));
+    s.on('data', d => { buf += d; });
+    s.on('end', () => {
+      let r;
+      try { r = JSON.parse(buf); } catch { return reject(new Error('invalid reply from agent browser')); }
+      if (r.ok === true) resolve(r.result); else reject(new Error(r.error || 'agent browser error'));
+    });
+    s.on('error', reject);
+  });
+}
+const readState = async () => JSON.parse(await call('state'));
+const pagesOf = (state, tab) => state.pages.filter(p => p.tab === tab);
+const sigOf = pages => JSON.stringify(pages.map(p => digest(p.url)).sort());
+
+function lastCommand(tab) {
+  const st = fs.statSync(path.join(ACTIVITY, tab), { throwIfNoEntry: false });
+  return st ? st.mtimeMs : 0;
+}
+function loadRecord() {
+  try {
+    const r = JSON.parse(fs.readFileSync(RECORD, 'utf8'));
+    const ok = m => m && typeof m === 'object' && Object.values(m).every(t => t && Number.isFinite(t.lastChange) && typeof t.sig === 'string');
+    if (r && ok(r.tabs) && (r.pages === undefined || ok(r.pages))) { r.pages = r.pages || {}; return r; }
+    console.log('the record was not in the expected shape; clocks restart now');
+  } catch {}
+  return { tabs: {}, pages: {} };
+}
+const SWEEP_TAB = 'idle-sweep';
+function saveRecord(record) {
+  if (opt.dry) return;
+  const tmp = RECORD + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(record, null, 1), { mode: 0o600 });
+  fs.renameSync(tmp, RECORD);
+}
+
+(async () => {
+  let state;
+  try { state = await readState(); }
+  catch (e) {
+    // The browser down or restarting is not this sweep's business; the next run looks again.
+    console.log(`agent browser not reachable (${e.message}); nothing to do`);
+    return;
+  }
+  const now = Date.now();
+  const record = loadRecord();
+
+  const tabsNow = new Set();
+  const loose = [];                                       // unassigned pages and their clocks, by page id
+  for (const p of state.pages) {
+    if (p.tab === '') continue;                           // the shared page: never ours to close
+    if (p.tab === null) {
+      const sig = digest(p.url);
+      const seen = record.pages[p.id];
+      if (!seen) record.pages[p.id] = { firstSeen: now, lastChange: now, sig };
+      else if (seen.sig !== sig) { seen.sig = sig; seen.lastChange = now; }
+      const idle = now - record.pages[p.id].lastChange;
+      console.log(`unassigned page: idle ${(idle / 3600000).toFixed(1)} h, ${shown(p.url)}`);
+      if (idle >= LIMIT_MS && (!opt.only || opt.only === 'unassigned')) loose.push({ id: p.id, sig, idle, url: shown(p.url) });
+      continue;
+    }
+    tabsNow.add(p.tab);
+  }
+  for (const id of Object.keys(record.pages)) if (!state.pages.some(p => p.id === id && p.tab === null)) delete record.pages[id];
+
+  const candidates = [];
+  for (const tab of tabsNow) {
+    const pages = pagesOf(state, tab);
+    const sig = sigOf(pages);
+    const asked = state.asks.some(a => a.tab === tab);
+    const seen = record.tabs[tab];
+    if (!seen) record.tabs[tab] = { firstSeen: now, lastChange: now, sig };
+    else if (seen.sig !== sig || asked) { seen.sig = sig; seen.lastChange = now; }  // moved, or waiting on the owner
+    const idle = now - Math.max(record.tabs[tab].lastChange, lastCommand(tab));
+    console.log(`${tab}: ${pages.length} page(s), idle ${(idle / 3600000).toFixed(1)} h${asked ? ', open ask' : ''}`);
+    if (opt.only && tab !== opt.only) continue;
+    if (idle >= LIMIT_MS && !asked) candidates.push({ tab, sig, idle, urls: pages.map(p => shown(p.url)) });
+  }
+  // Forget tabs that are gone; their activity stamps go after a week.
+  for (const tab of Object.keys(record.tabs)) if (!tabsNow.has(tab)) delete record.tabs[tab];
+  if (!opt.dry) for (const f of fs.readdirSync(ACTIVITY)) {
+    const full = path.join(ACTIVITY, f);
+    try { if (!tabsNow.has(f) && now - fs.statSync(full).mtimeMs > STAMP_KEEP_MS) fs.unlinkSync(full); } catch {}
+  }
+  saveRecord(record);
+
+  if (state.hold?.on) { if (candidates.length + loose.length) console.log(`the owner is driving the browser; ${candidates.length + loose.length} idle tab(s) or page(s) wait for the next run`); return; }
+
+  for (const c of loose) {
+    const hours = (c.idle / 3600000).toFixed(1);
+    if (opt.dry) { log(`would close unassigned page (idle ${hours} h): ${c.url}`); continue; }
+    try {
+      const fresh = await readState();
+      const p = fresh.pages.find(q => q.id === c.id);
+      if (!p || p.tab !== null) continue;                 // gone, or a tab claimed it since the first read
+      if (fresh.hold?.on) { console.log('the owner started driving the browser; stopping'); break; }
+      if (digest(p.url) !== c.sig) { record.pages[c.id] && (record.pages[c.id].lastChange = Date.now()); console.log(`unassigned page moved, kept: ${shown(p.url)}`); continue; }
+      if (fresh.pages.length <= 1) { console.log('unassigned page is the browser\'s last page, kept'); continue; }
+      if (pagesOf(fresh, SWEEP_TAB).length) { console.log(`tab ${SWEEP_TAB} already holds a page; unassigned pages wait for the next run`); break; }
+      // `use` takes an index; the daemon refuses a page another tab owns or the shared page, and the check below
+      // makes sure the page it bound is the one meant before anything closes.
+      await call('use', [String(p.i)], SWEEP_TAB);
+      const bound = pagesOf(await readState(), SWEEP_TAB);
+      if (bound.length !== 1 || bound[0].id !== c.id) {
+        log(`unassigned page: the index moved and tab ${SWEEP_TAB} took another page; nothing closed, the tab closes after its own idle limit`);
+        break;
+      }
+      await call('closepage', [], SWEEP_TAB);
+      delete record.pages[c.id];
+      log(`closed unassigned page (idle ${hours} h): ${c.url}`);
+    } catch (e) {
+      log(`could not close unassigned page ${c.url}: ${e.message}`);
+    }
+  }
+
+  for (const c of candidates) {
+    const hours = (c.idle / 3600000).toFixed(1);
+    if (opt.dry) { log(`would close tab ${c.tab} (idle ${hours} h): ${c.urls.join(' , ')}`); continue; }
+    let closed = 0, why = '';
+    try {
+      // One page per pass, looking again before each close: a thread may pick the tab up, ask, or navigate it, and
+      // the owner may start driving, at any moment.
+      for (let i = 0; i < c.urls.length + 2; i++) {
+        const fresh = await readState();
+        const mine = pagesOf(fresh, c.tab);
+        if (!mine.length) break;
+        if (fresh.hold?.on) { why = 'the owner started driving'; break; }
+        if (fresh.asks.some(a => a.tab === c.tab)) { why = 'an ask opened'; break; }
+        if (Date.now() - lastCommand(c.tab) < LIMIT_MS) { why = 'a thread used it'; break; }
+        if (closed === 0 && sigOf(mine) !== c.sig) { why = 'its pages moved'; break; }
+        // pkb.js opens a blank page before closing the last one only when it runs as the service; never rely on it.
+        if (fresh.pages.length <= 1) { why = 'it holds the browser\'s last page'; break; }
+        await call('closepage', [], c.tab);
+        closed++;
+      }
+      if (why) record.tabs[c.tab] && (record.tabs[c.tab].lastChange = Date.now());
+      else delete record.tabs[c.tab];
+      if (closed) log(`closed tab ${c.tab} (idle ${hours} h, ${closed} of ${c.urls.length} page(s)): ${c.urls.join(' , ')}${why ? `; stopped, ${why}` : ''}`);
+      else if (why) console.log(`${c.tab}: kept, ${why}`);
+    } catch (e) {
+      log(`could not close tab ${c.tab} after ${closed} page(s): ${e.message}`);
+    }
+  }
+  saveRecord(record);
+})().catch(e => { console.error('ERR ' + e.message); process.exit(1); });

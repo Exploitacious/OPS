@@ -2152,9 +2152,57 @@ Xvfb).
     Tailscale signed in with HTTPS certificates on, and sudo once.
     `AGENT_BROWSER_VIEW_DISPLAY`, `_PORT`, `_NOVNC` and `_DEVICES` override the
     display, the tailnet port, the noVNC directory and the allow file. To turn
-    it off: `systemctl --user disable --now 'agent-browser-*.service'`. If
-    you published the view, remove the `/api` and `/` routes that point to its
+    it off: `systemctl --user disable --now 'agent-browser-*.service'` (and
+    `agent-browser-idle-sweep.timer`, if the idle sweep is on). If you
+    published the view, remove the `/api` and `/` routes that point to its
     sockets. For each route, append `off` to its original Serve command.
+- `agent-browser-idle-sweep` closes the shared `ext` browser's tabs that nobody
+  has used for 24 hours. Why: every T3 thread gets a tab of its own, few
+  threads close theirs, and the view's tab strip fills with dead sessions the
+  owner then clears by hand. A tab counts as used when a `pkc` page command
+  names it (`pkc` touches `~/.local/state/agent-browser/tab-activity/<tab>`;
+  `ping`, `pages` and `state` do not count, and a stamp that cannot be written
+  prints a warning and never stops the command), when its pages' addresses
+  change between two sweeps, or while it has an open ask. A tab the sweep has
+  not seen before starts its clock then, so a deploy or a browser restart
+  closes nothing early, and the clocks are kept on disk
+  (`idle-sweep.json`, holding hashes of the addresses, never the addresses).
+  Never closed: a tab with an open ask, anything while the owner is driving,
+  the shared page and the browser's last page; before each page it closes it
+  looks again, so an ask, a command or a navigation that arrives mid-sweep
+  stops it. An unassigned page (a popup whose opener closed) gets the same
+  clock, moved only by an address change, and is closed by binding it to the
+  sweep's own tab `idle-sweep` with `use` and closing that tab; `use` brings
+  the page to the front for a moment. It talks to the daemon through the
+  existing commands, so it needs no browser restart, and a browser that is
+  down is exit 0 with nothing done. Each close is one line in
+  `~/.local/state/agent-browser/idle-sweep.log` with origin and path only,
+  never a query or fragment (rotated at 1 MB); a gone tab's stamp goes after a
+  week. Options: `--dry-run` (writes and closes nothing), `--hours N` (at
+  least 1 for a real run; `AGENT_BROWSER_IDLE_HOURS` sets the default),
+  `--only TAB` or `--only unassigned`. Opt-in per box: the units
+  (`.claude-config/systemd/agent-browser-idle-sweep.service` and `.timer`,
+  every 15 minutes) are not installed by `deploy.sh` or `agent-browser-view
+  install`. To turn it on, link the two units so they follow the checkout,
+  read the dry run, then enable the timer, with no `daemon-reload` while
+  `t3code.service` awaits one (`systemctl --user show -p NeedDaemonReload
+  --value t3code.service` must say `no`, because a reload then arms T3's
+  pending version switch):
+
+  ```bash
+  systemctl --user link ~/OPS/.claude-config/systemd/agent-browser-idle-sweep.service \
+    ~/OPS/.claude-config/systemd/agent-browser-idle-sweep.timer
+  ~/OPS/.claude-config/bin/agent-browser-idle-sweep --dry-run
+  systemctl --user enable --now agent-browser-idle-sweep.timer
+  systemctl --user list-timers agent-browser-idle-sweep.timer
+  ```
+
+  The service runs node from `AGENT_BROWSER_NODE` in
+  `~/.config/agent-browser/view.env` (the view's install writes it), else the
+  `node` on the user manager's PATH. To turn it off: `systemctl --user disable
+  --now agent-browser-idle-sweep.timer`. Test: `tests/agent-browser-idle-sweep-test.py`
+  (a fake daemon on a private socket; it needs `node`, so under `sandbox-run`
+  bind your node directory in, as below).
 - Traps: a daemon dies if a client hangs up before its reply is written (EPIPE)
   unless the socket has an error handler; `tests/manual/agent-browser-test.py`
   runs that case against the real daemon and against a copy without the

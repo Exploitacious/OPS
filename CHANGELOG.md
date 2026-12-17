@@ -4,6 +4,21 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2026-12-17: the shared browser closes tabs nobody used for a day
+
+- **`agent-browser-idle-sweep`.** Every T3 thread gets a tab of its own in the shared agent
+  browser and few close theirs, so the view's tab strip filled with dead sessions the owner
+  cleared by hand. The sweep closes a tab nobody has used for 24 hours: used means a `pkc` page
+  command named it (`pkc` now stamps `~/.local/state/agent-browser/tab-activity/<tab>`, and warns
+  when it cannot), its addresses changed, or it has an open ask. It never closes a tab with an
+  ask, anything while the owner is driving, the shared page or the browser's last page, looks
+  again before each page it closes, closes an idle unassigned popup through a tab of its own, and
+  logs origin and path only. Opt-in per box: a user timer every 15 minutes, linked and enabled by
+  hand (`bin/README.md`, `agent-browser`); deploy and `agent-browser-view install` never turn it
+  on. The harness skill's "never close a tab that is not yours" now names the sweep as the one
+  exception. Built on a teammate's copy, where it has run since 2026-12-15. Test:
+  `tests/agent-browser-idle-sweep-test.py`.
+
 ## 2026-12-17: agents ask less, close sooner, and lanes dodge four more traps
 
 - **Fewer questions.** `how-i-work.md` Intake detail no longer says "ask in rounds until no

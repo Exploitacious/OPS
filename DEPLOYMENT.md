@@ -366,8 +366,16 @@ allow <device>`. If either route already serves something else or the port
 uses Tailscale Funnel, install leaves that configuration alone. Choose an
 unused port with `AGENT_BROWSER_VIEW_PORT` to publish the view.
 
+An optional third step, the idle tab sweep, closes the shared browser's tabs
+that nobody has used for 24 hours: every T3 thread gets a tab of its own and
+few close theirs. Nothing installs it, deploy and `agent-browser-view install`
+included; the commands, and the check to run before them, are in
+`.claude-config/bin/README.md`, section `agent-browser`
+(`agent-browser-idle-sweep`).
+
 To turn it off on a box, run `systemctl --user disable --now
-'agent-browser-*.service'`. If you published the view, check `tailscale serve
+'agent-browser-*.service'` (and `agent-browser-idle-sweep.timer`, if the idle
+sweep is on). If you published the view, check `tailscale serve
 status` for the `/api` and `/` routes that point to its sockets. Append `off`
 to the original Serve command for each of those routes. Then run
 `agent-browser stop` for each remaining instance
