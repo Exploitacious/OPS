@@ -6,6 +6,12 @@
 #     before touching git: it is optional, never a silent no-op
 #   - the packet carries the preamble, the digest, the diff stat and the diff,
 #     with lock files and --exclude paths left out
+#   - the preamble states the bar (MUST FIX proven on a path the code takes
+#     today, at most five NOTED lines, graded against what exists today), the
+#     round rule (a later round reviews the fixes only, a declined point stays
+#     declined without new evidence) and the economy fence: a reviewer asked
+#     for every finding raised edge cases each pass and foremen chased them
+#     round after round
 #   - the reviewer command reads the packet on stdin, runs outside the repo
 #     (an empty scratch dir), and its stdout lands in the result file
 #   - a reviewer that fails, times out or prints nothing is exit 5 and a
@@ -62,6 +68,30 @@ out="$(cd "$R" && OPS_REVIEWER_CMD="$T/reviewer" "$TOOL" --base HEAD~1 --digest 
 grep -q 'Changes add(); decided: keep the name' "$T/seen-packet" && grep -q 'return a - b' "$T/seen-packet" \
   && grep -q 'Review only: change nothing' "$T/seen-packet" && ok "packet: preamble, digest and diff reach the reviewer" \
   || bad "packet: $(head -c 400 "$T/seen-packet")"
+# The preamble wraps its lines, so the phrases are matched in a copy with every
+# run of newlines and spaces folded to one space. The two label lines are
+# matched whole: a foreman, or a script, finds the lists by them.
+flat="$(tr -s '\n ' '  ' < "$T/seen-packet")"
+missing=()
+for needle in \
+  'MUST FIX: a defect that a user, our data or our deployment would actually hit on a path this code takes today, or a serious security problem' \
+  'Proven, not theoretical' \
+  'is MUST FIX only when its outcome would be critical' \
+  'NOTED, NO ACTION EXPECTED: at most five one-line items' \
+  'never pad the list' \
+  'Grade against what exists today' \
+  'a redesign the change does not ask for is one NOTED line' \
+  'review the fixes made since the last review' \
+  'goes under NOTED, unless it is critical or high' \
+  'stays declined: raise it again only with new evidence' \
+  'Do not open context, memory, skill or harness doc files unless the digest names them' \
+  'Do not rerun a suite the digest or CI reports green' \
+  'Report a defect outside the change in one line and do not investigate it further'; do
+  grep -qF -- "$needle" <<<"$flat" || missing+=("$needle")
+done
+[ "${#missing[@]}" -eq 0 ] && grep -qx 'MUST FIX:' "$T/seen-packet" && grep -qx 'NOTED, NO ACTION EXPECTED:' "$T/seen-packet" \
+  && ok "packet: the bar, the round rule and the economy fence reach the reviewer" \
+  || bad "packet: bar, round rule or economy text missing (${#missing[@]} phrase(s): ${missing[*]+${missing[*]}}), or a list label line is not on its own line"
 ! grep -q 'package-lock.json\|BIGFIXTURE' "$T/seen-packet" && ok "packet: lock file and --exclude path left out" \
   || bad "packet: carries an excluded path"
 [ "$(cat "$T/seen-cwd")" != "$R" ] && case "$(cat "$T/seen-cwd")" in "$TMPDIR"/second-vendor-review.*) true ;; *) false ;; esac \

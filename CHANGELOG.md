@@ -4,6 +4,34 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2026-12-17: reviews report what people would hit, and rounds stop on edge cases
+
+- **The reviewer's bar.** `second-vendor-review`'s preamble asked for every defect, ranked. It
+  now sorts each finding into MUST FIX (a defect a user, our data or our deployment would hit on
+  a path the code takes today, or a serious security problem, proven with its path; a case
+  nobody can tie to a path counts only when its outcome would be critical) and NOTED, NO ACTION
+  EXPECTED (at most five one-liners, none is fine, never padded), graded against what exists
+  today; a feature or redesign the change does not ask for is one NOTED line. A severity scale
+  ties "high" to who is hit and how likely. An economy fence keeps the reviewer out of context,
+  memory and skill files the digest does not name, makes a defect outside the change one line
+  rather than an investigation, and stops it rerunning a suite reported green. Why: in the
+  harness OPS is ported from, a reviewer asked for every finding raised about 2.5 a pass and
+  foremen chased the edge cases round after round, so each pass grew the change's scope. The
+  reviewer stays read-only.
+- **The round rule.** Only a Must fix justifies a re-send; round two reviews the fixes only (a
+  new point on unchanged code goes to Follow-ups unless judged high); the re-send's digest lists
+  the declines, and a point raised again without new evidence stays declined; a third round
+  first takes a one-line shape check from the second mind ("is this converging, or is the design
+  wrong?"). The foreman declines in one line an implausible premise, a case that does not occur
+  here, or a theoretical gain bought with complexity. The prompt carries the rule to the
+  reviewer through the digest, so the script keeps no round state. `how-i-work.md` Review pickup
+  has the detail; `foreman.md` Review and merge the short form (8,173 bytes, inside the
+  foreman-context hook's 8,192).
+- **One consult by default.** `model-roles.md` and `foreman.md`: a plan, a design or a set of
+  options goes to one consult, once, not to several models side by side.
+- Test: `tests/second-vendor-review-test.sh` pins the bar, the round rule and the economy fence
+  in the packet.
+
 ## 2026-12-17: the shared browser closes tabs nobody used for a day
 
 - **`agent-browser-idle-sweep`.** Every T3 thread gets a tab of its own in the shared agent
