@@ -40,6 +40,15 @@
 # one (owner gone, pid reused, an owner-less lock past the longest run) is reclaimed once even when two
 # workers race for it, that an armed baton a killed worker left is put back and never sent, and --tidy.
 #
+# RE-FIRE and STAND-DOWN NOTICE: section 9k runs an armed cycle whose thread a wake (a pull
+# request watch, a background command, another agent's message) ran in after the arming: it compacts once
+# the thread is idle, with the one-line notice in the resume and the latest reply in the trailer; a wake still
+# active is waited out to the bound and then stands down (refire-exhausted); a busy thread is waited out; the
+# arming replaced between two looks sends nothing (rearmed); a dispatch recheck that answers "retry: " looks
+# again and then compacts; a run nobody can place or the owner started still stands down. 9l pins the
+# stand-down record (standdown-<key>.json) every armed stand-down leaves, and that an ok cycle clears an old
+# one. 9d also runs a late wake end to end through the real t3-api.sh dispatch recheck (late-notice).
+#
 # Exit 0 = all pass. Any failure exits 1 and prints the offending case.
 . "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/../sandbox-guard.sh" && sandbox_guard || exit 97
 set -uo pipefail
@@ -668,11 +677,29 @@ def current():
         s = fix(s)
         if MODE == "archived-race":
             s["bounded"]["projection"]["thread"]["archivedAt"] = "2026-10-17T19:40:00.000Z"
-        if MODE in ("late-owner", "late-run") and os.path.isfile(os.environ["STUB_ARM_TRAILER"]):
+        notice_mode = MODE in ("late-notice", "late-history-owner", "late-history-clean")
+        if notice_mode and os.path.isfile(os.environ["STUB_ARM_TRAILER"]):
+            st["late"] = True
+        if (MODE in ("late-owner", "late-run") and os.path.isfile(os.environ["STUB_ARM_TRAILER"])) or st.get("late"):
             projection = s["bounded"]["projection"]
             if MODE == "late-owner":
                 projection["messages"].append({"id": "late-message", "role": "user",
                                                "creationSource": "web", "createdAt": "2026-12-02T15:00:01Z"})
+            elif notice_mode:
+                # A pull request watch wake that ran and finished between the worker's look and its
+                # dispatch, shaped as T3 records one, and it stays.
+                projection["messages"].append({"id": "late-notice-msg", "role": "user", "createdBy": "agent",
+                                               "creationSource": "server", "createdAt": "2026-12-02T15:00:01Z",
+                                               "runId": "late-notice-run", "text": "Update on pull request #7",
+                                               "notification": {"source": {"kind": "monitor"}, "outcome": "completed",
+                                                                "summary": "#7: checks passed"}})
+                projection["runs"].append({"id": "late-notice-run", "status": "completed", "userMessageId": "late-notice-msg",
+                                           "requestedAt": "2026-12-02T15:00:01Z", "startedAt": "2026-12-02T15:00:02Z"})
+                if MODE.startswith("late-history-"):
+                    s["bounded"].update(hasMoreHistory=True, historyCursor="arm-cut")
+                    projection["turnItems"] = [{"type": "assistant_message", "threadId": TID,
+                                                "startedAt": "2026-12-02T15:00:03Z"}]
+                    projection["visibleTurnItems"] = []
             else:
                 projection["runs"].append({"id": "late-run", "status": "queued",
                                            "requestedAt": "2026-12-02T15:00:01Z"})
@@ -746,6 +773,14 @@ class H(http.server.BaseHTTPRequestHandler):
                     st["post_reads"] += 1
                 _, bounded = current()
                 return self._json(bounded)
+            if path == f"/api/orchestration/threads/{TID}/history" and MODE.startswith("late-history-"):
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                if query.get("cursor") != ["arm-cut"]:
+                    return self._json({"code": "unexpected_cursor"}, 400)
+                stamp = "2026-12-02T15:00:01Z" if MODE == "late-history-owner" else "2026-12-02T14:59:59Z"
+                item = {"type": "user_message", "threadId": TID, "startedAt": stamp, "messageId": "paged-steer",
+                        "createdBy": "user", "creationSource": "web"}
+                return self._json({"hasMoreHistory": False, "items": [{"item": item}]})
         self._raw(200, "text/html; charset=utf-8", "<!doctype html><html></html>")
     def websocket(self, auth):
         if auth != "Bearer " + TOKEN:
@@ -1116,18 +1151,42 @@ cat > "$TMP/fake-arm.sh" <<'EOF9'
 # section 9 wrapper: `thread` prints FAKE_THREAD_JSON (or fails with FAKE_THREAD_RC); `compact` keeps a
 # copy of the trailer as it was when /compact went out; `send` keeps each message whole, one file each;
 # FAKE_ARM_BUSY=1 makes every snapshot read running (a thread that never goes idle).
+# RE-FIRE (9k): FAKE_ARM_BUSY_UNTIL_READ=1 makes every snapshot read running until the first thread read (so the
+# first idle wait always times out, however fast the box is); FAKE_THREAD_SEQ="a b" serves
+# thread read n from the nth file (the last repeats); FAKE_REARM=1 replaces the arm record and the baton (a
+# newer arming) at the first snapshot read after a thread read; FAKE_COMPACT9="<reason>" refuses the first
+# `compact` with exit 9 and that reason, as t3-api.sh's dispatch recheck does.
+count() { local n; n=$(( $(cat "$FAKE_DIR/n9.$1" 2>/dev/null || echo 0) + 1 )); printf '%s' "$n" > "$FAKE_DIR/n9.$1"; echo "$n"; }
 case "${1:-}" in
   snapshot)
-    if [ "${FAKE_ARM_BUSY:-0}" = 1 ]; then
+    sn="$(count snapshot)"
+    if [ "${FAKE_REARM:-0}" = 1 ] && [ -e "$FAKE_DIR/n9.thread" ] && [ ! -e "$FAKE_DIR/rearmed" ]; then
+      : > "$FAKE_DIR/rearmed"
+      printf 'NEWER ARMED BATON\n' > "$FAKE_BATON"
+      python3 - "$FAKE_ARM_RECORD" "$FAKE_BATON" <<'PYRE'
+import hashlib, json, sys
+rec = json.load(open(sys.argv[1]))
+rec.update(armed_at="2026-12-02T15:20:00.000Z", validation_started_at="2026-12-02T15:19:59.000Z",
+           baton_sha256=hashlib.sha256(open(sys.argv[2], "rb").read()).hexdigest(), dispatch_started=False)
+json.dump(rec, open(sys.argv[1], "w"))
+PYRE
+    fi
+    if [ "${FAKE_ARM_BUSY:-0}" = 1 ] || { [ "${FAKE_ARM_BUSY_UNTIL_READ:-0}" = 1 ] && [ ! -e "$FAKE_DIR/n9.thread" ]; }; then
       printf 'snapshot \n' >> "$FAKE_LOG"
       printf '{"threads":[{"id":"%s","session":{"status":"running","activeTurnId":"turn-busy-9","lastError":null}}]}\n' "$FAKE_THREAD"; exit 0
     fi ;;
   thread)
     printf 'thread %s\n' "${2:-}" >> "$FAKE_LOG"
+    tn="$(count thread)"
     if [ -n "${FAKE_THREAD_RC:-}" ]; then echo "fake: thread failing with $FAKE_THREAD_RC" >&2; exit "$FAKE_THREAD_RC"; fi
+    if [ -n "${FAKE_THREAD_SEQ:-}" ]; then set -- $FAKE_THREAD_SEQ; [ "$tn" -gt "$#" ] && tn=$#; shift $((tn - 1)); cat "$1"; exit 0; fi
     cat "$FAKE_THREAD_JSON"; exit 0 ;;
   compact)
-    if [ -f "${FAKE_ARM_RECORD:-}" ]; then cp "$FAKE_ARM_RECORD" "$FAKE_DIR/record-at-compact"; fi
+    cn="$(count compact)"
+    if [ -f "${FAKE_ARM_RECORD:-}" ]; then cp "$FAKE_ARM_RECORD" "$FAKE_DIR/record-at-compact"; cp "$FAKE_ARM_RECORD" "$FAKE_DIR/record-at-compact.$cn"; fi
+    if [ -n "${FAKE_COMPACT9:-}" ] && [ "$cn" -eq 1 ]; then
+      printf 'compact %s\n' "${2:-}" >> "$FAKE_LOG"; printf '%s\n' "$FAKE_COMPACT9"; exit 9
+    fi
     if [ -f "$FAKE_TRAILER" ]; then cp "$FAKE_TRAILER" "$FAKE_DIR/trailer-at-compact"; else : > "$FAKE_DIR/no-trailer-at-compact"; fi ;;
   send)
     if [ "${FAKE_RC_send:-0}" = 0 ]; then n=$(ls "$FAKE_DIR" | grep -c '^msg\.'); printf '%s' "$3" > "$FAKE_DIR/msg.$n"; fi ;;
@@ -1138,15 +1197,18 @@ chmod +x "$TMP/fake-arm.sh"
 ASKS_BIN="$HERE/../asks"
 ARM_RUN="run:thread:$TARGET_THREAD:ordinal:7"
 
-# arm_setup <case>: a run dir with the armed baton, its arm record and the thread JSON for <case>.
+# arm_setup <case> [<dir>]: a run dir (named <case>, or <dir> to run one case twice) with the armed baton, its arm
+# record and the thread JSON for <case>.
 # Sets AR (run dir), AB (baton), AD (draft path), AA (arm record), AT (trailer path).
 arm_setup() {
-  AR="$TMP/arm/$1"; mkdir -p "$AR/fake" "$AR/state"; : > "$AR/fake/fake.log"; : > "$AR/fake/sends.log"
+  AR="$TMP/arm/${2:-$1}"; mkdir -p "$AR/fake" "$AR/state"; : > "$AR/fake/fake.log"; : > "$AR/fake/sends.log"
   AB="$AR/resume-$TARGET_THREAD.txt" AD="$AR/baton-draft-$TARGET_THREAD.txt"
   AA="$AR/arm-$TARGET_THREAD.json" AT="$AR/trailer-$TARGET_THREAD.txt"
-  python3 - "$1" "$AR" "$TARGET_THREAD" "$ARM_RUN" <<'PY'
+  python3 - "$1" "$AR" "$TARGET_THREAD" "$ARM_RUN" "$HERE/../lib" <<'PY'
 import hashlib, json, os, sys
-case, rd, tid, run = sys.argv[1:5]
+case, rd, tid, run, lib = sys.argv[1:6]
+sys.path.insert(0, lib)
+from t3_api_v2 import run_inputs
 A = "2026-12-02T15:00:00.000Z"
 body = "MISSION    ship the rest stop  [on mission]\nNOW        NOW_SENTINEL\nEXPECT     EXPECT_SENTINEL\nIN FLIGHT  nothing\nCARD       /x/card.json"
 if case == "cap":
@@ -1207,19 +1269,56 @@ if case == "newrun":
     runs.append({"id": "run:thread:%s:ordinal:8" % tid, "status": "completed", "requestedAt": "2026-12-02T15:02:00.000Z", "startedAt": "2026-12-02T15:02:01.000Z"})
 if case == "servermsg":
     msgs.append(msg("s1", "user", "server", "2026-12-02T15:01:00.000Z", "harness note in the armed run"))
+# RE-FIRE (9k): runs after the arming that a wake started, shaped as T3 records them: the
+# run's userMessageId names a user message written by the agent, with T3's notification object.
+run8, run9 = "run:thread:%s:ordinal:8" % tid, "run:thread:%s:ordinal:9" % tid
+def wake(mid, src, at, rid, kind, summary):
+    m = msg(mid, "user", src, at, "wake text " + mid, rid)
+    m["createdBy"] = "agent"
+    if kind:
+        m["notification"] = {"source": {"kind": kind}, "outcome": "completed", "summary": summary}
+    return m
+if case.startswith("notify"):
+    status8 = "running" if case == "notify-active" else "completed"
+    if case == "notify-mcp":
+        msgs.append(wake("w8", "mcp", "2026-12-02T15:02:00.000Z", run8, None, None))
+    else:
+        msgs.append(wake("w8", "server", "2026-12-02T15:02:00.000Z", run8, "monitor", "#1911: merged, stopped watching"))
+    runs.append({"id": run8, "status": status8, "userMessageId": "w8", "requestedAt": "2026-12-02T15:02:00.000Z",
+                 "startedAt": "2026-12-02T15:02:01.000Z"})
+    if status8 == "completed":
+        msgs.append(msg("a8", "assistant", "provider", "2026-12-02T15:02:30.000Z", "NOTIFY_REPLY_TEXT", run8))
+    if case == "notify-two":
+        msgs.append(wake("w9", "provider", "2026-12-02T15:03:00.000Z", run9, "command", 'Command "Run the suite" finished'))
+        runs.append({"id": run9, "status": "completed", "userMessageId": "w9", "requestedAt": "2026-12-02T15:03:00.000Z",
+                     "startedAt": "2026-12-02T15:03:10.000Z"})
+        msgs.append(msg("a9", "assistant", "provider", "2026-12-02T15:03:40.000Z", "SECOND_REPLY_TEXT", run9))
+if case == "owner-run":
+    # Typed just before the arming began, so no message after it, but its run started after it.
+    msgs.append(msg("t8", "user", "web", "2026-12-02T14:59:30.000Z", "one more thing", run8))
+    runs.append({"id": run8, "status": "completed", "userMessageId": "t8", "requestedAt": "2026-12-02T14:59:30.000Z",
+                 "startedAt": "2026-12-02T15:01:00.000Z"})
 doc = {"thread": {"id": tid, "session": {"status": "ready", "activeTurnId": None}, "latestTurn": {"turnId": run, "state": "completed"},
                   "messages": msgs, "runs": runs}, "page": {"hasMoreHistory": False}}
+# What the real `t3-api.sh thread` adds (lib v1_thread_detail): who started each run. Left out for the cases
+# that pin the older read (a protocol-1 server, or a projection whose turn items could not be read).
+if case.startswith("notify") and case != "notify-noinputs" or case == "owner-run":
+    doc["thread"]["runInputs"] = run_inputs({"runs": runs, "messages": msgs})
 with open(os.path.join(rd, "thread.json"), "w") as fh:
     json.dump(doc, fh)
 PY
   if [ "$1" = occupied ]; then printf 'NEWER DRAFT\n' > "$AD"; fi
   ASKS_THREAD="$TARGET_THREAD" OPS_STATE_DIR="$AR/state" "$ASKS_BIN" add "ASK_TITLE_SENTINEL ship on Friday?" >/dev/null 2>&1
+  AS="$AR/standdown-$TARGET_THREAD.json"
 }
 # arm_run [VAR=value ...]: one worker run on the current case. Sets AR_RC, AR_LOG, AR_STATUS,
 # AR_COMPACTS (compact requests the fake saw), AR_MSGS (resume messages kept whole).
+# The RE-FIRE bounds are CC_REFIRE_LOOKS 3 and CC_REFIRE_MAX_S 60 here (a loaded box needs seconds per
+# look); a case that waits out a thread that never goes idle passes CC_REFIRE_MAX_S=3 so it ends quickly.
 arm_run() {
   env FAKE_LOG="$AR/fake/fake.log" FAKE_DIR="$AR/fake" FAKE_SENDS="$AR/fake/sends.log" FAKE_THREAD="$TARGET_THREAD" \
-    FAKE_REAL="$FAKE" FAKE_THREAD_JSON="$AR/thread.json" FAKE_TRAILER="$AT" FAKE_ARM_RECORD="$AA" OPS_STATE_DIR="$AR/state" "$@" \
+    FAKE_REAL="$FAKE" FAKE_THREAD_JSON="$AR/thread.json" FAKE_TRAILER="$AT" FAKE_ARM_RECORD="$AA" FAKE_BATON="$AB" \
+    CC_REFIRE_LOOKS=3 CC_REFIRE_MAX_S=60 OPS_STATE_DIR="$AR/state" "$@" \
     T3_API="$TMP/fake-arm.sh" T3_POLL=0.02 T3_CONFIRM=2 CC_CYCLE_RUNDIR="$AR" \
     timeout 60 "$SCRIPT" --worker --target "$TARGET_THREAD" --grace 0 --idle-timeout "${ARM_IDLE:-20}" --timeout 30 --baton "$AB" >/dev/null 2>&1
   AR_RC=$?
@@ -1259,9 +1358,11 @@ PY
 grep -q "armed by rest-stop: armed_at=2026-12-02T15:00:00.000Z armed_turn=$ARM_RUN" <<< "$AR_LOG" && pass || faild "c9a the log must say the cycle was armed" "$AR_LOG"
 
 # 9b. Stand down: the owner typed after armed_at (web; and a message with no creationSource, read as the
-#     owner's), or another run started after it (a harness wake, or an agent through MCP). No /compact, no
-#     resume, the baton back at the draft path byte for byte, the record gone, result superseded, exit 0.
-for c in owner owner-unknown newrun mcp; do
+#     owner's), a run after it that the thread read cannot place (newrun: no runInputs, as a protocol-1 server
+#     or an unreadable projection gives) or that the owner started (owner-run: typed before the arming, run
+#     after it). No /compact, no resume, the baton back at the draft path byte for byte, the record gone,
+#     result superseded, exit 0. A run a wake started is RE-FIRE (9k), no longer a stand-down.
+for c in owner owner-unknown newrun owner-run; do
   arm_setup "$c"; ARM_BATON_ORIG="$(cat "$AB")"; arm_run
   who="c9b $c"
   [ "$AR_RC" -eq 0 ] && [ "$AR_STATUS" = superseded ] && pass || faild "$who: must stand down with superseded and exit 0, got $AR_RC '$AR_STATUS'" "$AR_LOG"
@@ -1272,6 +1373,11 @@ for c in owner owner-unknown newrun mcp; do
     owner|owner-unknown) grep -q "SUPERSEDED: the owner typed after the arming: message u2" <<< "$AR_LOG" && pass || faild "$who: the log must name the owner's message" "$AR_LOG" ;;
     *) grep -q "SUPERSEDED: another run started after the arming: run:thread:$TARGET_THREAD:ordinal:8" <<< "$AR_LOG" && pass || faild "$who: the log must name the other run" "$AR_LOG" ;;
   esac
+  case "$c" in
+    newrun)    grep -q "who started it is not in the thread read, read as the owner (the safe side)" <<< "$AR_LOG" && pass || faild "$who: the log must say the run could not be placed" "$AR_LOG" ;;
+    owner-run) grep -q "ordinal:8 (status completed, startedAt 2026-12-02T15:01:00.000Z), by the owner (creationSource web" <<< "$AR_LOG" && pass || faild "$who: the log must say the owner started the run" "$AR_LOG" ;;
+  esac
+  grep -q "REFIRE:" <<< "$AR_LOG" && faild "$who: a stand-down must not look again" "$AR_LOG" || pass
 done
 # A newer draft at the draft path is never overwritten: the stood-down baton lands beside it.
 arm_setup occupied; ARM_BATON_ORIG="$(cat "$AB")"; arm_run
@@ -1308,13 +1414,48 @@ v2_case armed-ok
 v2_check "c9d armed-ok" 0 ok "native compaction verified"
 [ "$(grep -c '"kind": "ws"' "$V2_WSLOG")" -eq 2 ] \
   && pass || faild "c9d armed-ok must dispatch one compact and one resume" "$V2_LOG_TXT"
-for c in late-owner late-run; do
-  v2_case "$c"
-  v2_check "c9d $c" 0 superseded "SUPERSEDED:"
-  v2_ws_is "c9d $c" ""
-  [ ! -f "$V2_BATON" ] && [ -f "${V2_BATON%/*}/baton-draft-$TARGET_THREAD.txt" ] \
-    && pass || faild "c9d $c must put the superseded baton back" "$V2_LOG_TXT"
-done
+v2_case late-owner
+v2_check "c9d late-owner" 0 superseded "SUPERSEDED: the owner typed after the arming: message late-message"
+v2_ws_is "c9d late-owner" ""
+[ ! -f "$V2_BATON" ] && [ -f "${V2_BATON%/*}/baton-draft-$TARGET_THREAD.txt" ] \
+  && pass || faild "c9d late-owner must put the superseded baton back" "$V2_LOG_TXT"
+# A run nobody can place, queued between the look and the dispatch: the real dispatch recheck answers
+# "retry: " (it is still active), the worker looks again each time, and at the bound it stands down. Nothing
+# is ever dispatched. (Before RE-FIRE this was an immediate superseded.)
+CC_REFIRE_LOOKS=2 v2_case late-run
+v2_check "c9d late-run" 5 refire-exhausted "STOOD DOWN: the thread did not settle for a clean compaction in 3 looks"
+v2_ws_is "c9d late-run" ""
+[ "$(grep -c '^.* REFIRE: the dispatch recheck: another run started after the arming and is still active: late-run' <<< "$V2_LOG_TXT")" -eq 2 ] \
+  && pass || faild "c9d late-run must look again twice, each time on the recheck's retry answer" "$V2_LOG_TXT"
+[ ! -f "$V2_BATON" ] && [ -f "${V2_BATON%/*}/baton-draft-$TARGET_THREAD.txt" ] \
+  && pass || faild "c9d late-run must put the baton back at the bound" "$V2_LOG_TXT"
+# A wake that ran and finished between the look and the dispatch (a pull request watch): the real dispatch
+# recheck answers "retry: " because the worker's look did not name it; the next look names it and the cycle
+# compacts, the resume opening with the notice line. Exactly one /compact and one resume reach T3.
+v2_case late-notice
+v2_check "c9d late-notice" 0 ok "native compaction verified"
+grep -q "REFIRE: the dispatch recheck: a pull request watch turn ran after the last check: late-notice-run" <<< "$V2_LOG_TXT" \
+  && pass || faild "c9d late-notice must look again on the recheck's retry answer" "$V2_LOG_TXT"
+python3 - "$V2_WSLOG" <<'PY'
+import json, sys
+ws = [json.loads(l)["payload"] for l in open(sys.argv[1]) if '"kind": "ws"' in l]
+assert [p["text"] == "/compact" for p in ws] == [True, False], [p.get("text", "")[:40] for p in ws]
+first = ws[1]["text"].split("\n", 1)[0]
+assert first.startswith("NOTE: 1 notification turn ran after this baton was written (armed 15:00 UTC): "
+                        "15:00:02 UTC pull request watch (#7: checks passed). What it did is not in the baton"), first
+assert "V2_RESUME_BATON_TEXT" in ws[1]["text"], ws[1]["text"][:300]
+PY
+[ $? -eq 0 ] && pass || faild "c9d late-notice: one /compact, then a resume opening with the notice line" "$V2_LOG_TXT"
+
+# T3 can page out a web message steered into the armed turn while its later tool items stay in
+# /bounded. A finished scheduled wake then lets that stale baton through unless the guard pages back.
+v2_case late-history-owner
+v2_check "c9d late-history-owner" 0 superseded "SUPERSEDED: the owner typed after the arming: message paged-steer"
+v2_ws_is "c9d late-history-owner" ""
+v2_case late-history-clean
+v2_check "c9d late-history-clean" 0 ok "native compaction verified"
+[ "$(grep -c '"kind": "ws"' "$V2_WSLOG")" -eq 2 ] && grep -q '/history?cursor=arm-cut' "$V2_WSLOG" \
+  && pass || faild "c9d late-history-clean must page back and send one compact and one resume" "$V2_LOG_TXT"
 
 # A V1 thread with no creationSource is also checked just before its POST.
 arm_setup v1-late-owner; DISP_LATE="$AR/dispatch.jsonl"
@@ -1409,7 +1550,7 @@ arm_unarmed_twin() {
 }
 for c in busy refuse-compact; do
   case "$c" in
-    busy)           set -- FAKE_ARM_BUSY=1; ARM_IDLE=1; want_rc=5; want_st=busy; want_err="ERR_BUSY: target still active after 1s" ;;
+    busy)           set -- FAKE_ARM_BUSY=1 CC_REFIRE_MAX_S=3; ARM_IDLE=1; want_rc=5; want_st=busy; want_err="ERR_BUSY: target still active after 1s" ;;
     refuse-compact) set -- FAKE_RC_compact=11; ARM_IDLE=20; want_rc=5; want_st=compact-error; want_err="ERR_DISPATCH: native /compact request failed: t3-api.sh exit 11" ;;
   esac
   who="c9j $c"
@@ -1427,7 +1568,7 @@ for c in busy refuse-compact; do
 done
 ARM_IDLE=20; set --
 # A newer draft at the draft path survives: the released baton lands beside it as .superseded-<ts>.
-arm_setup busy-occupied; printf 'NEWER DRAFT\n' > "$AD"; ARM_BATON_ORIG="$(cat "$AB")"; ARM_IDLE=1; arm_run FAKE_ARM_BUSY=1; ARM_IDLE=20
+arm_setup busy-occupied; printf 'NEWER DRAFT\n' > "$AD"; ARM_BATON_ORIG="$(cat "$AB")"; ARM_IDLE=1; arm_run FAKE_ARM_BUSY=1 CC_REFIRE_MAX_S=3; ARM_IDLE=20
 [ "$AR_STATUS" = busy ] && [ ! -f "$AB" ] && [ "$(cat "$AD")" = "NEWER DRAFT" ] && compgen -G "$AD.superseded-*" >/dev/null \
   && [ "$(cat "$AD".superseded-*)" = "$ARM_BATON_ORIG" ] && [ ! -f "$AA" ] \
   && pass || faild "c9j a released baton must land beside a newer draft, never over it (status '$AR_STATUS')" "$AR_LOG"
@@ -1439,6 +1580,150 @@ arm_setup status-fail; ARM_BATON_ORIG="$(cat "$AB")"; arm_run FAKE_RC_compact_st
 grep -q '"dispatch_started": true' "$AR/fake/record-at-compact" \
   && pass || faild "c9j the worker must mark the arm before calling T3, in case it dies before getting the answer" "$AR_LOG"
 grep -q "armed baton released" <<< "$AR_LOG" && faild "c9j nothing may be released after /compact was accepted" "$AR_LOG" || pass
+
+# =============================================================================
+# 9k. RE-FIRE (compact-cycle.sh header). 20 of the 22 armed stand-downs RE-FIRE was built from were
+#     a wake that started a run seconds after the arming; the baton went back to the draft and nothing happened.
+#     A run the owner did not start no longer stands the cycle down: once the thread is idle and every such run
+#     has finished, it compacts, the resume opening with one line that names them, and the trailer carrying the
+#     latest reply the owner saw. Each case below stood down superseded before this change.
+# =============================================================================
+# 9k-a. One pull request watch wake, finished: compacts; the notice opens the resume; LAST REPLY is the wake's.
+arm_setup notify; arm_run
+who="c9k notify"
+[ "$AR_RC" -eq 0 ] && [ "$AR_STATUS" = ok ] && [ "$AR_COMPACTS" -eq 1 ] && [ "$AR_MSGS" -eq 1 ] \
+  && pass || faild "$who: must compact once and resume once, got rc=$AR_RC '$AR_STATUS' compacts=$AR_COMPACTS resumes=$AR_MSGS" "$AR_LOG"
+python3 - "$AR/fake/msg.0" <<'PY'
+import sys
+m = open(sys.argv[1]).read()
+first, rest = m.split("\n", 1)
+want = ("NOTE: 1 notification turn ran after this baton was written (armed 15:00 UTC): 15:02:01 UTC pull request watch "
+        "(#1911: merged, stopped watching). What it did is not in the baton: check it before acting on NOW.")
+assert first == want, first
+assert rest.startswith("\nMISSION    ship the rest stop"), rest[:80]
+assert "LAST REPLY TO THE OWNER (delivered 2026-12-02T15:02:30.000Z, in a notification turn after the baton)\nNOTIFY_REPLY_TEXT" in m, m[-400:]
+assert "FINAL_REPLY_TEXT" not in m, "the armed turn's reply must give way to the newer one the owner saw"
+PY
+[ $? -eq 0 ] && pass || faild "$who: the resume must open with the notice and carry the wake's reply" "$(cat "$AR/fake/msg.0")"
+grep -q '"refire_seen_runs": \[' "$AR/fake/record-at-compact" && grep -q "ordinal:8" "$AR/fake/record-at-compact" \
+  && pass || faild "$who: the dispatch marker must name the runs the notice names" "$(cat "$AR/fake/record-at-compact")"
+[ ! -f "$AA" ] && [ ! -f "$AT" ] && [ ! -f "$AS" ] && [ ! -f "$AR/refire-$TARGET_THREAD.json" ] \
+  && pass || faild "$who: no record, trailer, stand-down or re-fire state may be left after a compaction" "$AR_LOG"
+grep -q "SUPERSEDED" <<< "$AR_LOG" && faild "$who: must not stand down" "$AR_LOG" || pass
+
+# 9k-b. Two wakes (a pull request watch, then a background command): both named, oldest first; LAST REPLY is the
+#       newest one. Another agent's message (creationSource mcp) is a wake too.
+arm_setup notify-two; arm_run
+[ "$AR_STATUS" = ok ] && head -1 "$AR/fake/msg.0" | grep -q '^NOTE: 2 notification turns ran after this baton was written (armed 15:00 UTC): 15:02:01 UTC pull request watch (#1911: merged, stopped watching); 15:03:10 UTC background command (Command "Run the suite" finished)\. What they did is not in the baton' \
+  && grep -q "SECOND_REPLY_TEXT" "$AR/fake/msg.0" && ! grep -q "NOTIFY_REPLY_TEXT" "$AR/fake/msg.0" \
+  && pass || faild "c9k notify-two: both wakes named in order and the newest reply kept (status '$AR_STATUS')" "$(cat "$AR/fake/msg.0" 2>/dev/null; echo; echo "$AR_LOG")"
+arm_setup notify-mcp; arm_run
+[ "$AR_STATUS" = ok ] && head -1 "$AR/fake/msg.0" | grep -q '^NOTE: 1 notification turn ran .*15:02:01 UTC message from another agent\. ' \
+  && pass || faild "c9k notify-mcp: another agent's message is a wake (status '$AR_STATUS')" "$(cat "$AR/fake/msg.0" 2>/dev/null; echo; echo "$AR_LOG")"
+
+# 9k-c. The same wake, but the read cannot say who started the run (no runInputs): read as the owner, stood down.
+arm_setup notify-noinputs; arm_run
+[ "$AR_RC" -eq 0 ] && [ "$AR_STATUS" = superseded ] && [ "$AR_COMPACTS" -eq 0 ] \
+  && grep -q "who started it is not in the thread read" <<< "$AR_LOG" \
+  && pass || faild "c9k notify-noinputs: a run nobody can place must still stand down (rc=$AR_RC '$AR_STATUS')" "$AR_LOG"
+
+# 9k-d. Busy, then a wake finishes: the thread is still busy at the first --idle-timeout (1 s), so the cycle reads
+#       the thread (no owner input), waits again within its time budget, and compacts once it is idle. A busy
+#       wait spends time, not a look: the next look is still look 1.
+arm_setup notify notify-busy; ARM_IDLE=1; arm_run FAKE_ARM_BUSY_UNTIL_READ=1; ARM_IDLE=20
+[ "$AR_RC" -eq 0 ] && [ "$AR_STATUS" = ok ] && [ "$AR_COMPACTS" -eq 1 ] \
+  && grep -q "REFIRE: the thread was still busy after 1s (activeTurnId=turn-busy-9); the arming stands: waiting for the thread to go idle again, then look 1 " <<< "$AR_LOG" \
+  && pass || faild "c9k busy-then-idle: must wait out a busy thread and compact (rc=$AR_RC '$AR_STATUS')" "$AR_LOG"
+
+# 9k-e. A wake still active at every look: looks again up to the bound, then stands down refire-exhausted (exit 5,
+#       nothing sent, the baton back at the draft path) and leaves the stand-down record.
+arm_setup notify-active; ARM_BATON_ORIG="$(cat "$AB")"; arm_run CC_REFIRE_LOOKS=2
+who="c9k exhausted"
+[ "$AR_RC" -eq 5 ] && [ "$AR_STATUS" = refire-exhausted ] && [ "$AR_COMPACTS" -eq 0 ] && [ "$AR_MSGS" -eq 0 ] \
+  && pass || faild "$who: must stand down refire-exhausted (exit 5) with nothing sent, got rc=$AR_RC '$AR_STATUS' compacts=$AR_COMPACTS" "$AR_LOG"
+[ "$(grep -c "REFIRE: a pull request watch turn started after the arming and is still active: run:thread:$TARGET_THREAD:ordinal:8" <<< "$AR_LOG")" -eq 2 ] \
+  && grep -q "STOOD DOWN: the thread did not settle for a clean compaction in 3 looks" <<< "$AR_LOG" \
+  && pass || faild "$who: two REFIRE lines, then the STOOD DOWN line" "$AR_LOG"
+[ ! -f "$AB" ] && [ "$(cat "$AD")" = "$ARM_BATON_ORIG" ] && [ ! -f "$AA" ] && [ ! -f "$AR/refire-$TARGET_THREAD.json" ] \
+  && pass || faild "$who: the baton back at the draft path, no record or re-fire state left" "$AR_LOG"
+python3 - "$AS" "$AD" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["result"] == "refire-exhausted" and r["armed_at"] == "2026-12-02T15:00:00.000Z", r
+assert r["reason"].startswith("STOOD DOWN: the thread did not settle"), r["reason"]
+assert r["baton"] == sys.argv[2], r
+PY
+[ $? -eq 0 ] && pass || faild "$who: the stand-down record names the result, the arming and where the baton went" "$(cat "$AS" 2>/dev/null)"
+
+# 9k-f. Re-armed meanwhile: the first look waits on an active wake; before the next look the arm record and the
+#       baton are replaced by a newer arming. The old cycle sends nothing (no double compaction), leaves the
+#       newer arming's files exactly as they are, and ends rearmed, exit 0, with no stand-down record.
+arm_setup notify-active notify-rearmed; arm_run FAKE_REARM=1
+who="c9k rearmed"
+[ "$AR_RC" -eq 0 ] && [ "$AR_STATUS" = rearmed ] && [ "$AR_COMPACTS" -eq 0 ] && [ "$AR_MSGS" -eq 0 ] \
+  && pass || faild "$who: must end rearmed with nothing sent, got rc=$AR_RC '$AR_STATUS' compacts=$AR_COMPACTS" "$AR_LOG"
+[ "$(cat "$AB")" = "NEWER ARMED BATON" ] && grep -q '"armed_at": "2026-12-02T15:20:00.000Z"' "$AA" && [ ! -e "$AD" ] && [ ! -f "$AS" ] \
+  && pass || faild "$who: the newer baton and record must be untouched, nothing moved to the draft, no stand-down record" "$(ls "$AR"; cat "$AA")"
+grep -q "REARMED: the arm record now says armed_at 2026-12-02T15:20:00.000Z, not 2026-12-02T15:00:00.000Z: a newer arming" <<< "$AR_LOG" \
+  && pass || faild "$who: the log must say a newer arming replaced it" "$AR_LOG"
+
+# 9k-g. The dispatch recheck answers "retry: " (a wake ran between the look and the dispatch): the dispatch marker is
+#       cleared (exit 9 is a definite no-send), the cycle looks again and compacts. Two compact calls reach the
+#       recheck, one /compact goes out.
+arm_setup notify notify-rc9; arm_run FAKE_COMPACT9="retry: a pull request watch turn ran after the last check: run:thread:$TARGET_THREAD:ordinal:8"
+who="c9k rc9-retry"
+[ "$AR_RC" -eq 0 ] && [ "$AR_STATUS" = ok ] && [ "$AR_COMPACTS" -eq 2 ] && [ "$AR_MSGS" -eq 1 ] \
+  && grep -q "REFIRE: the dispatch recheck: a pull request watch turn ran after the last check" <<< "$AR_LOG" \
+  && pass || faild "$who: must look again and compact, got rc=$AR_RC '$AR_STATUS' compacts=$AR_COMPACTS resumes=$AR_MSGS" "$AR_LOG"
+grep -q '"dispatch_started": true' "$AR/fake/record-at-compact.1" && grep -q '"dispatch_started": true' "$AR/fake/record-at-compact.2" \
+  && pass || faild "$who: each dispatch is marked first" "$(cat "$AR/fake/record-at-compact".*)"
+# An owner answer from the recheck (no "retry: ") still stands it down at once, as before.
+arm_setup notify notify-rc9-owner; arm_run FAKE_COMPACT9="the owner typed after the arming: message late (creationSource web, 2026-12-02T15:05:00Z)"
+[ "$AR_RC" -eq 0 ] && [ "$AR_STATUS" = superseded ] && [ "$AR_COMPACTS" -eq 1 ] && [ "$AR_MSGS" -eq 0 ] && [ -f "$AD" ] && [ -f "$AS" ] \
+  && pass || faild "c9k rc9-owner: an owner answer at the recheck must stand down with a record, got rc=$AR_RC '$AR_STATUS'" "$AR_LOG"
+
+# =============================================================================
+# 9l. STAND-DOWN NOTICE. Every armed cycle that ends without compacting leaves standdown-<key>.json for
+#     the rest-stop-notice hook and rest-stop prep; a successful one clears an older record; a plain cycle never
+#     writes one.
+# =============================================================================
+arm_setup owner owner-note; arm_run
+python3 - "$AS" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["result"] == "superseded" and r["reason"].startswith("SUPERSEDED: the owner typed after the arming: message u2"), r
+assert r["thread"] and r["at"] and r["log"] and r["earlier"] == 0, r
+PY
+[ $? -eq 0 ] && pass || faild "c9l owner: the stand-down record must say superseded and why" "$(cat "$AS" 2>/dev/null)"
+# A second stand-down before the first was read replaces it and counts it.
+arm_setup damaged damaged-note; printf '{"result": "superseded", "earlier": 0}\n' > "$AS"; arm_run
+python3 - "$AS" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["result"] == "arm-invalid" and r["earlier"] == 1, r
+PY
+[ $? -eq 0 ] && pass || faild "c9l damaged: arm-invalid leaves a record that counts the unread one" "$(cat "$AS" 2>/dev/null)"
+arm_setup busy-note; ARM_IDLE=1; arm_run FAKE_ARM_BUSY=1 CC_REFIRE_MAX_S=3; ARM_IDLE=20
+grep -q '"result": "busy"' "$AS" 2>/dev/null && grep -q 'ERR_BUSY: target still active' "$AS" \
+  && pass || faild "c9l busy: a busy stand-down leaves a record" "$(cat "$AS" 2>/dev/null)"
+arm_setup readfail-note; arm_run FAKE_THREAD_RC=5
+grep -q '"result": "gone"' "$AS" 2>/dev/null && pass || faild "c9l a failed read leaves a record" "$(cat "$AS" 2>/dev/null)"
+# A failure after the /compact went out (here the provider rejects it): the record says the request was sent, so the
+# notice tells the agent to check the thread rather than re-arm (a re-arm on a compacted thread compacts it twice).
+arm_setup sentfail-note; arm_run FAKE_EVIDENCE=failed
+python3 - "$AS" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["result"] == "compact-error" and r["compact_sent"] is True and r["request"] == "fake-message-id", r
+PY
+[ $? -eq 0 ] && pass || faild "c9l sent: a failure after the dispatch leaves a record with compact_sent and the request" "$(cat "$AS" 2>/dev/null)"
+arm_setup readfail-sent; arm_run FAKE_THREAD_RC=5
+python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r["compact_sent"] is False and r["request"] is None, r' "$AS" \
+  && pass || faild "c9l unsent: a stand-down before the dispatch says compact_sent false" "$(cat "$AS" 2>/dev/null)"
+arm_setup ok-clears; printf '{"result": "superseded"}\n' > "$AS"; arm_run
+[ "$AR_STATUS" = ok ] && [ ! -f "$AS" ] && pass || faild "c9l a successful armed cycle must clear an older stand-down record" "$AR_LOG"
+arm_setup plain-none; rm -f "$AA"; ARM_IDLE=1; arm_run FAKE_ARM_BUSY=1; ARM_IDLE=20
+[ "$AR_STATUS" = busy ] && [ ! -f "$AS" ] && pass || faild "c9l a plain (unarmed) cycle never writes a stand-down record" "$AR_LOG"
 
 # =============================================================================
 # 10. LOCK LIVENESS (compact-cycle.sh header). A worker killed with no traps (SIGKILL, the
@@ -1584,6 +1869,16 @@ touch -d '5 minutes ago' "$AB"
 OUT="$(tidy)"
 [ "$OUT" = "lock none no lock" ] && [ -f "$AB" ] && [ -f "$AA" ] && [ -f "$AT" ] && [ ! -e "$AD" ] \
   && pass || faild "c10e tidy after a failed verification must preserve the recovery baton and trailer" "$OUT"
+# With the server down, a worker that finds this recovery baton must stop at recovery-needed (exit 5)
+# before any T3 call, not fall through to the API and report t3-api-error (review finding, the port
+# of RE-FIRE): t3-api-error tells the agent the pause did not happen, when /compact may have gone out.
+printf '#!/usr/bin/env bash\nexit 3\n' > "$TMP/t3-down.sh"; chmod +x "$TMP/t3-down.sh"
+env OPS_STATE_DIR="$AR/state" T3_API="$TMP/t3-down.sh" T3_POLL=0.02 T3_CONFIRM=2 CC_CYCLE_RUNDIR="$AR" \
+  timeout 60 "$SCRIPT" --worker --target "$TARGET_THREAD" --grace 0 --idle-timeout 20 --timeout 30 --baton "$AB" >/dev/null 2>&1
+DOWN_RC=$?
+DOWN_STATUS="$(sed -n 's/.*result=\([^ ]*\).*/\1/p' "$AR/$TARGET_THREAD.status" 2>/dev/null | tail -1)"
+[ "$DOWN_RC" -eq 5 ] && [ "$DOWN_STATUS" = recovery-needed ] && [ -f "$AB" ] \
+  && pass || faild "c10e with the server down the replacement must stop at recovery-needed (exit 5), got $DOWN_RC '$DOWN_STATUS'" "$(cat "$AR/$TARGET_THREAD"-*.log 2>/dev/null)"
 dead_owner "$AR/$TARGET_THREAD.lock"; arm_run
 [ "$AR_RC" -eq 5 ] && [ "$AR_STATUS" = recovery-needed ] && [ "$AR_COMPACTS" -eq 1 ] && [ "$AR_MSGS" -eq 0 ] && [ -f "$AB" ] \
   && pass || faild "c10e the replacement must preserve the recovery baton without sending a second /compact" "$AR_LOG"

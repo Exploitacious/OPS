@@ -1660,8 +1660,11 @@ assert p["commandId"].startswith("t3-api:compact:wt-idle:%s:" % h) and p["messag
 # compact --arm-record: the armed compactor's last check, on the /bounded read v2_message already made.
 # A clean arm dispatches as before; a run started after the arming, or an active run, exits 9 with the
 # reason on stdout and nothing sent; a record for another thread is a bad answer (6), nothing sent.
-w3_arm() { # <file> <thread> <armed_at>
-  python3 -c 'import json,sys; json.dump({"thread": sys.argv[2], "armed_at": sys.argv[3]}, open(sys.argv[1], "w"))' "$@"
+# Since compact-cycle.sh RE-FIRE, a run the owner did not start, here a harness send
+# (createdBy user, creationSource server), is a "retry: " answer until the arm record's refire_seen_runs
+# names it, and then the dispatch goes; an active run is a "retry: " answer.
+w3_arm() { # <file> <thread> <armed_at> [<seen run id>...]
+  python3 -c 'import json,sys; json.dump({"thread": sys.argv[2], "armed_at": sys.argv[3], "refire_seen_runs": sys.argv[4:]}, open(sys.argv[1], "w"))' "$@"
 }
 w3_arm "$TMP/arm-clean.json" wt-idle 2026-10-17T19:00:00Z
 w3_reset; B="$(w3_mark)"; w3 compact wt-idle --arm-record "$TMP/arm-clean.json"; rc=$?
@@ -1671,12 +1674,16 @@ P="$(ws_payloads "$B")"
   && pass || faild "V2 compact with a clean arm record must dispatch one /compact and print its messageId (rc=$rc)" "out=$OUT err=$ERR"
 w3_arm "$TMP/arm-late.json" wt-idle 2026-10-17T18:00:00Z
 w3_reset; B="$(w3_mark)"; w3 compact wt-idle --arm-record "$TMP/arm-late.json"; rc=$?
-[ "$rc" -eq 9 ] && printf '%s' "$OUT" | grep -q '^another run started after the arming: ' && [ "$(ws_count "$B")" = 0 ] \
-  && pass || faild "V2 compact must stand down (exit 9, reason on stdout, nothing sent) on a run after the arming, got rc=$rc" "out=$OUT err=$ERR"
+[ "$rc" -eq 9 ] && printf '%s' "$OUT" | grep -q '^retry: a harness message turn ran after the last check: run:thread:wt-idle:ordinal:1 ' && [ "$(ws_count "$B")" = 0 ] \
+  && pass || faild "V2 compact must refuse (exit 9, a retry: reason on stdout, nothing sent) a run after the arming that the worker's look did not name, got rc=$rc" "out=$OUT err=$ERR"
+w3_arm "$TMP/arm-late-seen.json" wt-idle 2026-10-17T18:00:00Z run:thread:wt-idle:ordinal:1
+w3_reset; B="$(w3_mark)"; w3 compact wt-idle --arm-record "$TMP/arm-late-seen.json"; rc=$?
+[ "$rc" -eq 0 ] && [ "$(ws_count "$B")" = 1 ] \
+  && pass || faild "V2 compact must dispatch once the arm record names that harness run (rc=$rc)" "out=$OUT err=$ERR"
 w3_arm "$TMP/arm-running.json" wt-running 2026-10-17T19:00:00Z
 w3_reset; B="$(w3_mark)"; w3 compact wt-running --arm-record "$TMP/arm-running.json"; rc=$?
-[ "$rc" -eq 9 ] && [ "$OUT" = "the thread has an active run" ] && [ "$(ws_count "$B")" = 0 ] \
-  && pass || faild "V2 compact must stand down (exit 9, nothing sent) on an active run, got rc=$rc" "out=$OUT err=$ERR"
+[ "$rc" -eq 9 ] && [ "$OUT" = "retry: the thread has an active run" ] && [ "$(ws_count "$B")" = 0 ] \
+  && pass || faild "V2 compact must refuse (exit 9, nothing sent) an active run with a retry: reason, got rc=$rc" "out=$OUT err=$ERR"
 w3_reset; B="$(w3_mark)"; w3 compact wt-running --arm-record "$TMP/arm-clean.json"; rc=$?
 [ "$rc" -eq 6 ] && printf '%s' "$ERR" | grep -q 'the arm record is for another thread' && [ "$(ws_count "$B")" = 0 ] \
   && pass || faild "V2 compact with another thread's arm record must exit 6, nothing sent, got rc=$rc" "out=$OUT err=$ERR"

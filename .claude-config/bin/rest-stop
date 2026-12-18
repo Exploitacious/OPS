@@ -36,6 +36,14 @@ Both prep and arm first run `compact-cycle.sh --tidy`: an armed baton whose comp
 goes back to the draft path once the start window ends, if its record matches and the worker
 had yet to start dispatching /compact. A baton kept for possible recovery stays at the resume path.
 
+Stand-downs (compact-cycle.sh RE-FIRE and STAND-DOWN NOTICE): prep prints, and
+consumes, the record an armed cycle leaves when it ended without compacting
+($RUNDIR/standdown-<key>.json, the same notice the rest-stop-notice hook gives the next turn), so
+the agent tells the Operator the earlier pause did not happen. An armed cycle that is waiting to look again
+after notification turns keeps its lock, so arm refuses; the refusal says what it waits for (from
+$RUNDIR/refire-<key>.json) and that the earlier arming still stands. A successful arm clears any
+unread stand-down record: the new arming answers it.
+
 Identity: the thread is $CARD_THREAD, else $T3CODE_THREAD_ID; nothing else. No thread
 is exit 5. A lane (bin/lane-class --self says t3-lane or agent-lane) is exit 7.
 CC_THREAD_CARD=0 prints the legacy route line (what context-watch.sh printed before the
@@ -60,6 +68,8 @@ import sys
 import tempfile
 
 BIN = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(BIN, "lib"))
+import standdown_notice  # noqa: E402  (bin/lib, beside this file)
 DRAFT_MAX_AGE_S = 30 * 60
 BODY_WARN = 2500
 BODY_MAX = 4000
@@ -107,6 +117,7 @@ def paths(tid):
         "resume": os.path.join(rd, "resume-%s.txt" % key),
         "arm": os.path.join(rd, "arm-%s.json" % key),
         "lock": os.path.join(rd, "%s.lock" % key),
+        "refire": os.path.join(rd, "refire-%s.json" % key),
         "card": card_path(key),
     }
 
@@ -154,6 +165,23 @@ def tidy(tid, p):
         if line.startswith("returned "):
             returned = line[len("returned "):]
     return m.group(1), m.group(2), returned, None
+
+
+def refire_wait(p):
+    """One line on an armed cycle that is waiting to look again (compact-cycle.sh RE-FIRE), from
+    its refire-<key>.json, or None when there is none or it cannot be read."""
+    try:
+        with open(p["refire"], encoding="utf-8") as fh:
+            st = json.load(fh)
+        if not isinstance(st, dict):
+            return None
+    except (OSError, ValueError):
+        return None
+    return ("the rest stop armed at %s is still armed: notification turns ran after it, so its compactor is "
+            "waiting for this thread to go idle again (look %s of at most %s, until %s; last: %s), and then it "
+            "compacts with the baton written at that arming" % (
+                standdown_notice.clock(st.get("armed_at")), st.get("look"), st.get("looks"),
+                standdown_notice.clock(st.get("until")), one(st.get("why"), 200)))
 
 
 def lane_class():
@@ -339,11 +367,19 @@ def mission_line(doc):
 
 def cmd_prep(tid, p):
     out = []
-    _, _, returned, note = tidy(tid, p)
+    lock, _, returned, note = tidy(tid, p)
     if note:
         out.append(note)
     if returned:
         out.append("An armed baton whose compactor is gone was put back at %s and its arm record removed." % returned)
+    if lock == "live":
+        waiting = refire_wait(p)
+        if waiting:
+            out.append("Note: %s. rest-stop arm refuses until that compactor ends; nothing new needs arming." % waiting)
+    sd = standdown_notice.take(rundir(), p["key"])
+    if sd is not None:
+        out.append(standdown_notice.render(sd))
+        out.append("")
     rc, o, e = card("init")
     if rc != 0:
         out.append("rest-stop: card init failed (exit %d): %s" % (rc, one(e or o)))
@@ -440,7 +476,12 @@ def cmd_arm(tid, p, allow_long, confirm, allow_dirty=False):
     if note:
         notes.append(note)
     if lock == "live":
-        reasons.append("a compactor for this thread is already running (%s, %s)." % (p["lock"], lock_why))
+        waiting = refire_wait(p)
+        if waiting:
+            reasons.append("%s. Nothing new was armed; end the turn and that compaction goes ahead (%s, %s)."
+                           % (waiting, p["lock"], lock_why))
+        else:
+            reasons.append("a compactor for this thread is already running (%s, %s)." % (p["lock"], lock_why))
     elif lock == "stale":
         notes.append("note: a stale compactor lock is left at %s (%s); it does not block, and the new worker "
                      "reclaims it." % (p["lock"], lock_why))
@@ -572,6 +613,9 @@ def cmd_arm(tid, p, allow_long, confirm, allow_dirty=False):
         print("rest-stop: could not publish the baton (%s); the draft stays at %s and nothing is armed." % (exc, p["draft"]))
         return 4
 
+    # An unread stand-down of an earlier arming is answered by this one. Taken before the compactor
+    # starts, so a stand-down of THIS arming (written by its worker) is never mistaken for it.
+    cleared = standdown_notice.take(rundir(), p["key"]) is not None
     cycle = tool("compact-cycle.sh", "REST_STOP_COMPACT_CYCLE")
     rc, o, e = run([cycle, "--backend", "t3", "--target", tid, "--baton", p["resume"]], timeout=120,
                    env=dict(os.environ, CC_CYCLE_WAIT_FOR_START="1"))
@@ -591,6 +635,8 @@ def cmd_arm(tid, p, allow_long, confirm, allow_dirty=False):
         return 4
     for line in (o + e).strip().splitlines():
         print(line)
+    if cleared:
+        print("An earlier rest stop's stand-down notice was cleared: this arming answers it.")
     if asks:
         print("Open asks that travel with the baton: %s" % ", ".join(a["ref"] for a in asks))
     print("Armed: %s (arm record %s)." % (p["resume"], p["arm"]))

@@ -10,6 +10,11 @@ and JSON keys; T3 is a fake t3-api.sh (the T3_API seam); the compactor is a reco
 except in the end to end case, which runs the real compact-cycle.sh worker inline against
 the fake. Every path is under a temp dir (HOME, OPS_STATE_DIR, CC_CYCLE_RUNDIR); no test
 reads ~/.local/state, ~/.claude-compact-cycle or a real thread.
+
+compact-cycle.sh RE-FIRE and STAND-DOWN NOTICE: prep prints and consumes the
+stand-down record an armed cycle leaves, arm explains a refusal while an armed cycle waits to look
+again, a successful arm clears an unread record, the end to end case compacts over a pull request
+watch wake with the notice line, and RestStopNoticeHookTest drives hooks/rest-stop-notice.sh.
 """
 import os, runpy; runpy.run_path(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "sandbox_guard.py"))["require"]()
 
@@ -27,6 +32,7 @@ from pathlib import Path
 
 BIN = Path(__file__).resolve().parent.parent
 REST_STOP = BIN / "rest-stop"
+NOTICE_HOOK = BIN.parent / "hooks" / "rest-stop-notice.sh"
 CYCLE = BIN / "compact-cycle.sh"
 ASKS = BIN / "asks"
 TID = "aaaaaaaa-1111-4111-8111-111111111111"
@@ -97,9 +103,13 @@ fi
 exit "${STUB_CYCLE_RC:-0}"
 '''
 
-# The end to end compactor: the real compact-cycle.sh worker, inline, with no grace.
+# The end to end compactor: the real compact-cycle.sh worker, inline, with no grace. It exits 0 and
+# keeps the worker's own exit in worker-rc: in real use rest-stop arm sees only the spawner's
+# acknowledgement, never how the detached worker ended (a stand-down exits 5).
 CYCLE_INLINE = r'''#!/usr/bin/env bash
-exec "$REAL_CYCLE" --worker "$@" --grace 0 --idle-timeout 20 --timeout 15 >/dev/null 2>&1
+"$REAL_CYCLE" --worker "$@" --grace 0 --idle-timeout 20 --timeout 15 >/dev/null 2>&1
+echo "$?" > "$FAKE_DIR/worker-rc"
+exit 0
 '''
 
 
@@ -668,6 +678,48 @@ class RestStopTest(unittest.TestCase):
         self.assertFalse(self.arm.exists())
         self.assertEqual(self.draft.read_text(), text)
 
+    def _scope_stubs(self):
+        # A recording systemd-run that runs what follows "--", and a systemctl that answers
+        # like a live user manager, so the test does not depend on the box's systemd.
+        rec = self.root / "systemd-run.args"
+        write_exec(self.root / "systemd-run",
+                   '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "' + str(rec) + '"\n'
+                   'while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done; shift; exec "$@"\n')
+        write_exec(self.root / "systemctl", "#!/usr/bin/env bash\nexit 0\n")
+        return rec
+
+    def _arm_and_wait(self, env):
+        launcher = self.root / "cycle-launcher"
+        write_exec(launcher, '#!/usr/bin/env bash\nexec "$REAL_CYCLE" "$@" --grace 0 --idle-timeout 20 --timeout 15\n')
+        env = dict(env, REST_STOP_COMPACT_CYCLE=str(launcher), REAL_CYCLE=str(CYCLE),
+                   T3_POLL="0.02", T3_CONFIRM="2",
+                   PATH=str(self.root) + os.pathsep + os.environ["PATH"])
+        p = self.arm_ok(env=env)
+        status = self.rd / (KEY + ".status")
+        deadline = time.monotonic() + 10
+        while not status.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return p, status
+
+    def test_worker_runs_in_its_own_systemd_scope(self):
+        # T3 stopped the Claude process's scope after an account switch and the setsid
+        # worker died with it (result=aborted). The worker must leave that cgroup.
+        self.write_draft()
+        rec = self._scope_stubs()
+        p, status = self._arm_and_wait(dict(self.env))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(rec.exists(), "the worker was not launched through systemd-run")
+        self.assertIn("--user --scope", rec.read_text())
+        self.assertIn("result=ok", status.read_text())
+
+    def test_own_scope_can_be_turned_off(self):
+        self.write_draft()
+        rec = self._scope_stubs()
+        p, status = self._arm_and_wait(dict(self.env, CC_CYCLE_OWN_SCOPE="0"))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse(rec.exists())
+        self.assertIn("result=ok", status.read_text())
+
     def test_detached_worker_acknowledges_start_and_can_resume(self):
         self.write_draft()
         launcher = self.root / "cycle-launcher"
@@ -720,8 +772,17 @@ exec "%s" "$@"
         self.assertNotIn("compact ", (self.fake / "t3.log").read_text())
         self.assertTrue(self.draft.exists())
         self.assertFalse(self.resume.exists())
+        # STAND-DOWN NOTICE: the record is there, and the next prep says it once.
+        rec = json.loads((self.rd / ("standdown-%s.json" % KEY)).read_text())
+        self.assertEqual(rec["result"], "superseded")
+        self.assertIn("the owner typed after the arming: message new-web-message", rec["reason"])
+        out = self.rest_stop("prep", env=dict(self.env, REST_STOP_NOW="")).stdout
+        self.assertIn("Harness notice (rest-stop): your rest stop armed at ", out)
+        self.assertIn("stood down without compacting (result superseded): the owner typed after the arming", out)
+        self.assertNotIn("; no /compact was sent", out)
+        self.assertNotIn("Harness notice", self.rest_stop("prep", env=dict(self.env, REST_STOP_NOW="")).stdout)
 
-    def test_new_run_visible_in_the_shell_before_bounded_refresh_supersedes_the_arm(self):
+    def test_new_run_visible_in_the_shell_before_bounded_refresh_is_never_compacted_over(self):
         self.write_draft()
         after = thread_doc(active=None)
         after["thread"]["latestTurn"] = {"turnId": RUN + "-new", "state": "running",
@@ -734,12 +795,16 @@ exec "%s" "$@"
         write_exec(split, '#!/usr/bin/env bash\nif [ "$1" = thread ] && [ ! -f "$FAKE_DIR/armed" ]; then '
                           ': > "$FAKE_DIR/armed"; cat "%s"; exit 0; fi\n'
                           'FAKE_THREAD_JSON="%s" exec "%s" "$@"\n' % (self.thread_json, later, self.root / "t3-api.sh"))
+        # RE-FIRE: a run nobody can place that is still running is waited out, not stood down
+        # at once; this read never places it, so the cycle stands down at the bound. It never compacts.
         env = dict(self.env, REST_STOP_COMPACT_CYCLE=str(self.root / "cycle-inline"), REAL_CYCLE=str(CYCLE),
-                   T3_API=str(split), T3_POLL="0.02", T3_CONFIRM="2")
+                   T3_API=str(split), T3_POLL="0.02", T3_CONFIRM="2", CC_REFIRE_LOOKS="1")
         p = self.arm_ok(env=env)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertIn("result=superseded", (self.rd / (KEY + ".status")).read_text())
+        self.assertIn("result=refire-exhausted", (self.rd / (KEY + ".status")).read_text())
+        self.assertEqual((self.fake / "worker-rc").read_text().strip(), "5")
         self.assertNotIn("compact ", (self.fake / "t3.log").read_text())
+        self.assertTrue((self.rd / ("standdown-%s.json" % KEY)).exists(), "the stand-down leaves its record")
 
     # --- end to end: the record rest-stop writes is the one the worker accepts -------------
 
@@ -784,6 +849,202 @@ exec "%s" "$@"
         self.assertFalse(self.arm.exists())
         self.assertFalse((self.rd / ("trailer-%s.txt" % KEY)).exists())
         self.assertTrue(list(self.rd.glob("resume-%s.txt.sent-*" % KEY)))
+
+    # --- stand-downs and a waiting armed cycle (compact-cycle.sh RE-FIRE, STAND-DOWN NOTICE) ---------
+
+    def standdown(self, **kw):
+        rec = {"thread": TID, "at": datetime.datetime.now(datetime.timezone.utc).isoformat(), "armed_at": iso(NOW),
+               "result": "refire-exhausted", "baton": str(self.draft), "log": "/x/cycle.log", "earlier": 0,
+               "reason": "STOOD DOWN: the thread did not settle for a clean compaction in 4 looks over 900s (the last: "
+                         "a pull request watch turn started after the arming and is still active: run-9); no /compact "
+                         "was sent; the baton is now at /x/draft"}
+        rec.update(kw)
+        path = self.rd / ("standdown-%s.json" % KEY)
+        path.write_text(json.dumps(rec))
+        return path
+
+    def test_prep_prints_a_stand_down_once_and_consumes_it(self):
+        path = self.standdown()
+        p = self.rest_stop("prep")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("Harness notice (rest-stop): your rest stop armed at 15:00 UTC stood down without compacting "
+                      "(result refire-exhausted): the thread did not settle for a clean compaction in 4 looks", p.stdout)
+        self.assertIn("Its baton is at %s." % self.draft, p.stdout)
+        self.assertIn("tell the Operator in one line that the pause did not happen", p.stdout)
+        self.assertFalse(path.exists(), "prep consumes the record")
+        self.assertIn("Draft baton written", p.stdout)
+        self.assertNotIn("Harness notice", self.rest_stop("prep").stdout)
+
+    def test_prep_says_check_the_thread_when_compact_was_already_sent(self):
+        # A failure after the dispatch (ERR_COMPACT, ERR_TIMEOUT): the thread may be compacted with only
+        # the resume missing, so the notice must not tell the agent to re-arm (a second compaction).
+        self.standdown(result="timeout", compact_sent=True, request="msg-7",
+                       reason="ERR_TIMEOUT: no completed compaction for request msg-7 within 600s; no resume")
+        p = self.rest_stop("prep")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("your rest stop armed at 15:00 UTC sent /compact (request msg-7) but the cycle could not "
+                      "confirm it or send the resume (result timeout)", p.stdout)
+        self.assertIn("The thread may already be compacted.", p.stdout)
+        self.assertNotIn("Re-arm at the next quiet point", p.stdout)
+        self.assertNotIn("the pause did not happen", p.stdout)
+
+    def test_prep_counts_unread_earlier_stand_downs(self):
+        self.standdown(earlier=2)
+        self.assertIn("(2 earlier stand-downs on this thread went unread)", self.rest_stop("prep").stdout)
+
+    def waiting_cycle(self):
+        pid, start = self.child(gone=False)
+        self.lock_owned_by(pid, start)
+        (self.rd / ("refire-%s.json" % KEY)).write_text(json.dumps({
+            "thread": TID, "armed_at": iso(NOW), "look": 2, "looks": 4, "until": "2026-12-02T15:30:00Z",
+            "why": "a pull request watch turn started after the arming and is still active: run-9", "log": "/x/l"}))
+        return pid
+
+    def test_arm_explains_a_refusal_while_an_armed_cycle_waits_to_look_again(self):
+        pid = self.waiting_cycle()
+        t = self.write_draft()
+        p = self.arm_ok()
+        self.assert_not_armed(p, t)
+        self.assertIn("REFUSED: the rest stop armed at 15:00 UTC is still armed: notification turns ran after it, so its "
+                      "compactor is waiting for this thread to go idle again (look 2 of at most 4, until 15:30 UTC; last: "
+                      "a pull request watch turn started after the arming and is still active: run-9)", p.stdout)
+        self.assertIn("Nothing new was armed; end the turn and that compaction goes ahead", p.stdout)
+        self.assertIn("held by pid %d" % pid, p.stdout)
+
+    def test_prep_notes_an_armed_cycle_that_waits_to_look_again(self):
+        self.waiting_cycle()
+        p = self.rest_stop("prep")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("Note: the rest stop armed at 15:00 UTC is still armed", p.stdout)
+        self.assertIn("rest-stop arm refuses until that compactor ends; nothing new needs arming.", p.stdout)
+
+    def test_a_successful_arm_clears_an_unread_stand_down(self):
+        path = self.standdown()
+        self.write_draft()
+        p = self.arm_ok()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("An earlier rest stop's stand-down notice was cleared: this arming answers it.", p.stdout)
+        self.assertFalse(path.exists())
+
+    def test_end_to_end_a_wake_after_the_arming_compacts_with_the_notice(self):
+        # RE-FIRE: a pull request watch woke the thread seconds after the arming (20 of 22 stand-downs
+        # before RE-FIRE). The worker compacts once it is idle, the resume opening with the notice line.
+        sys.path.insert(0, str(BIN / "lib"))
+        from t3_api_v2 import run_inputs
+        now = datetime.datetime.now(datetime.timezone.utc)
+        before = iso(now - datetime.timedelta(minutes=20))
+        wake_at = now + datetime.timedelta(seconds=40)
+        user = {"id": "u1", "role": "user", "createdBy": "user", "creationSource": "web", "runId": RUN,
+                "turnId": RUN, "createdAt": before, "text": "build it"}
+        reply = {"id": "a1", "role": "assistant", "createdBy": "agent", "creationSource": "provider", "runId": RUN,
+                 "turnId": RUN, "createdAt": iso(now + datetime.timedelta(seconds=30)), "streaming": False,
+                 "text": "Pausing. ARMED_REPLY_SENTINEL"}
+        wake_run = "run:thread:%s:ordinal:8" % TID
+        wake = {"id": "pr-wake", "role": "user", "createdBy": "agent", "creationSource": "server", "runId": wake_run,
+                "createdAt": iso(wake_at), "text": "Pull request #12 was merged",
+                "notification": {"source": {"kind": "monitor"}, "outcome": "completed", "summary": "#12: merged"}}
+        wake_reply = {"id": "a8", "role": "assistant", "createdBy": "agent", "creationSource": "provider",
+                      "runId": wake_run, "createdAt": iso(wake_at + datetime.timedelta(seconds=20)), "streaming": False,
+                      "text": "Merged, nothing else to do. WAKE_REPLY_SENTINEL"}
+        runs = [{"id": RUN, "status": "completed", "requestedAt": before, "startedAt": before},
+                {"id": wake_run, "status": "completed", "userMessageId": "pr-wake", "requestedAt": iso(wake_at),
+                 "startedAt": iso(wake_at)}]
+        self.write_draft(made=now)
+        self.set_thread(thread_doc(active=RUN, messages=[user], runs=runs[:1]))
+        after_doc = thread_doc(active=None, messages=[user, reply, wake, wake_reply], runs=runs)
+        after_doc["thread"]["runInputs"] = run_inputs({"runs": runs, "messages": after_doc["thread"]["messages"]})
+        after = self.root / "thread-after.json"
+        after.write_text(json.dumps(after_doc))
+        split = self.root / "t3-split"
+        write_exec(split, '#!/usr/bin/env bash\nif [ "$1" = thread ] && [ ! -f "$FAKE_DIR/armed" ]; then '
+                          ': > "$FAKE_DIR/armed"; cat "%s"; exit 0; fi\n'
+                          'FAKE_THREAD_JSON="%s" exec "%s" "$@"\n' % (self.thread_json, after, self.root / "t3-api.sh"))
+        env = dict(self.env, REST_STOP_COMPACT_CYCLE=str(self.root / "cycle-inline"), REAL_CYCLE=str(CYCLE),
+                   T3_API=str(split), T3_POLL="0.02", T3_CONFIRM="2", REST_STOP_NOW="")
+        p = self.arm_ok(env=env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        logs = "".join(x.read_text() for x in self.rd.glob(KEY + "-*.log"))
+        self.assertIn("result=ok", (self.rd / (KEY + ".status")).read_text(), logs)
+        sent = sorted(self.fake.glob("send.*"))
+        self.assertEqual(len(sent), 1, "exactly one resume")
+        text = sent[0].read_text()
+        first = text.split("\n", 1)[0]
+        self.assertTrue(first.startswith("NOTE: 1 notification turn ran after this baton was written (armed "), first)
+        self.assertIn(" UTC pull request watch (#12: merged). What it did is not in the baton", first)
+        self.assertIn("\n\nMISSION    ship the rest stop", text)
+        self.assertIn("in a notification turn after the baton)\nMerged, nothing else to do. WAKE_REPLY_SENTINEL", text)
+        self.assertNotIn("ARMED_REPLY_SENTINEL", text)
+        self.assertFalse((self.rd / ("standdown-%s.json" % KEY)).exists())
+
+
+class RestStopNoticeHookTest(unittest.TestCase):
+    """hooks/rest-stop-notice.sh (UserPromptSubmit): the stand-down record reaches the thread's next
+    turn once, as additionalContext; nothing otherwise, and never a failure."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="rest-stop-notice-test.")
+        self.addCleanup(self.tmp.cleanup)
+        self.rd = Path(self.tmp.name) / "rundir"
+        self.rd.mkdir()
+        self.path = self.rd / ("standdown-%s.json" % KEY)
+        drop = ("T3CODE_THREAD_ID", "CARD_THREAD", "CC_THREAD_CARD")
+        self.env = {k: v for k, v in os.environ.items() if k not in drop}
+        self.env.update(CC_CYCLE_RUNDIR=str(self.rd), T3CODE_THREAD_ID=TID, HOME=self.tmp.name)
+
+    def hook(self, env=None):
+        p = subprocess.run(["bash", str(NOTICE_HOOK)], input='{"hook_event_name": "UserPromptSubmit", "prompt": "hi"}',
+                           capture_output=True, text=True, env=env or self.env, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout
+
+    def record(self, **kw):
+        rec = {"thread": TID, "at": datetime.datetime.now(datetime.timezone.utc).isoformat(), "armed_at": iso(NOW),
+               "result": "superseded", "baton": "/x/baton-draft.txt", "log": "/x/cycle.log", "earlier": 0,
+               "reason": "SUPERSEDED: the owner typed after the arming: message m9 (creationSource web, "
+                         "2026-12-02T15:01:00Z); no /compact was sent; the baton is now at /x/baton-draft.txt"}
+        rec.update(kw)
+        self.path.write_text(json.dumps(rec))
+
+    def test_the_record_reaches_the_next_turn_once(self):
+        self.record()
+        out = json.loads(self.hook())
+        ctx = out["hookSpecificOutput"]
+        self.assertEqual(ctx["hookEventName"], "UserPromptSubmit")
+        self.assertEqual(ctx["additionalContext"],
+                         "Harness notice (rest-stop): your rest stop armed at 15:00 UTC stood down without compacting "
+                         "(result superseded): the owner typed after the arming: message m9 (creationSource web, "
+                         "2026-12-02T15:01:00Z). Its baton is at /x/baton-draft.txt. Re-arm at the next quiet point "
+                         "(rest-stop prep, then rest-stop arm) and tell the Operator in one line that the pause did not happen. "
+                         "Detail: /x/cycle.log")
+        self.assertFalse(self.path.exists())
+        self.assertTrue((self.rd / ("standdown-%s.json.read" % KEY)).exists())
+        self.assertEqual(self.hook(), "", "consumed: said once")
+
+    def test_card_thread_wins_over_the_t3_thread_id(self):
+        self.record()
+        self.assertEqual(self.hook(env=dict(self.env, CARD_THREAD="another-thread")), "")
+        self.assertTrue(self.path.exists(), "another thread's turn must not consume it")
+        self.assertIn("additionalContext", self.hook(env=dict(self.env, CARD_THREAD=TID)))
+
+    def test_silent_without_a_record_a_thread_or_with_the_route_off(self):
+        self.assertEqual(self.hook(), "")
+        self.record()
+        env = {k: v for k, v in self.env.items() if k != "T3CODE_THREAD_ID"}
+        self.assertEqual(self.hook(env=env), "")
+        self.assertEqual(self.hook(env=dict(self.env, CC_THREAD_CARD="0")), "")
+        self.assertTrue(self.path.exists())
+
+    def test_a_stale_record_is_consumed_and_not_shown(self):
+        self.record(at=(datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=25)).isoformat())
+        self.assertEqual(self.hook(), "")
+        self.assertFalse(self.path.exists())
+
+    def test_an_unreadable_record_still_says_a_rest_stop_stood_down(self):
+        self.path.write_text("{not json")
+        ctx = json.loads(self.hook())["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("a rest stop on this thread stood down without compacting, and its record could not be read", ctx)
+        self.assertFalse(self.path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

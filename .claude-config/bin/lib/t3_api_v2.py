@@ -23,13 +23,16 @@ writes anything; every database open is mode=ro with PRAGMA query_only=1. Run it
   target-check <bounded.json> <id>            exit 10 if the thread is archived or deleted
   stop-target <shell.json> <id>               "<run id or empty>|<why>" (exit 5 if absent)
   compact-status <bounded.json> <id> <mid>    pending | completed | failed | nothing-to-compact
-  compact-arm-check <file> <id> <arm> <1|2>  why an armed dispatch must stand down, if any
+  compact-arm-check <file> <id> <arm> <1|2>  why an armed dispatch must not go now, if any; a
+                                              reason starting "retry: " may be waited out
+                                              (compact_arm_guard)
   operator-check <bounded.json> <id> <stamp>  "operator|..." | "harness|..." | "unseen|...":
                                               who wrote the user messages after <stamp>
   command <kind> <id> [arg] [--attempt N]     print one dispatchCommand payload (build_command)
   server-busy <shell.json> <bounded-dir>      the server-wide verdict as JSON (server_busy)
   server-busy-plan <shell.json>               the thread ids whose /bounded server-busy needs
   bounded-messages <bounded.json> <id>        {thread: {id, messages}, page} from /bounded alone
+  bounded-thread-meta <bounded.json> <id>     {thread: the thread's own record} from /bounded alone
   history-step <file> <id> <until> <bounded|page>
                                               "start", "until" or "more <percent-encoded cursor>"
                                               for /bounded or one /history page (history_step)
@@ -550,7 +553,8 @@ def v1_thread_detail(bounded, shell, thread_id, now):
     over it when the shell lists the thread, which keeps `thread` and `shell` agreeing;
     otherwise run state comes from projection.runs. messages gain turnId = runId (V1
     messages carried turnId), and latestTurn.assistantMessageId is the last assistant
-    message of the latest run. V2 has no activities list, so none is invented.
+    message of the latest run. V2 has no activities list, so none is invented. runInputs
+    is run_inputs(projection): who started each run.
     """
     if not isinstance(bounded, dict):
         raise ShapeError("the bounded answer is not a JSON object")
@@ -586,6 +590,15 @@ def v1_thread_detail(bounded, shell, thread_id, now):
     if not isinstance(runs, list):
         raise ShapeError("the bounded projection has no runs list")
     out["runs"] = runs
+    # Who started each run (run_inputs), for the armed compaction's re-check. A projection
+    # whose turn items cannot be read leaves it null with the reason beside it rather than
+    # failing the whole read: every other `thread` caller (rest-stop among them) does not need it,
+    # and the armed worker reads null as 'nobody known', the safe side.
+    try:
+        out["runInputs"] = run_inputs(projection)
+    except ShapeError as exc:
+        out["runInputs"] = None
+        out["runInputsError"] = str(exc)
     lt = out["latestTurn"]
     if lt is not None:
         mid = None
@@ -870,41 +883,239 @@ def _compact_runs(t):
     raise ShapeError("the thread answer has neither runs nor latestTurn")
 
 
-def compact_superseded(t, msgs, at, turn):
-    """The reason an armed compaction is superseded, or None."""
-    harness_sources = ("server", "mcp")
+# ---- the armed compaction's re-check (compact-cycle.sh ARMED BY REST-STOP and RE-FIRE) --------
+#
+# WHO STARTED A RUN. Every run carries the id of the user message that started it
+# (runs[].userMessageId), and that message says who wrote it: createdBy (user, agent, system),
+# creationSource (web, mobile, mcp, provider, server: T3's OrchestrationV2CreationSource) and,
+# for a wake, a `notification` object {source: {kind}, outcome, summary}. Read from T3's own
+# record of the 17 runs that stood armed compactions down before RE-FIRE: pull request
+# watch wakes and delegated task results are createdBy agent, creationSource server; background
+# command and subagent notices are createdBy agent, creationSource provider, with a notification
+# object; another thread's t3_thread_send and a scheduled task are createdBy agent, creationSource
+# mcp; a harness send (a resume baton) is createdBy user, creationSource server; what the Operator
+# typed is createdBy user, creationSource web. /bounded keeps the message of the latest run and of the
+# runs in its turn-item window only (threadHistoryPaging.ts messagesForBoundedProjection), so the
+# message of an earlier run is often missing; the run's first turn item then says it: a
+# `notification` item (T3 writes one for every wake) or a `user_message` item (createdBy and
+# creationSource ride on it). run_inputs joins both. A run whose input neither shows is unknown
+# and is treated like the owner's (the safe side): never compacted over.
+
+NON_OWNER_SOURCES = ("server", "mcp")
+INPUT_ITEM_TYPES = ("user_message", "notification")
+# The V1 latestTurn states a run can carry in _compact_runs, beside the V2 run statuses.
+_FINISHED_STATES = TERMINAL_RUN_STATUSES + ("error",)
+_NOTICE_LABELS = {"monitor": "pull request watch", "command": "background command",
+                  "background_command": "background command", "subagent": "subagent",
+                  "background_task": "background task", "delegated_task": "delegated task",
+                  "system": "system notice"}
+
+
+def _notification_kind(value):
+    if not isinstance(value, dict):
+        return None
+    source = value.get("source")
+    kind = source.get("kind") if isinstance(source, dict) else None
+    return kind if isinstance(kind, str) and kind else "unknown"
+
+
+def _input_of(record, origin_from):
+    """The fields run_inputs keeps from a message or a turn item."""
+    note = record.get("notification")
+    kind = _notification_kind(note)
+    if kind is None and record.get("type") == "notification":
+        kind = _notification_kind(record)
+    summary = note.get("summary") if isinstance(note, dict) else record.get("summary")
+    return {"from": origin_from, "messageId": record.get("messageId") or record.get("id"),
+            "createdBy": record.get("createdBy"), "creationSource": record.get("creationSource"),
+            "notification": kind, "scheduledTask": bool(record.get("scheduledTaskId")),
+            "summary": " ".join(str(summary).split())[:160] if summary else None}
+
+
+def run_inputs(projection):
+    """{run id: input} for every run whose starting input the projection shows. Pure.
+
+    input: {from: message|turn-item, messageId, createdBy, creationSource, notification (the
+    notification source kind, or None), scheduledTask, summary}. The run's own message (by
+    runs[].userMessageId) wins; otherwise the run's first user_message or notification turn
+    item (lowest ordinal). Raises ShapeError for a runs, messages or turn item list it cannot
+    read (a wrong answer must never read as 'nobody started it')."""
+    runs = projection.get("runs")
+    if not isinstance(runs, list):
+        raise ShapeError("the bounded projection has no runs list")
+    messages = projection.get("messages") or []
+    if not isinstance(messages, list):
+        raise ShapeError("the bounded projection messages is not a list")
+    by_id = {m.get("id"): m for m in messages if isinstance(m, dict) and isinstance(m.get("id"), str)}
+    first = {}
+    for item in _turn_items(projection):
+        rid = item.get("runId")
+        if not isinstance(rid, str) or item.get("type") not in INPUT_ITEM_TYPES:
+            continue
+        o = item.get("ordinal") if type(item.get("ordinal")) is int else 1 << 62
+        if rid not in first or o < first[rid][0]:
+            first[rid] = (o, item)
+    out = {}
+    for r in runs:
+        if not isinstance(r, dict) or not isinstance(r.get("id"), str):
+            continue
+        m = by_id.get(r.get("userMessageId"))
+        if isinstance(m, dict) and m.get("role") == "user":
+            out[r["id"]] = _input_of(m, "message")
+        elif r["id"] in first:
+            item = first[r["id"]][1]
+            # A user_message item names its message; that message, when the read has it, wins.
+            m = by_id.get(item.get("messageId"))
+            out[r["id"]] = _input_of(m if isinstance(m, dict) else item, "turn-item")
+    return out
+
+
+def owner_input(rec):
+    """True when a user message (or a run's input) counts as the owner's.
+
+    The rest-stop rule: creationSource server or mcp is never the owner,
+    and any other value, or none (protocol 1 has none), is the owner's: the safe side. Added
+    with RE-FIRE: a wake is not the owner either, so a notification object, or creationSource
+    provider written by the agent or the system, is not the owner's. Measured: every background
+    command and subagent notice (creationSource provider) read as 'the owner typed' before."""
+    src = rec.get("creationSource")
+    if src in NON_OWNER_SOURCES:
+        return False
+    # Before the no-source rule: a run's notification turn item carries no creationSource, and T3
+    # writes one only for a wake (protocol 1 has no notification objects at all).
+    if rec.get("notification") is not None and src not in ("web", "mobile"):
+        return False
+    if src is None:
+        return True
+    if src == "provider" and rec.get("createdBy") in ("agent", "system"):
+        return False
+    return True
+
+
+def input_label(inp):
+    """A short label for a non-owner input, for the resume notice."""
+    kind = inp.get("notification")
+    if kind:
+        label = _NOTICE_LABELS.get(kind, "notification")
+    elif inp.get("scheduledTask"):
+        label = "scheduled task"
+    elif inp.get("creationSource") == "mcp":
+        label = "message from another agent"
+    elif inp.get("creationSource") == "server" and inp.get("createdBy") == "user":
+        label = "harness message"
+    else:
+        label = "notification"
+    return label
+
+
+def _run_after(r, at):
+    """(after, key, raw, unreadable): whether the run started or was requested after AT."""
+    for key in ("startedAt", "requestedAt"):
+        ok, when = parse_ts(r.get(key))
+        if not ok:
+            return True, key, r.get(key), True
+        if when is not None and when > at:
+            return True, key, r.get(key), False
+    return False, None, None, False
+
+
+def arm_verdict(t, msgs, at, turn, inputs=None, seen=None):
+    """What an armed compaction does now: {verdict, why, runs}. Pure.
+
+    verdict is one of:
+      owner  stand down, as before RE-FIRE: the owner typed after AT (a user message that
+             owner_input reads as the owner's, created after AT; an unreadable createdAt
+             counts), or a run after AT was started by the owner, by an input the read does not
+             show and that has finished, or has an unreadable time
+      wait   every run after AT is a non-owner one (or an unknown one still active), and one
+             is still active: wait for the thread to go idle and look again
+      new    (only with SEEN, the dispatch recheck) a finished non-owner run after AT that the
+             worker's check did not see: look again, so its resume notice names it
+      go     nothing above; runs lists the finished non-owner runs after AT, oldest first, as
+             {id, at, label, summary}
+    AT is an aware datetime, TURN the armed run (skipped), INPUTS run_inputs() (None: none known,
+    as on protocol 1), SEEN the run ids the worker's last check accepted (None: not a recheck)."""
+    inputs = inputs or {}
     for m in msgs:
-        if m.get("role") != "user" or m.get("creationSource") in harness_sources:
+        if m.get("role") != "user" or not owner_input(m):
             continue
         mid = _compact_label(m.get("id"))
         ok, created = parse_ts(m.get("createdAt"))
         if not ok or created is None:
-            return f"user message {mid} has an unreadable createdAt, read as the owner's (the safe side)"
+            return {"verdict": "owner", "runs": [],
+                    "why": f"user message {mid} has an unreadable createdAt, read as the owner's (the safe side)"}
         if created > at:
-            return (f"the owner typed after the arming: message {mid} "
-                    f"(creationSource {m.get('creationSource')}, {m.get('createdAt')})")
+            return {"verdict": "owner", "runs": [],
+                    "why": (f"the owner typed after the arming: message {mid} "
+                            f"(creationSource {m.get('creationSource')}, {m.get('createdAt')})")}
+    waiting, fresh, later, looked = None, None, [], set()
     for r in _compact_runs(t):
         rid = r.get("id")
         if turn and rid == turn:
             continue
-        for key in ("startedAt", "requestedAt"):
-            ok, when = parse_ts(r.get(key))
-            if not ok:
-                return f"run {_compact_label(rid)} has an unreadable {key}, read as a new run (the safe side)"
-            if when is not None and when > at:
-                return (f"another run started after the arming: {_compact_label(rid)} "
-                        f"(status {r.get('status')}, {key} {r.get(key)})")
-    return None
+        # _compact_runs adds the shell's latest turn after the bounded runs; it is usually the
+        # same run again, already judged.
+        if rid in looked and isinstance(rid, str):
+            continue
+        looked.add(rid)
+        after, key, raw, unreadable = _run_after(r, at)
+        if unreadable:
+            return {"verdict": "owner", "runs": [],
+                    "why": f"run {_compact_label(rid)} has an unreadable {key}, read as a new run (the safe side)"}
+        if not after:
+            continue
+        status = r.get("status")
+        active = status not in _FINISHED_STATES
+        what = f"{_compact_label(rid)} (status {status}, {key} {raw})"
+        inp = inputs.get(rid)
+        if inp is None:
+            if active:
+                waiting = waiting or f"another run started after the arming and is still active: {what}"
+                continue
+            return {"verdict": "owner", "runs": [],
+                    "why": f"another run started after the arming: {what}; who started it is not in the thread read, "
+                           "read as the owner (the safe side)"}
+        if owner_input(inp):
+            return {"verdict": "owner", "runs": [],
+                    "why": (f"another run started after the arming: {what}, by the owner "
+                            f"(creationSource {inp.get('creationSource')}, createdBy {inp.get('createdBy')})")}
+        label = input_label(inp)
+        if active:
+            waiting = waiting or f"a {label} turn started after the arming and is still active: {what}"
+            continue
+        if seen is not None and rid not in seen:
+            fresh = fresh or f"a {label} turn ran after the last check: {what}"
+        later.append({"id": rid, "at": raw, "label": label, "summary": inp.get("summary")})
+    if waiting:
+        return {"verdict": "wait", "why": waiting, "runs": later}
+    if fresh:
+        return {"verdict": "new", "why": fresh, "runs": later}
+    return {"verdict": "go", "why": "", "runs": later}
 
 
-def compact_arm_guard(answer, thread_id, arm, protocol):
-    """Recheck the arm on the last read before the dispatch, after trailer preparation."""
+# The prefix of a dispatch recheck answer the armed worker may retry (compact-cycle.sh RE-FIRE):
+# nothing the owner did, only a run that is not the owner's, still active or not yet named in the
+# resume notice. Any other answer stands the cycle down.
+RETRY_PREFIX = "retry: "
+ARM_HISTORY_PREFIX = "history: "
+
+
+def compact_arm_guard(answer, thread_id, arm, protocol, history=None, history_cursor=None):
+    """Recheck the arm on the last read before the dispatch, after trailer preparation.
+
+    None to dispatch; otherwise the reason not to, and t3-api.sh exits 9 with it. A reason
+    that starts with RETRY_PREFIX is one the worker waits out (a non-owner run active, or one
+    its resume notice does not name yet: arm record key refire_seen_runs); any other one is a
+    stand-down (the owner, a run the read cannot place, a question card). ARM_HISTORY_PREFIX
+    asks the caller to page back to the validation time before taking a final bounded read."""
     if protocol == "2":
         thread = _projection(answer, thread_id)
+        inputs = run_inputs(thread)
     else:
         thread = answer.get("thread")
         if not isinstance(thread, dict) or thread.get("id") != thread_id:
             raise ShapeError("the thread answer does not identify the armed thread")
+        inputs = thread.get("runInputs") if isinstance(thread.get("runInputs"), dict) else {}
     messages = thread.get("messages")
     if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
         raise ShapeError("the thread answer has no list of message objects")
@@ -913,18 +1124,41 @@ def compact_arm_guard(answer, thread_id, arm, protocol):
     ok, at = parse_ts(arm.get("validation_started_at", arm.get("armed_at")))
     if not ok or at is None:
         raise ShapeError("arm validation time does not parse")
-    why = compact_superseded(thread, messages, at, arm.get("armed_turn"))
-    if why:
-        return why
+    if history is not None:
+        older = history.get("messages")
+        if history.get("threadId") != thread_id or not isinstance(older, list):
+            raise ShapeError("the arm history answer has no messages for the armed thread")
+        messages = messages + older
+    seen = arm.get("refire_seen_runs")
+    seen = [s for s in seen if isinstance(s, str)] if isinstance(seen, list) else []
+    v = arm_verdict(thread, messages, at, arm.get("armed_turn"), inputs, seen)
+    if v["verdict"] == "owner":
+        return v["why"]
+    if v["verdict"] in ("wait", "new"):
+        return RETRY_PREFIX + v["why"]
     if protocol == "2":
         if any(r.get("status") in ACTIVITY_RUN_STATUSES for r in _compact_runs(thread)):
-            return "the thread has an active run"
+            return RETRY_PREFIX + "the thread has an active run"
+        # T3 can page a steered user message out of both arrays while retaining later tool
+        # items from the same run. A visible local input at or before the arming anchors the
+        # window; otherwise a paged projection needs to be read back to the arming.
+        if answer.get("hasMoreHistory") is True and not any(
+            i.get("threadId") == thread_id and i.get("type") == "user_message"
+            and (stamp := _item_time(i)) is not None and stamp <= at
+            for i in _turn_items(thread)
+        ):
+            if history is None:
+                return ARM_HISTORY_PREFIX + at.isoformat()
+            if history_cursor != answer.get("historyCursor"):
+                return RETRY_PREFIX + "the thread's history window moved during the dispatch check"
+            if history.get("stopped") not in ("start", "until"):
+                return "the thread history could not be read back to the arming"
     else:
-        session = thread.get("session") or {}
-        if session.get("activeTurnId") not in (None, "", "null"):
-            return "the thread has an active run"
         if thread.get("hasPendingUserInput"):
             return "the thread has a pending question card"
+        session = thread.get("session") or {}
+        if session.get("activeTurnId") not in (None, "", "null"):
+            return RETRY_PREFIX + "the thread has an active run"
     return None
 
 
@@ -1153,6 +1387,24 @@ def bounded_messages(bounded, thread_id):
     }
 
 
+def bounded_thread_meta(bounded, thread_id):
+    """The thread's own record from /bounded alone: {thread: <projection.thread>}. Pure.
+
+    WHY: a caller that reads only thread.issues, title and group finds all three in /bounded's
+    projection.thread (checked live, 36 threads compared with the shell entry, 0 differences;
+    group is absent on a thread with none, as in the shell). The shell is the whole thread list
+    (36 MB and 10 s on a busy host), so `thread` (shell laid over /bounded) cost 10 to
+    14 s for a read this one does in 0.2 s. The record is passed through untouched; it has no
+    run state, which `thread` is for."""
+    projection = _projection(bounded, thread_id)
+    return {
+        "thread": projection["thread"],
+        "snapshotSequence": bounded.get("snapshotSequence"),
+        "orchestrationProtocolVersion": 2,
+        "t3ApiCompat": "thread-meta-from-v2-bounded",
+    }
+
+
 
 
 def _item_time(item):
@@ -1333,7 +1585,7 @@ def main(argv):
              "target-check": (2,), "stop-target": (2,), "compact-status": (3,), "operator-check": (3,),
              "command": (2, 3, 4, 5), "server-busy": (2,), "server-busy-plan": (1,),
              "queued-cancel-plan": (3,), "history-step": (4,), "history-messages": (4,), "bounded-messages": (2,),
-             "compact-arm-check": (4,)}
+             "bounded-thread-meta": (2,), "compact-arm-check": (4, 6)}
     if op not in arity or len(args) not in arity[op]:
         _err("t3_api_v2: usage: %s" % (op if op in arity else f"unknown operation {op!r}"))
         return EXIT_USAGE
@@ -1382,8 +1634,10 @@ def main(argv):
             if detail and state != "pending":
                 _err(f"t3-api: compact {state}: {detail}")
         elif op == "compact-arm-check":
+            history = _load(args[4], "paged arm history") if len(args) == 6 else None
+            cursor = _load(args[5], "initial thread read").get("historyCursor") if history is not None else None
             why = compact_arm_guard(_load(args[0], "final thread read"), args[1],
-                                    _load(args[2], "arm record"), args[3])
+                                    _load(args[2], "arm record"), args[3], history, cursor)
             if why:
                 print(why)
         elif op == "operator-check":
@@ -1400,6 +1654,8 @@ def main(argv):
                 print("{}|{}|{}".format("cancel" if cancel else "leave", _field(rid), _field(status)))
         elif op == "bounded-messages":
             print(json.dumps(bounded_messages(_load(args[0], "GET thread bounded"), args[1])))
+        elif op == "bounded-thread-meta":
+            print(json.dumps(bounded_thread_meta(_load(args[0], "GET thread bounded"), args[1])))
         elif op == "history-step":
             # "start", "until", or "more <cursor>" with the cursor percent-encoded here, so the
             # shell puts only [A-Za-z0-9%._~-] into the query string (never a raw cursor).
