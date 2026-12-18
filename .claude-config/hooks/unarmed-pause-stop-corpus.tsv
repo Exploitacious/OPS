@@ -1,0 +1,141 @@
+# unarmed-pause-stop-corpus.tsv: labeled one-sentence examples for unarmed-pause-stop-selftest.sh.
+# Columns (tab separated): label, source, text.
+#   label   announce  the agent says, in its own voice, that it is pausing for or doing a compaction
+#                     now or next: the hook must find it (a block when nothing was armed).
+#           discuss   mentions pause or compaction without announcing one (a report, a quotation,
+#                     another agent's words, a question about when): the hook must stay silent.
+#           wait      a pause that waits on a person, a refusal to compact, a condition or a plan
+#                     for later: silent.
+#           past      the compaction or pause already happened: silent.
+#           missed    an announcement the rules deliberately do not catch (a plan whose time is not
+#                     now, or a sentence with no first-person voice). Kept so the limit is on record:
+#                     the selftest asserts the hook stays silent on these today.
+#   source  synthetic  written for the test. Every row in this file is synthetic: the template ships
+#                     no excerpt of anybody's real replies. Add your own as `real` only after
+#                     stripping names, hosts, ticket numbers and ids down to generic words, and
+#                     never a full reply.
+# The selftest also checks that every rule family in ANNOUNCE in unarmed-pause-stop.py is the
+# first hit of at least one announce row when it is the only rule loaded, so a new family needs
+# a row here, and a rule that stops matching is caught by name.
+announce	synthetic	I'm compacting this thread now.
+announce	synthetic	This session is compacting its context now.
+announce	synthetic	We are compacting the conversation while the build finishes.
+announce	synthetic	I am compacting my context now, so the next run starts clean.
+announce	synthetic	This thread compacts itself after this reply.
+announce	synthetic	The session compacts now and picks up from its saved notes.
+announce	synthetic	I'm saving state and compacting this long thread now.
+announce	synthetic	We're writing the notes down and compacting the chat.
+announce	synthetic	This thread is about to compact its context.
+announce	synthetic	I'm about to pause to clear my working memory.
+announce	synthetic	The thread will compact once this turn ends.
+announce	synthetic	This session compacts as soon as this reply ends.
+announce	synthetic	The compactor will compact this thread once I'm idle.
+announce	synthetic	The compactor is set to compact this thread when I end the turn.
+announce	synthetic	I've saved the state and started the compactor.
+announce	synthetic	We have written the baton and started a compactor for this thread.
+announce	synthetic	I am pausing here so the compaction I armed can run.
+announce	synthetic	I'm pausing so compaction can start.
+announce	synthetic	Notes are saved. I compact.
+announce	synthetic	I've started a compaction.
+announce	synthetic	I saved everything and started the compact.
+announce	synthetic	We've started a context compaction at a natural break.
+announce	synthetic	Compacting now.
+announce	synthetic	Compacting this thread first, then the resume picks up.
+announce	synthetic	And compacting the context before the next step.
+announce	synthetic	I'm pausing briefly to compact this thread.
+announce	synthetic	Pausing here to clear space in the conversation.
+announce	synthetic	I'm pausing briefly to save my working notes; the work resumes by itself.
+announce	synthetic	This thread pauses here to compact.
+announce	synthetic	I pause here for a moment to compact this thread.
+announce	synthetic	I'm pausing briefly so the session can compact.
+announce	synthetic	I'm pausing here for a compact before the evening run.
+announce	synthetic	Short pause for the context reset.
+announce	synthetic	Quick pause for a memory reset.
+announce	synthetic	Taking a short rest stop.
+announce	synthetic	I am taking a short context rest stop now.
+announce	synthetic	I take a context rest stop now.
+announce	synthetic	I'm taking a compaction break now.
+announce	synthetic	I'm taking a short pause to compact this conversation.
+announce	synthetic	We are taking a brief break to clear the working context.
+announce	synthetic	Compaction is armed.
+announce	synthetic	The rest stop is still armed.
+announce	synthetic	The context compaction is requested.
+announce	synthetic	The compactor is now underway.
+announce	synthetic	The compaction runs next.
+announce	synthetic	The compaction can go ahead.
+announce	synthetic	The compactor is now running.
+announce	synthetic	This thread will now clear its context and resume from saved state.
+announce	synthetic	This session will now compact its working memory.
+announce	synthetic	This thread finishes compacting and then resumes.
+announce	synthetic	Context is being compacted now.
+announce	synthetic	This conversation is being compacted.
+announce	synthetic	Ending the turn so the compaction can start.
+announce	synthetic	Ending the turn so compaction runs.
+announce	synthetic	The baton is saved just before a context compaction.
+announce	synthetic	I resume right after a short compaction.
+announce	synthetic	Back in a minute, after a brief compaction break.
+announce	synthetic	Both fixes are merged. I'm pausing briefly to save my working notes.
+announce	synthetic	**I'm compacting this thread now.**
+announce	synthetic	3. I compact.
+announce	synthetic	- Compacting now, then the resume.
+announce	synthetic	Everything is committed, and I'm compacting this thread's context now.
+discuss	synthetic	Compactions fail for two reasons: the agent announces a pause and never arms it, and a new run starts right after the arm.
+discuss	synthetic	The other box compacts when the context fills up, and the owner types the command by hand about once an hour.
+discuss	synthetic	The hook blocks a reply that says "I'm pausing for a compaction" when nothing was armed.
+discuss	synthetic	The old line read "I'm compacting this thread now" and agents kept copying it.
+discuss	synthetic	The hook matches `I'm compacting this thread now` in a final reply.
+discuss	synthetic	> I'm compacting this thread now.
+discuss	synthetic	An agent says it's pausing briefly to compact, then nothing happens.
+discuss	synthetic	The agent said it was compacting this thread now, but no arm record exists.
+discuss	synthetic	Pausing the rollout for a day is cheaper than a rollback.
+discuss	synthetic	Compacting earlier saves tokens but costs context the summary drops.
+discuss	synthetic	A pause for compaction needs the arm first.
+discuss	synthetic	The compaction fix is merged and the suite passes.
+discuss	synthetic	Auto-compaction is on for every team box.
+discuss	synthetic	The rest stop card lists the open asks and the last commit.
+discuss	synthetic	The compactor script logs one line per cycle.
+discuss	synthetic	The thread compacts itself only where the box allows it.
+discuss	synthetic	Why the thread compacts is covered in the README.
+discuss	synthetic	How the compactor works is documented in the script header.
+discuss	synthetic	Whether I'm compacting this thread now depends on the card.
+discuss	synthetic	I would be compacting this thread by now if the lock were free.
+discuss	synthetic	You can ask the agent to compact this thread now.
+wait	synthetic	I'm pausing here until you answer the vendor question.
+wait	synthetic	I'm pausing here for your answer on the cutover date.
+wait	synthetic	I'm pausing here. When you answer the five decisions, I'll run the cutover.
+wait	synthetic	Pausing on the deploy until the review comes back.
+wait	synthetic	I'm pausing the import for a decision from you.
+wait	synthetic	I'm pausing here to tidy the open questions for your answer.
+wait	synthetic	Pausing to clear the queue for your approval.
+wait	synthetic	Taking a short pause for your decision.
+wait	synthetic	Should I compact now or wait for the review?
+wait	synthetic	If you'd rather I compact it now, tell me; otherwise it compacts itself when it fills up.
+wait	synthetic	Once the review is in, I'm compacting this thread.
+wait	synthetic	Until the card is answered, I'm not compacting.
+wait	synthetic	I'm not compacting this thread now, because two questions are open.
+wait	synthetic	I'm holding off on compacting until the paste is resolved.
+wait	synthetic	Unless you object, I'm compacting this thread after lunch.
+wait	synthetic	Before I'm compacting the thread, I check the card.
+wait	synthetic	When the build is green I'm compacting this thread.
+wait	synthetic	I'll compact after you answer the two questions.
+wait	synthetic	Then I'm compacting this thread.
+wait	synthetic	I won't compact until the baton is written.
+wait	synthetic	I plan to take a rest stop after the merge.
+wait	synthetic	I'm going to compact this thread after the review.
+wait	synthetic	I need to compact this thread before the next batch.
+wait	synthetic	I'm waiting for the soak check, then I'll write the resume note and compact.
+wait	synthetic	Context is fine, so I'm skipping the optional compaction.
+past	synthetic	The thread paused for a compaction earlier and has been running since.
+past	synthetic	This thread compacted earlier and carried on.
+past	synthetic	I compacted this thread an hour ago.
+past	synthetic	I'm back from compacting, and nothing was lost.
+past	synthetic	Back from the pause; nothing changed.
+past	synthetic	The compaction went through and the card is intact.
+past	synthetic	Resumed after the context compaction and checked the state.
+past	synthetic	Nothing has changed since the rest stop.
+past	synthetic	After the rest stop I pulled the next task forward.
+past	synthetic	The compaction finished and the thread picked back up.
+past	synthetic	The first rest stop worked end to end.
+missed	synthetic	When the compaction finishes, I'll rework the runbook.
+missed	synthetic	I'll start that after the rest stop, which is still armed.
+missed	synthetic	Then I write the resume note and compact.

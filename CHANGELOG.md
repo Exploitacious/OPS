@@ -4,6 +4,25 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2026-12-18: a thread that announces a compaction pause must have armed one
+
+- **`hooks/unarmed-pause-stop.sh` (Stop).** An agent can end a turn with "I'm pausing briefly to
+  save my working notes; the work resumes by itself" or "compacting now" without having run
+  `rest-stop prep` and `rest-stop arm`. The pause is then only text: nothing compacts, and the
+  thread sits idle while the Operator waits. On a main T3 thread's Stop, when the final reply
+  announces a pause or compaction in the agent's own voice and the turn armed nothing (no
+  successful `rest-stop arm` in the transcript, no live arm record, no live compactor lock), the
+  hook blocks the stop once and tells the agent to arm and end the turn, or to take the claim
+  out of the reply. Discussion of compaction, a wait for a person, the past, a plan, quoted text,
+  subagents, lanes and delegated threads never match. It fails open (one stderr line and one log
+  line under `~/.local/state/ops/`, no block) and never blocks twice in a turn, so it cannot
+  loop. The Stage-1 registration is already in place behind a `test -x` guard, so this file
+  turns it on at the next sync. `UNARMED_PAUSE_STOP=0` turns it off. Why it ships with a
+  caveat: the announcement rules were fitted to one harness's agent wording; a miss only leaves
+  the hook silent, so a team with other phrasings adds a rule family and a corpus row. Tests:
+  `hooks/unarmed-pause-stop-selftest.sh` with the synthetic `hooks/unarmed-pause-stop-corpus.tsv`
+  (every rule family must be reached by a corpus row). `bin/README.md` has the full contract.
+
 ## 2026-12-18: card takes a long question-card answer id, and repo-working docs reach the template
 
 - **`card` accepts the id of an answer to a question card.** T3 Code names that answer with a
