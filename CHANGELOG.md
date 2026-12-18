@@ -4,6 +4,40 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2026-12-18: an armed rest stop compacts after a wake and reports every stand-down
+
+- **Re-fire after wakes.** An armed compaction stood down whenever any run started after the
+  arming. In the harness OPS is ported from, 20 of 22 such stand-downs over eleven days were a
+  wake (a pull request watch, a background command or subagent notice, a delegated task's
+  result, another thread's message, a scheduled task) 14 to 90 s after the arming: the baton went
+  back to the draft and the owner saw an agent announce a pause and nothing happen. Who started a
+  run now comes from T3 itself (`t3-api.sh thread` carries `runInputs`). The owner's input, or a
+  finished run nobody can place, still stands the cycle down; a wake still running, or a busy
+  thread, is waited out and looked at again (at most 3 more looks within 30 minutes); once only
+  finished wakes ran, the cycle compacts and the resume opens with one line naming each wake. A
+  look that finds the arming replaced sends nothing, so one arming never compacts twice.
+- **Every stand-down is reported.** T3 cannot show a line in a thread without starting a turn,
+  so an armed cycle that ends without compacting leaves `standdown-<key>.json`. The new
+  UserPromptSubmit hook `hooks/rest-stop-notice.sh` (with `bin/lib/standdown_notice.py`) adds it
+  to the thread's next turn once, and `rest-stop prep` prints it too. When `/compact` may already
+  have gone out, the notice says to check the thread and not re-arm, since a re-arm would compact
+  twice. The Stage-1 settings already register the hook behind `test -x`, so it switches on with
+  this update; it is silent and exits 0 on any error (`DEPLOYMENT.md`, "T3 Code hosts").
+- **No stale /compact.** Before an armed `/compact` goes out, the recheck pages the thread's
+  history back to the arming when the bounded read no longer reaches it, so an owner message
+  paged out of that window still stands the cycle down.
+- **The worker gets its own systemd scope.** T3 stops the transient scope of an idle Claude
+  process (an account switch does this), and that killed armed compactors still in their grace
+  window. The worker now starts under `systemd-run --user --scope` when a user systemd is
+  available, else plain `setsid` as before; `CC_CYCLE_OWN_SCOPE=0` turns it off.
+- **`t3-api.sh thread-meta <id>`.** The thread's own record (issues, title, group) from the
+  bounded read alone, about 3 s against 10 to 14 s for `thread` on a busy box.
+- Tests: `tests/compact-cycle-t3-test.sh` (section 9d with the history page-back, 9k, 9l),
+  `tests/rest-stop-test.py` (stand-down notices, the hook, the systemd scope),
+  `tests/t3-api-test.sh` and `tests/t3-api-v2-safety-test.py` (the retry answers, run inputs,
+  `thread-meta`). Docs: `.claude-config/bin/README.md` (`t3-api.sh` and `compact-cycle.sh`,
+  `rest-stop`), `DEPLOYMENT.md`.
+
 ## 2026-12-18: a thread that announces a compaction pause must have armed one
 
 - **`hooks/unarmed-pause-stop.sh` (Stop).** An agent can end a turn with "I'm pausing briefly to

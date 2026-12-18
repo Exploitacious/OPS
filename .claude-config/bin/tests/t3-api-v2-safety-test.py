@@ -256,8 +256,10 @@ class CompactEvidenceTests(unittest.TestCase):
 
 class CompactArmGuardTests(unittest.TestCase):
     """compact-arm-check: the armed compactor's last look before /compact (compact-cycle.sh
-    ARMED BY REST-STOP). The owner's message or another run after the arming, or a run still
-    active, stands it down; an answer it cannot check raises, so nothing is sent."""
+    ARMED BY REST-STOP and RE-FIRE). The owner's message, or a run after the arming that the owner
+    or an unknown input started, stands it down; a run the owner did not start that is still
+    active, or not yet named by the worker's last look, is a "retry: " answer the worker waits out;
+    an answer it cannot check raises, so nothing is sent."""
     ARM = {"thread": "t", "armed_at": "2026-12-02T15:00:00Z", "armed_turn": "armed-run"}
 
     def v2(self, messages=(), runs=()):
@@ -292,9 +294,16 @@ class CompactArmGuardTests(unittest.TestCase):
     def test_a_run_after_the_arming_stands_it_down_but_the_arming_turn_does_not(self):
         armed = {"id": "armed-run", "status": "completed", "startedAt": "2026-12-02T15:00:02Z"}
         self.assertIsNone(api.compact_arm_guard(self.v2(runs=[armed]), "t", self.ARM, "2"))
+        # Who started late-run is not in the read: still active, it is waited out; finished, it
+        # reads as the owner's (the safe side) and stands the cycle down.
         late = {"id": "late-run", "status": "queued", "requestedAt": "2026-12-02T15:00:01Z"}
-        self.assertIn("another run started after the arming: late-run",
-                      api.compact_arm_guard(self.v2(runs=[armed, late]), "t", self.ARM, "2"))
+        why = api.compact_arm_guard(self.v2(runs=[armed, late]), "t", self.ARM, "2")
+        self.assertTrue(why.startswith("retry: another run started after the arming and is still active: late-run"), why)
+        done = dict(late, status="completed")
+        why = api.compact_arm_guard(self.v2(runs=[armed, done]), "t", self.ARM, "2")
+        self.assertIn("another run started after the arming: late-run", why)
+        self.assertIn("read as the owner (the safe side)", why)
+        self.assertFalse(why.startswith("retry: "), why)
 
     def test_validation_started_at_wins_over_armed_at(self):
         arm = dict(self.ARM, validation_started_at="2026-12-02T15:00:10Z")
@@ -303,12 +312,86 @@ class CompactArmGuardTests(unittest.TestCase):
 
     def test_an_active_run_or_a_question_card_stands_it_down(self):
         running = {"id": "armed-run", "status": "running", "startedAt": "2026-12-02T14:59:00Z"}
-        self.assertEqual(api.compact_arm_guard(self.v2(runs=[running]), "t", self.ARM, "2"), "the thread has an active run")
+        self.assertEqual(api.compact_arm_guard(self.v2(runs=[running]), "t", self.ARM, "2"),
+                         "retry: the thread has an active run")
         self.assertEqual(api.compact_arm_guard(self.v1(session={"activeTurnId": "turn-x"}), "t", self.ARM, "1"),
-                         "the thread has an active run")
+                         "retry: the thread has an active run")
         self.assertEqual(api.compact_arm_guard(self.v1(hasPendingUserInput=True), "t", self.ARM, "1"),
                          "the thread has a pending question card")
         self.assertIsNone(api.compact_arm_guard(self.v1(session={"activeTurnId": None}), "t", self.ARM, "1"))
+
+    # RE-FIRE. Shapes read from T3's own record of the runs that stood an armed cycle down.
+    PR = {"id": "pr-msg", "role": "user", "createdBy": "agent", "creationSource": "server",
+          "createdAt": "2026-12-02T15:00:20Z", "runId": "pr-run",
+          "notification": {"source": {"kind": "monitor"}, "outcome": "completed", "summary": "#1911: merged, stopped watching"}}
+    BG = {"id": "bg-msg", "role": "user", "createdBy": "agent", "creationSource": "provider",
+          "createdAt": "2026-12-02T15:00:30Z", "runId": "bg-run",
+          "notification": {"source": {"kind": "background_command"}, "outcome": "completed", "summary": "Command finished"}}
+
+    def run_of(self, rid, mid, status="completed", at="2026-12-02T15:00:21Z"):
+        return {"id": rid, "userMessageId": mid, "status": status, "requestedAt": at, "startedAt": at}
+
+    def test_a_notification_run_after_the_arming_is_not_the_owner(self):
+        for msg, rid in ((self.PR, "pr-run"), (self.BG, "bg-run")):
+            with self.subTest(source=msg["creationSource"]):
+                answer = self.v2([msg], [self.run_of(rid, msg["id"])])
+                # Not named by the worker's last look: look again so the notice names it.
+                why = api.compact_arm_guard(answer, "t", self.ARM, "2")
+                self.assertTrue(why.startswith("retry: a ") and "ran after the last check: " + rid in why, why)
+                # Named: dispatch.
+                self.assertIsNone(api.compact_arm_guard(answer, "t", dict(self.ARM, refire_seen_runs=[rid]), "2"))
+                # Still active: wait.
+                active = self.v2([msg], [self.run_of(rid, msg["id"], "running")])
+                why = api.compact_arm_guard(active, "t", dict(self.ARM, refire_seen_runs=[rid]), "2")
+                self.assertTrue(why.startswith("retry: ") and "is still active" in why, why)
+
+    def test_a_run_the_owner_started_stands_it_down(self):
+        # Typed before the arming began (no message-after-arming hit) but run after it.
+        typed = {"id": "typed", "role": "user", "createdBy": "user", "creationSource": "web",
+                 "createdAt": "2026-12-02T14:59:59Z", "runId": "owner-run"}
+        why = api.compact_arm_guard(self.v2([typed], [self.run_of("owner-run", "typed", "running")]), "t", self.ARM, "2")
+        self.assertIn("another run started after the arming: owner-run", why)
+        self.assertIn("by the owner (creationSource web", why)
+        self.assertFalse(why.startswith("retry: "), why)
+
+    def test_run_inputs_fall_back_to_the_runs_first_input_turn_item(self):
+        # /bounded keeps only the latest run's message; an earlier run's input is its turn item.
+        items = [{"id": "i2", "runId": "bg-run", "ordinal": 2, "type": "notification",
+                  "source": {"kind": "subagent"}, "outcome": "completed", "summary": "second"},
+                 {"id": "i1", "runId": "bg-run", "ordinal": 1, "type": "notification",
+                  "source": {"kind": "background_task", "work": "subagent"}, "outcome": "completed", "summary": "first"},
+                 {"id": "i3", "runId": "web-run", "ordinal": 3, "type": "user_message", "messageId": "gone",
+                  "createdBy": "user", "creationSource": "web"}]
+        proj = {"thread": {"id": "t"}, "messages": [], "turnItems": items,
+                "runs": [self.run_of("bg-run", "missing"), self.run_of("web-run", "gone")]}
+        inp = api.run_inputs(proj)
+        self.assertEqual(inp["bg-run"]["notification"], "background_task")
+        self.assertEqual(inp["bg-run"]["summary"], "first")
+        self.assertFalse(api.owner_input(inp["bg-run"]))
+        self.assertTrue(api.owner_input(inp["web-run"]))
+        self.assertIn("by the owner", api.compact_arm_guard({"projection": proj}, "t", self.ARM, "2"))
+        proj["runs"] = [self.run_of("bg-run", "missing")]
+        self.assertIsNone(api.compact_arm_guard({"projection": proj}, "t", dict(self.ARM, refire_seen_runs=["bg-run"]), "2"))
+
+    def test_owner_input_keeps_the_rest_stop_rule_and_adds_wakes(self):
+        cases = ((None, None, None, True), ("web", "user", None, True), ("mobile", "user", None, True),
+                 ("server", "user", None, False), ("mcp", "agent", None, False), ("provider", "agent", "command", False),
+                 ("provider", "user", None, True), ("web", "agent", "monitor", True), ("unknown-source", "agent", "monitor", False),
+                 ("unknown-source", "user", None, True))
+        for src, by, kind, owner in cases:
+            rec = {"creationSource": src, "createdBy": by, "notification": {"source": {"kind": kind}} if kind else None}
+            with self.subTest(rec=rec):
+                self.assertEqual(api.owner_input(rec), owner)
+
+    def test_v1_thread_detail_carries_run_inputs(self):
+        bounded = {"projection": {"thread": {"id": "t"}, "messages": [self.PR], "runs": [self.run_of("pr-run", "pr-msg")],
+                                  "turnItems": [], "visibleTurnItems": []}}
+        out = api.v1_thread_detail(bounded, {"threads": [], "projects": []}, "t", datetime.datetime(2026, 12, 2, 15, 5, tzinfo=datetime.timezone.utc))
+        self.assertEqual(out["thread"]["runInputs"]["pr-run"]["notification"], "monitor")
+        bounded["projection"]["turnItems"] = "not a list"
+        out = api.v1_thread_detail(bounded, {"threads": [], "projects": []}, "t", datetime.datetime(2026, 12, 2, 15, 5, tzinfo=datetime.timezone.utc))
+        self.assertIsNone(out["thread"]["runInputs"])
+        self.assertIn("turnItems", out["thread"]["runInputsError"])
 
     def test_an_answer_or_record_it_cannot_check_raises(self):
         cases = (
@@ -590,11 +673,14 @@ class HistoryCLITests(unittest.TestCase):
     TOKEN = "fixture-history-bearer-0123456789abcdef"
     C0 = "v1+seq/9=a&b c%2F?x"
 
-    def run_history(self, *args, proto=2, bounded_more=True, command=("history", HT)):
+    META_THREAD = {"id": HT, "title": "Meta thread", "group": {"id": "g-1", "name": "A group"},
+                   "issues": [{"tracker": "example", "key": "EX-1", "url": "https://tracker.example/issue/EX-1"}]}
+
+    def run_history(self, *args, proto=2, bounded_more=True, command=("history", HT), v1_thread=None):
         pages = {self.C0: PAGE_NEW, "second#cursor+": PAGE_OLD}
         bounded_msgs = [{"id": "b1", "role": "user", "text": "latest", "createdAt": "2026-12-01T11:00:00Z",
                          "createdBy": "user", "creationSource": "web", "runId": "run-b1"}]
-        bounded = {"projection": {"thread": {"id": HT}, "messages": bounded_msgs}, "hasMoreHistory": bounded_more,
+        bounded = {"projection": {"thread": dict(self.META_THREAD), "messages": bounded_msgs}, "hasMoreHistory": bounded_more,
                    "historyCursor": self.C0 if bounded_more else None, "snapshotSequence": 7}
         seen = []
         qid = "/api/orchestration/threads/" + urllib.parse.quote(HT, safe="")
@@ -611,6 +697,9 @@ class HistoryCLITests(unittest.TestCase):
                     status, body = 200, bounded
                 elif path == qid + "/history" and q.get("cursor", [""])[0] in pages:
                     status, body = 200, pages[q["cursor"][0]]
+                elif v1_thread is not None and path == "/api/orchestration/threads/" + HT:
+                    # the V1 route: the raw id, turnLimit in the query
+                    status, body = 200, dict(v1_thread, seenQuery=query)
                 else:
                     status, body = 404, {"error": "not found"}
                 encoded = json.dumps(body).encode()
@@ -707,6 +796,42 @@ class HistoryCLITests(unittest.TestCase):
         self.assertEqual(len([p for p in paths if p.endswith("/bounded")]), 1)
         self.assert_no_token(result, argv)
         self.assertEqual(self.run_history(command=("thread-messages", "no-such-thread"))[0].returncode, 5)
+
+    def test_thread_meta_reads_bounded_alone_and_keeps_issues_title_group(self):
+        # A caller reads thread.issues, title and group through this; the shell (every thread on
+        # the box, 10 s on a busy host) must not be read for them.
+        result, seen, argv = self.run_history(command=("thread-meta", HT))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(out["thread"], self.META_THREAD)
+        self.assertEqual(out["t3ApiCompat"], "thread-meta-from-v2-bounded")
+        self.assertEqual(out["snapshotSequence"], 7)
+        paths = [r["path"].split("?")[0] for r in seen]
+        self.assertFalse([p for p in paths if p.endswith("/shell")], "thread-meta must not read the shell")
+        self.assertEqual(len([p for p in paths if p.endswith("/bounded")]), 1)
+        self.assertFalse([p for p in paths if "/history" in p])
+        self.assert_no_token(result, argv)
+
+    def test_thread_meta_unknown_thread_is_5_and_bad_arguments_are_usage(self):
+        self.assertEqual(self.run_history(command=("thread-meta", "no-such-thread"))[0].returncode, 5)
+        self.assertEqual(self.run_history(command=("thread-meta",))[0].returncode, 2)
+        self.assertEqual(self.run_history(command=("thread-meta", HT, "extra"))[0].returncode, 2)
+        self.assertEqual(self.run_history(command=("thread-meta", ""))[0].returncode, 2)
+
+    def test_thread_meta_a_bounded_for_another_thread_is_refused(self):
+        # /bounded answering with a different thread's record must not be taken as this one's
+        # (the issue links and group would be the wrong thread's).
+        with mock.patch.object(type(self), "META_THREAD", dict(self.META_THREAD, id="someone-else")):
+            result, _, _ = self.run_history(command=("thread-meta", HT))
+        self.assertEqual(result.returncode, 6, result.stderr)
+
+    def test_thread_meta_on_v1_is_the_old_thread_read(self):
+        v1 = {"thread": {"id": HT, "title": "v1 title", "issues": []}}
+        result, seen, _ = self.run_history(command=("thread-meta", HT), proto=1, v1_thread=v1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual((out["thread"]["title"], out["seenQuery"]), ("v1 title", "turnLimit=1"))
+        self.assertFalse([r for r in seen if r["path"].endswith("/bounded") or r["path"].endswith("/shell")])
 
     def test_v1_refuses_and_bad_arguments_are_usage(self):
         result, seen, _ = self.run_history(proto=1)

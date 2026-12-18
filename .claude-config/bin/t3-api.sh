@@ -157,6 +157,13 @@
 #                             thread list, 29 MB and 8 to 9 s on a busy host on 2026-12-02, which
 #                             made `thread` take 8 s). V1: exactly `thread <id>`. Exit 5 for an
 #                             unknown thread. The thread card reads the owner's messages with it.
+#   thread-meta <id>          The thread's own record, without messages or run state, for a
+#                             caller that needs only its issues, title or group. V2:
+#                             /bounded alone, as {thread: projection.thread untouched,
+#                             snapshotSequence}; the shell is not read (36 MB and 10 s on a
+#                             busy host, against 0.2 s for /bounded, and both carry the same
+#                             issues, title and group: 36 threads compared, 0 differences).
+#                             V1: exactly `thread <id> 1`. Exit 5 for an unknown thread.
 #   history <id> [--until <ISO time>] [--max-pages N]
 #                             V2 only (exit 8 on V1). The thread's older messages, which
 #                             `thread` leaves out: reads /bounded for page.historyCursor, then
@@ -206,7 +213,11 @@
 #                             dispatch exact /compact; print its messageId. V2: the same
 #                             message.dispatch as send, as its own queued run (steering it
 #                             into an active run is refused by the server). With an arm record,
-#                             recheck the thread before dispatch. Exit 9 plus a reason if superseded.
+#                             recheck the thread before dispatch (lib compact_arm_guard). Exit 9
+#                             plus a reason when it must not go now: a reason starting "retry: "
+#                             (a run that is not the owner's is active, or ran after the worker's
+#                             last check) is one compact-cycle.sh waits out; any other is a
+#                             stand-down (the owner typed, a run nobody can place).
 #   compact-status <id> <mid> print pending|completed|failed, matching that request. V2 reads
 #                             /bounded: completed only when the run whose userMessageId is
 #                             <mid> completed AND a turn item of type compaction with status
@@ -586,11 +597,22 @@ v2_dispatch() {
   python3 -I "$WSLIB" call "$base" "$TOKEN_FILE" orchestration.dispatchCommand "$1"
 }
 
-# check_compact_arm <thread-read> <thread-id> <arm-record>: exit 9 with a
-# stand-down reason on stdout when the last read shows a change since arming.
+# check_compact_arm <thread-read> <thread-id> <arm-record>: exit 9 with the
+# reason on stdout when the last read shows a change since arming ("retry: ..." for
+# one the armed worker waits out, anything else a stand-down).
 check_compact_arm() {
   local why
   why="$(python3 -I "$LIB" compact-arm-check "$1" "$2" "$3" "$T3_PROTO")" || return $?
+  if [[ "$why" = "history: "* ]]; then
+    local history="$_TMPDIR/arm-history.json" latest="$_TMPDIR/arm-bounded.json"
+    if v2_history "$2" "${why#history: }" 40 "$1" > "$history" && v2_bounded "$2" "$latest"; then
+      python3 -I "$LIB" target-check "$latest" "$2" || return $?
+      why="$(python3 -I "$LIB" compact-arm-check "$latest" "$2" "$3" "$T3_PROTO" "$history" "$1")" \
+        || why="the thread history since the arming could not be checked"
+    else
+      why="the thread history since the arming could not be checked"
+    fi
+  fi
   if [ -n "$why" ]; then printf '%s\n' "$why"; return 9; fi
 }
 
@@ -671,12 +693,22 @@ cmd_thread_messages() {
   python3 -I "$LIB" bounded-messages "$bf" "$id"
 }
 
+# thread-meta <id>: the thread's own record, /bounded alone on V2 (SUBCOMMANDS).
+cmd_thread_meta() {
+  local id="$1" bf="$_TMPDIR/bounded.json" rc
+  if [ "$T3_PROTO" != 2 ]; then cmd_thread "$id" 1; return $?; fi
+  v2_bounded "$id" "$bf" quiet; rc=$?
+  if [ "$rc" -eq 5 ]; then echo "t3-api: thread $id not found on the server (GET /bounded answered 404)" >&2; return 5; fi
+  [ "$rc" -eq 0 ] || return "$rc"
+  python3 -I "$LIB" bounded-thread-meta "$bf" "$id"
+}
+
 # history <id> [--until T] [--max-pages N]: the paged older history (SUBCOMMANDS). Each
 # page lands in its own file under the private _TMPDIR; lib/t3_api_v2.py decides the next
 # step and percent-encodes the cursor, and the cursor is checked against the encoded
 # alphabet before it goes into the path, so nothing from the server is ever evaluated.
 cmd_history() {
-  local id="$1" until="" maxp=40 n=0 stopped="" step cur q dir="$_TMPDIR/history" rc
+  local id="$1" until="" maxp=40 bounded="$_TMPDIR/history-bounded.json"
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -690,10 +722,17 @@ cmd_history() {
     echo "t3-api: history needs orchestration protocol 2 (the /history route); this server speaks protocol $T3_PROTO" >&2
     return 8
   fi
+  v2_bounded "$id" "$bounded" || return $?
+  v2_history "$id" "$until" "$maxp" "$bounded"
+}
+
+# Use the caller's bounded read as the paging anchor. The armed dispatch rechecks
+# the thread after paging so input that arrived during the history read still counts.
+v2_history() {
+  local id="$1" until="$2" maxp="$3" bounded="$4" n=0 stopped="" step cur q dir="$_TMPDIR/history" rc
   mkdir -p "$dir" || return 4
   q="$(python3 -I "$LIB" quote "$id")" || return 4
-  v2_bounded "$id" "$dir/bounded.json" || return $?
-  step="$(python3 -I "$LIB" history-step "$dir/bounded.json" "$id" "$until" bounded)" || return $?
+  step="$(python3 -I "$LIB" history-step "$bounded" "$id" "$until" bounded)" || return $?
   while :; do
     case "$step" in
       start) if [ "$n" -eq 0 ]; then stopped=no-history; else stopped=start; fi; break ;;
@@ -1265,7 +1304,7 @@ settle_waiter_entry() {
 
 # Every subcommand except token, base, message-id and help talks to the server: usage errors exit 2
 # before any request, then need_protocol probes once, then a write refuses on V2.
-[ $# -ge 1 ] || die_usage "no subcommand (token|base|snapshot|shell|thread|thread-for-session|active-turn|send|message-id|compact|compact-status|stop|archive|settle|settle-when-idle|dispatch|server-busy|queued-cancel)"
+[ $# -ge 1 ] || die_usage "no subcommand (token|base|snapshot|shell|thread|thread-messages|thread-meta|history|thread-for-session|active-turn|send|message-id|compact|compact-status|stop|archive|settle|settle-when-idle|dispatch|server-busy|queued-cancel)"
 sub="$1"; shift
 case "$sub" in
   token)               cmd_token ;;
@@ -1273,6 +1312,7 @@ case "$sub" in
   snapshot)            need_protocol; cmd_snapshot ;;
   thread)              [ $# -ge 1 ] || die_usage "thread <thread-id> [turnLimit]"; need_protocol; cmd_thread "$@" ;;
   thread-messages)     { [ $# -eq 1 ] && [ -n "$1" ]; } || die_usage "thread-messages <thread-id>"; need_protocol; cmd_thread_messages "$1" ;;
+  thread-meta)         { [ $# -eq 1 ] && [ -n "$1" ]; } || die_usage "thread-meta <thread-id>"; need_protocol; cmd_thread_meta "$1" ;;
   history)             { [ $# -ge 1 ] && [ -n "$1" ]; } || die_usage "history <thread-id> [--until <ISO time>] [--max-pages N]"; need_protocol; cmd_history "$@" ;;
   thread-for-session)  [ $# -eq 1 ] || die_usage "thread-for-session <provider-session-id>"; need_protocol; cmd_thread_for_session "$1" ;;
   active-turn)         [ $# -eq 1 ] || die_usage "active-turn <thread-id>"; need_protocol; cmd_active_turn "$1" ;;

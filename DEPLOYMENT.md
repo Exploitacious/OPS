@@ -550,6 +550,25 @@ prints nothing, and `rest-stop`, `session-end pause` and the context-watch nag g
 back to the hand-written baton and `compact-cycle.sh` line. Card files stay
 readable and editable.
 
+**The rest stop notice.** `hooks/rest-stop-notice.sh` tells a thread's agent, at its
+next turn, that its armed rest stop stood down without compacting, so it re-arms and
+tells the Operator the pause did not happen (`.claude-config/bin/README.md`,
+`compact-cycle.sh`, "Stand-down notice"). T3 cannot show a line in a thread without
+starting a turn, so `compact-cycle.sh` leaves
+`~/.claude-compact-cycle/standdown-<thread key>.json` and this hook adds it as context once
+and consumes it. The Stage-1 settings register it in its own `.*` UserPromptSubmit
+group beside the other UserPromptSubmit hooks, with a 5 second timeout, inert until
+this checkout ships the file. It is silent with no record, no thread key
+(`$CARD_THREAD`, else `$T3CODE_THREAD_ID`) or `CC_THREAD_CARD=0`, costs one file test
+then, and always exits 0. Until a box has it, `rest-stop prep` still prints the notice:
+
+```json
+{"type": "command", "command": "H=\"$HOME/COWORK\"; [ -d \"$H\" ] || H=\"$HOME/OPS\"; test -x \"$H/.claude-config/hooks/rest-stop-notice.sh\" && \"$H/.claude-config/hooks/rest-stop-notice.sh\" 2>/dev/null || true", "timeout": 5}
+```
+
+To turn it off, remove the entry from the Stage-1 `settings.json` or set
+`CC_THREAD_CARD=0` (which also turns the card off).
+
 **The browser guard.** On a box with the agent browser ("Agent browser"
 above), sign-in and portal work goes there, not to T3's headless browser:
 `hooks/browser-guard.sh` blocks `preview_open` and `preview_navigate` on a
@@ -578,7 +597,7 @@ Stage 2 deploy scripts.
 - **Hooks:** the scripts in `.claude-config/hooks/` (SessionStart briefing,
   foreman-context, lane-rules, pre-compact snapshot, the thread card print,
   post-compact resume with the deferred-tool re-select list, handoff-check, memory-index, memory-digest,
-  memory-hint, report-lint, askuser-cancel, unarmed-pause-stop, model-fallback-watch, the context-watch ladder and
+  memory-hint, report-lint, askuser-cancel, unarmed-pause-stop, model-fallback-watch, the rest stop notice, the context-watch ladder and
   readout, the secrets/git guards, and the browser guard) are registered
   in `settings.json`, a **Level 1 file owned by Stage 1**. Its hook entries
   point at these scripts by path, so they come alive once Stage 1 has deployed

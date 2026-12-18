@@ -21,7 +21,8 @@
 #              print one status line, return immediately. The CALLER MUST END ITS
 #              TURN right after spawning: the worker waits for the thread to go
 #              idle before dispatching anything. An HTTP client needs no pane to
-#              host it, so the compactor is just a setsid process.
+#              host it, so the compactor is just a setsid process in its own
+#              systemd user scope (it must outlive T3 recycling the Claude scope).
 #   --worker   run the cycle inline (what the spawned process executes).
 #
 # Options:
@@ -123,20 +124,25 @@
 # cycle runs, so a record left by a failed arming cannot change a later legacy cycle. A used
 # record adds two steps after the idle confirmation and before /compact, one thread read
 # (t3-api.sh thread) for both:
-#   1. Stand down when the owner typed after validation began (armed_at for an older record).
-#      A user message whose creationSource is not server or mcp counts; a message with no creationSource, as on
-#      protocol 1, counts as the owner's: the safe side) or a run other than armed_turn was
-#      requested or started after validation began. Nothing is sent, the baton goes back to
+#   1. Stand down when the owner typed after validation began (armed_at for an older record):
+#      a user message lib/t3_api_v2.py owner_input reads as the owner's (creationSource not
+#      server or mcp, and not a wake: no notification object, not provider written by the agent;
+#      a message with no creationSource, as on protocol 1, counts as the owner's: the safe side),
+#      or a run other than armed_turn requested or started after validation began by the owner
+#      or by an input the read cannot show. Nothing is sent, the baton goes back to
 #      baton-draft-<Key>.txt (a newer draft there is never overwritten), the record is removed,
 #      the status says superseded, exit 0. WHY: the baton was written before that message or
 #      run, so compacting now would wake the thread on a stale picture of what the Operator said.
+#      A run a wake started (a notification) is RE-FIRE below, no longer a stand-down.
 #   2. Write $RUNDIR/trailer-<Key>.txt: "LAST REPLY TO THE OWNER (delivered <time>)" and the
-#      last 1,500 characters of the final assistant message of armed_turn, then "OPEN ASKS"
-#      from the asks register. A reply that cannot be read is one "unavailable (<reason>)"
-#      line; a later message is never substituted. Lines that secrets-scan.sh flags are
-#      dropped with a note, and a scan that cannot run drops the whole section.
-# The resume is then the baton body (the tool-stamped header line dropped) and the trailer,
-# capped at 6,000 characters with the trailer cut first. After a successful dispatch the
+#      last 1,500 characters of the final assistant message of the newest turn that has one
+#      among armed_turn and the notification turns after it (RE-FIRE), then "OPEN ASKS" from
+#      the asks register. A reply that cannot be read is one "unavailable (<reason>)" line; an
+#      older message is never substituted. Lines that secrets-scan.sh flags are dropped with a
+#      note, and a scan that cannot run drops the whole section.
+# The resume is then the RE-FIRE notice line when there is one, the baton body (the tool-stamped
+# header line dropped) and the trailer, capped at 6,000 characters with the trailer cut first.
+# After a successful dispatch the
 # record and the trailer are removed. A thread read that fails is a read before anything is
 # sent (the table below); a trailer or compose problem never blocks the resume of a verified
 # compaction: the baton goes out alone.
@@ -155,6 +161,49 @@
 # or may have reached T3 (a lost reply, an unreadable answer or interruption during dispatch),
 # the baton and its dispatch marker stay for recovery. The thread may already be compacting.
 #
+# RE-FIRE. Over eleven days of armed cycles, 22 stood down superseded: 2 because the Operator typed,
+# and 20 because a run started 14 to 90 s after the arming. Each of those 20 runs was a wake (read
+# from T3's own record of the runs): a pull request watch, a background command or subagent notice,
+# a delegated task's result, another thread's message, a scheduled task, a queued harness send. The
+# baton went back to the draft and nobody was told, so the Operator saw an agent announce a pause and
+# nothing happen. Who started a run comes from T3 itself (lib/t3_api_v2.py run_inputs: the run's
+# userMessageId, else its first user_message or notification turn item), and the look (step 1 and
+# the dispatch recheck) now tells three cases apart:
+#   - the owner (or an input the read cannot show, once that run has finished): stand down, as before;
+#   - a run the owner did not start that is still active, or the thread still busy at --idle-timeout:
+#     keep the arming, wait for the thread to go idle again (the same confirmed-idle rule as step 1,
+#     at most --idle-timeout), re-read the thread and look again. At most REFIRE_LOOKS (3) more looks
+#     within REFIRE_MAX_S (1,800 s) of the first idle wait; a thread still busy at --idle-timeout
+#     spends time, not a look (its thread read still stands the cycle down if the owner typed). The
+#     bounds and their why are beside the variables. Past them the cycle stands down: result
+#     refire-exhausted (idle but never clean) or busy (still busy when the time ran out), exit 5,
+#     the baton back at the draft path;
+#   - only finished runs the owner did not start: compact. The resume opens with one line, "NOTE: N
+#     notification turn(s) ran after this baton was written (armed HH:MM UTC): <time> <kind>
+#     (<T3's summary>); ...", so the resumed agent checks what they did before acting on NOW. The
+#     summaries are dropped when the secret scan flags the line.
+# Each REFIRE: line in the log says why and when the cycle gives up; while it waits, refire-<Key>.json
+# says so, and rest-stop arm reads it to explain its refusal (this cycle's lock is live, so a second
+# arming is refused: the lock is what keeps one compaction per arming). The dispatch recheck
+# (t3-api.sh compact --arm-record) answers "retry: <why>" for the same cases, and also for a finished
+# notification run the last look did not name (the arm record's refire_seen_runs, written with the
+# dispatch marker), so the notice is never missing a turn; a retry clears the dispatch marker (exit 9
+# is a definite no-send) and looks again.
+# Every look after the first also checks that the arm record and the baton are still this cycle's
+# (armed_at and the baton's sha256). When either changed, a newer arming or a file moved by hand, the
+# cycle sends nothing (never a second compaction), puts back only what is still its own, leaves a
+# newer arming's files as they are, and ends rearmed, exit 0.
+#
+# STAND-DOWN NOTICE. An armed cycle that ends without compacting (every result but ok,
+# ok-* and rearmed: superseded, refire-exhausted, busy, arm-invalid, a failed read, a refused or
+# unverified /compact, an abort) writes $RUNDIR/standdown-<Key>.json: thread, at, armed_at, result,
+# reason (its last ERR_, SUPERSEDED or STOOD DOWN line), where the baton is, the log, and how many
+# unread earlier records it replaced. T3 has no way to put a line in a thread without starting a turn
+# (no client command writes a notice or a system message; a message.dispatch always becomes a run), so
+# the thread's agent is told instead, once: the UserPromptSubmit hook hooks/rest-stop-notice.sh adds
+# it as context to the thread's next turn and consumes the record, and rest-stop prep prints and
+# consumes it. A successful armed dispatch removes an older record.
+#
 # LOCK LIVENESS. The release rule above runs from the worker's traps, and a worker
 # killed with no traps (SIGKILL, the out-of-memory killer) runs none: its lock directory stays,
 # and so does its armed baton. Neither may be read as a running compactor. So the lock records
@@ -166,8 +215,10 @@
 #     command name in field 2 may hold spaces and parentheses).
 #   - LIVE: the owner file names a running pid whose /proc/<pid>/stat start time equals the recorded one.
 #   - LIVE: no readable owner file, and the directory is younger than LOCK_NO_OWNER_MAX_S, 1,500 s
-#     (the longest run the defaults allow, grace 20 + idle timeout 300 + timeout 900 = 1,220 s,
-#     plus a margin). A worker started by the code before owner files keeps its lock.
+#     (the longest run the defaults allowed the code before owner files, grace 20 + idle timeout
+#     300 + timeout 900 = 1,220 s, plus a margin). A worker started by the code before owner files
+#     keeps its lock. Every lock this code writes has an owner file, so RE-FIRE's longer armed run
+#     (up to REFIRE_MAX_S more) never meets this bound: its lock is live while its process runs.
 #   - STALE: the owner process is gone, the pid now belongs to a process with another start time,
 #     or an owner-less directory is older than LOCK_NO_OWNER_MAX_S.
 #   /proc/<pid>/stat is the only thing read about the owner; never its command line or its
@@ -194,9 +245,12 @@
 #            is not LIVE and an abandoned armed baton was put back, "returned <path>". No T3 call
 #            or worker lock. Exit 0, 2 on a usage error, or 4 if the short file lock failed.
 #
-# Exit codes: 0 ok · 2 usage · 3 target/session missing · 4 lock held · 5 compact or dispatch
-#   failed, or the cycle's own armed baton was abandoned · 6 T3 API unusable (no token,
+# Exit codes: 0 ok, or an armed cycle stood down superseded or rearmed · 2 usage · 3 target/session
+#   missing · 4 lock held · 5 compact or dispatch failed, the cycle's own armed baton was abandoned,
+#   or an armed cycle stood down arm-invalid or refire-exhausted · 6 T3 API unusable (no token,
 #   unreachable, bad answer, unsupported protocol)
+# Test seams: CC_REFIRE_LOOKS and CC_REFIRE_MAX_S (RE-FIRE), CC_CYCLE_RUNDIR, T3_API, T3_POLL,
+#   T3_CONFIRM, T3_DIAG.
 set -uo pipefail
 
 RUNDIR="${CC_CYCLE_RUNDIR:-$HOME/.claude-compact-cycle}"
@@ -267,9 +321,30 @@ STATUS="$RUNDIR/$KEY.status"
 # rest-stop's files for this target (ARMED BY REST-STOP above). ARMED=1 once a record is used.
 ARM="$RUNDIR/arm-$KEY.json" TRAILER="$RUNDIR/trailer-$KEY.txt" DRAFT="$RUNDIR/baton-draft-$KEY.txt"
 ARMED=0 ARM_DONE="" ARM_MATCHED=0 COMPACT_MAY_HAVE_SENT=0 ARM_RELEASED=0
+# RE-FIRE and STAND-DOWN NOTICE (header). STANDDOWN is the record the rest-stop-notice hook reads;
+# REFIRE_STATE says, while this armed cycle waits to look again, what it waits for (rest-stop arm
+# reads it to explain its refusal). ARM_AT and ARM_SHA are this cycle's arming (armed_at, baton
+# sha256), fixed at its first look. LOOK counts the looks taken after the first: a look is a time
+# the thread was idle and still not clean (a wake still active, or one the dispatch recheck found
+# unnamed); a thread still busy at --idle-timeout spends only the time budget.
+STANDDOWN="$RUNDIR/standdown-$KEY.json" REFIRE_STATE="$RUNDIR/refire-$KEY.json"
+ARM_AT="" ARM_SHA="" LOOK=0 REFIRE_DEADLINE=0 ITIMEOUT="$IDLE_TIMEOUT" ARM_WAIT="" REFIRE_NOTICE="" REFIRE_SEEN=""
+# WHY these bounds: in the 20 wake stand-downs RE-FIRE was built from, the waking run started 14 to
+# 90 s after the arming, and a wake's run is usually minutes; a background task's can run 15 to 25
+# minutes (COMPLETED MEANS DONE), which is why a busy thread spends time, not looks. Three more looks
+# cover a short chain of wakes landing back to back; a pull request watch on a busy repository can
+# wake a thread for as long as CI runs, and the cap ends that chase. 30 minutes in all is
+# context-watch.sh's BATON_FRESH_S: past it the hook reads the armed baton as abandoned and its 92%
+# stop is back, so the cycle never holds that backstop off longer. The test suite shrinks both.
+REFIRE_LOOKS="${CC_REFIRE_LOOKS:-3}" REFIRE_MAX_S="${CC_REFIRE_MAX_S:-1800}"
+RESULT_WORD="" LAST_ERR=""
 
 log() { printf '%s %s\n' "$(date -Is)" "$*" >>"$LOG"; }
-say() { echo "$*"; log "$*"; }
+# LAST_ERR keeps the last line that says why a cycle ended without compacting, for the stand-down record.
+say() {
+  case "$*" in ERR_*|SUPERSEDED:*|STOOD\ DOWN:*|REARMED:*) LAST_ERR="$*" ;; esac
+  echo "$*"; log "$*"
+}
 
 # What the cycle last saw, for the log of a failure. compact-status prints one word, so on its
 # own the log of a timeout could not say what the thread was doing (the timeout cause was INFERRED
@@ -287,6 +362,7 @@ raw_state() {
 # status it saw (above), and the ones whose cause the status words cannot show (a timeout, a
 # thread that never went idle, a compaction error) take one fresh read of the thread (t3_diag).
 result() {
+  RESULT_WORD="$1"
   printf '%s result=%s target=%s\n' "$(date -Is)" "$1" "$TARGET" >"$STATUS"; log "result=$1"
   case "$1" in
     ok|ok-*) ;;
@@ -489,24 +565,37 @@ print("session.status=%s activeTurnId=%s lastError=%s latestTurn.state=%s backgr
 # ---- armed by rest-stop (ARMED BY REST-STOP in the header) ----
 # One Python program for the arm files (no network: the thread JSON is read by
 # t3-api.sh and handed over as a file):
-#   check <arm> <baton> <target> <no-resume> <inline> <trailer>
-#       "use<TAB>summary", "ignore<TAB>why" (the plain cycle runs), "damaged<TAB>why" or "recovery<TAB>why"
-#   mark-dispatch <arm>
-#       atomically record that /compact may have been sent
+#   check <arm> <baton> <target> <no-resume> <inline> <trailer> [<armed_at>]
+#       "use<TAB>summary", "ignore<TAB>why" (the plain cycle runs), "damaged<TAB>why" or "recovery<TAB>why";
+#       with <armed_at> (a later look, RE-FIRE) a record or baton that changed is "rearmed<TAB>why"
+#   mark-dispatch <arm> [<run id>...]
+#       atomically record that /compact may have been sent, and the notification runs the last look named
+#   unmark-dispatch <arm>
+#       clear that mark after a definite no-send answer (the dispatch recheck asked to look again)
+#   field <arm> <key>
+#       one string field of the record, or an empty line
 #   gate <arm> <thread.json> <trailer-out> <asks> <secrets-scan> <thread-id>
-#       "superseded<TAB>why" or "go<TAB>summary" (trailer written); exit 6 when the thread
-#       JSON is not the thread shape
-#   compose <baton> <trailer>
-#       the resume text: baton body (header line dropped), a blank line, the trailer; 6,000
-#       characters at most, the trailer cut first
+#       "superseded<TAB>why", "wait<TAB>why" (RE-FIRE) or "go<TAB>summary" (trailer written), then
+#       "notice<TAB>line" and "seen<TAB>run ids" when notification turns ran after the arming; exit 6
+#       when the thread JSON is not the thread shape
+#   compose <baton> <trailer> [<notice>]
+#       the resume text: the notice line (when given), the baton body (header line dropped), a blank
+#       line, the trailer; 6,000 characters at most, the trailer cut first
+#   standdown <file> <thread> <armed_at> <result> <reason> <baton> <log> [<sent> <request>]
+#       write the stand-down record (STAND-DOWN NOTICE); sent 1 when /compact may already have gone out
+#       (COMPACT_MAY_HAVE_SENT), with its request id
+#   refire-state <file> <thread> <armed_at> <look> <looks> <until> <why> <log>
+#       write what a waiting armed cycle waits for (RE-FIRE)
 ARM_PY="$(cat <<'PY'
 import datetime, hashlib, json, os, re, subprocess, sys, tempfile
 
 sys.path.insert(0, sys.argv.pop(1))
-from t3_api_v2 import ShapeError, compact_superseded
+from t3_api_v2 import ShapeError, arm_verdict
 
 CAP = 6000
 REPLY_TAIL = 1500
+NOTICE_CAP = 700
+NOTICE_RUNS = 5
 HEADER = re.compile(r"^# baton draft \S+ thread \S+$")
 
 
@@ -549,20 +638,33 @@ def validation_start(rec):
     return at
 
 
-def check(arm, baton, target, no_resume, inline, trailer):
+def check(arm, baton, target, no_resume, inline, trailer, expect=""):
+    """EXPECT is the armed_at this cycle armed with, on every look after the first (RE-FIRE): a
+    record or baton that no longer matches it is 'rearmed', never a plain cycle."""
     if no_resume == "1":
         return "ignore", "--no-resume sends no baton"
     if inline:
         return "ignore", "an inline --resume text is not the armed baton"
     if not baton or not os.path.isfile(baton):
+        if expect:
+            return "rearmed", "the baton %s is gone" % baton
         return "ignore", "no baton file to match it against"
     try:
         rec = load_arm(arm)
     except (OSError, ValueError) as exc:
+        if expect:
+            return "rearmed", "the arm record is gone or unreadable (%s)" % one(exc, 120)
         return "ignore", "unreadable (%s)" % one(exc, 120)
+    if expect and rec.get("armed_at") != expect:
+        return "rearmed", "the arm record now says armed_at %s, not %s: a newer arming" % (
+            one(rec.get("armed_at"), 40), expect)
     if rec.get("thread") != target:
+        if expect:
+            return "rearmed", "the arm record now names thread %s" % one(rec.get("thread"), 80)
         return "ignore", "it names thread %s, not %s" % (one(rec.get("thread"), 80), target)
     if rec.get("baton_sha256") != sha256(baton):
+        if expect:
+            return "rearmed", "the baton at %s changed: its sha256 no longer matches the arm record" % baton
         return "ignore", "its baton_sha256 does not match %s" % baton
     if rec.get("dispatch_started") is True:
         return "recovery", "/compact dispatch was started for this baton"
@@ -624,10 +726,23 @@ def scan(scanner, lines, label):
         len(hits), "" if len(hits) == 1 else "s", ", ".join(sorted(kinds))), None
 
 
-def reply_section(msgs, turn, scanner):
+def replies_of(msgs, turn):
+    return [m for m in msgs if m.get("role") == "assistant" and turn in (m.get("runId"), m.get("turnId"))]
+
+
+def reply_section(msgs, turn, scanner, later=()):
+    """The owner's last reply: the final assistant message of the newest turn that has one among
+    the armed turn and LATER, the notification turns that ran after it (RE-FIRE). WHY the newest
+    and not always the armed turn's: the owner reads a notification turn's reply too, so that is
+    what they were last told; the armed turn's own state is in the baton, written in that turn."""
+    after = ""
+    for rid in reversed(list(later)):
+        if replies_of(msgs, rid):
+            turn, after = rid, ", in a notification turn after the baton"
+            break
     if not turn:
         return "LAST REPLY TO THE OWNER: unavailable (the arm record names no turn)"
-    mine = [m for m in msgs if m.get("role") == "assistant" and turn in (m.get("runId"), m.get("turnId"))]
+    mine = replies_of(msgs, turn)
     if not mine:
         return "LAST REPLY TO THE OWNER: unavailable (no assistant message of turn %s in the thread read)" % turn
     last = mine[-1]
@@ -650,7 +765,7 @@ def reply_section(msgs, turn, scanner):
         body = "[earlier text cut] " + body[-REPLY_TAIL:]
     if note:
         body = "\n".join(x for x in (body, note) if x)
-    return "LAST REPLY TO THE OWNER (delivered %s)\n%s" % (when, body)
+    return "LAST REPLY TO THE OWNER (delivered %s%s)\n%s" % (when, after, body)
 
 
 def asks_section(asks, thread_id, rec, scanner):
@@ -691,37 +806,90 @@ def write_private(path, text):
         raise
 
 
+def utc_clock(value, seconds=True):
+    ok, d = ts(value)
+    if not ok or d is None:
+        return "an unknown time"
+    return d.astimezone(datetime.timezone.utc).strftime("%H:%M:%S" if seconds else "%H:%M") + " UTC"
+
+
+def notice_line(runs, rec, scanner):
+    """The one line the resume opens with when notification turns ran after the baton was
+    written (RE-FIRE): how many, when, what kind and T3's own summary of each. The summaries are
+    T3 text (pull request titles, command names), so a line the secret scan flags, or a scan
+    that cannot run, keeps the times and kinds and drops every summary."""
+    if not runs:
+        return ""
+    def build(with_summary):
+        parts = []
+        for r in runs[:NOTICE_RUNS]:
+            p = "%s %s" % (utc_clock(r.get("at")), r.get("label") or "notification")
+            if with_summary and r.get("summary"):
+                p += " (%s)" % one(r["summary"], 90)
+            parts.append(p)
+        more = "; and %d more" % (len(runs) - NOTICE_RUNS) if len(runs) > NOTICE_RUNS else ""
+        n = len(runs)
+        return ("NOTE: %d notification turn%s ran after this baton was written (armed %s): %s%s. What %s did is "
+                "not in the baton: check it before acting on NOW." % (
+                    n, "" if n == 1 else "s", utc_clock(rec.get("armed_at"), False), "; ".join(parts), more,
+                    "it" if n == 1 else "they"))
+    line = build(True)
+    kept, note, fail = scan(scanner, [line], "notice")
+    if fail or note or kept != [line]:
+        line = build(False)
+    return line[:NOTICE_CAP]
+
+
 def gate(arm, thread_file, trailer, asks, scanner, thread_id):
+    """One look at the thread for an armed cycle. Prints 'superseded<TAB>why' (stand down),
+    'wait<TAB>why' (a non-owner run is still active: look again once the thread is idle), or
+    'go<TAB>summary' with the trailer written, then 'notice<TAB>line' and 'seen<TAB>ids' when
+    notification turns ran after the arming (RE-FIRE)."""
     rec = load_arm(arm)
     at = validation_start(rec)
     turn = rec.get("armed_turn") or None
     try:
         with open(thread_file, encoding="utf-8") as fh:
             t, msgs = thread_of(json.load(fh))
-        why = compact_superseded(t, msgs, at, turn)
+        inputs = t.get("runInputs") if isinstance(t.get("runInputs"), dict) else None
+        v = arm_verdict(t, msgs, at, turn, inputs)
     except (OSError, ValueError, ShapeError) as exc:
         sys.stderr.write("thread answer: %s\n" % one(exc, 200))
         return 6
-    if why:
-        print("superseded\t" + why)
+    if inputs is None:
+        sys.stderr.write("thread answer: no runInputs (%s): every run after the arming reads as the owner's\n"
+                         % one(t.get("runInputsError") or "not given", 160))
+    if v["verdict"] == "owner":
+        print("superseded\t" + v["why"])
         return 0
-    text = reply_section(msgs, turn, scanner) + "\n\n" + asks_section(asks, thread_id, rec, scanner) + "\n"
+    if v["verdict"] != "go":
+        print("wait\t" + v["why"])
+        return 0
+    runs = v["runs"]
+    text = (reply_section(msgs, turn, scanner, [r["id"] for r in runs]) + "\n\n"
+            + asks_section(asks, thread_id, rec, scanner) + "\n")
     try:
         write_private(trailer, text)
+        print("go\ttrailer written (%d characters, reply %s)" % (
+            len(text), "unavailable" if text.startswith("LAST REPLY TO THE OWNER: unavailable") else "attached"))
     except OSError as exc:
         print("go\ttrailer NOT written (%s); the baton goes out with an unavailable line" % one(exc, 120))
-        return 0
-    print("go\ttrailer written (%d characters, reply %s)" % (
-        len(text), "unavailable" if text.startswith("LAST REPLY TO THE OWNER: unavailable") else "attached"))
+    if runs:
+        print("notice\t" + " ".join(notice_line(runs, rec, scanner).split()))
+        print("seen\t" + " ".join(r["id"] for r in runs if isinstance(r.get("id"), str)))
     return 0
 
 
-def compose(baton, trailer):
+def compose(baton, trailer, notice=""):
+    """NOTICE (RE-FIRE) opens the resume and is never cut; then the baton body, then the trailer,
+    6,000 characters at most with the trailer cut first."""
     with open(baton, encoding="utf-8", errors="replace") as fh:
         lines = fh.read().split("\n")
     if lines and HEADER.match(lines[0]):
         lines = lines[1:]
     body = "\n".join(lines).strip("\n")
+    if notice:
+        body = notice[:NOTICE_CAP] + "\n\n" + body
     try:
         with open(trailer, encoding="utf-8", errors="replace") as fh:
             tail = fh.read().strip("\n")
@@ -738,21 +906,69 @@ def compose(baton, trailer):
     return body[:CAP - len(gone)] + gone
 
 
+def write_json(path, doc):
+    write_private(path, json.dumps(doc, indent=1, ensure_ascii=False) + "\n")
+
+
+def standdown(path, thread, armed_at, result, reason, baton, log, sent="0", request=""):
+    """STAND-DOWN NOTICE (header): the record the rest-stop-notice hook and rest-stop prep read,
+    then consume. One per thread; a newer one replaces an unread older one and counts it.
+    compact_sent: the /compact request may already have gone out (a failure after the dispatch:
+    an unverifiable or rejected request, a timeout, a session error after it). The notice then
+    says to check the thread, not to re-arm: re-arming a thread that did compact would compact it
+    twice (a review finding)."""
+    earlier = 0
+    try:
+        old = load_arm(path)
+        earlier = int(old.get("earlier") or 0) + 1
+    except (OSError, ValueError, TypeError):
+        # No unread record (the usual case) or one that cannot be read: none is counted, and the
+        # new record replaces it either way.
+        earlier = 0
+    write_json(path, {"thread": thread, "at": datetime.datetime.now(datetime.timezone.utc).isoformat(
+        timespec="seconds").replace("+00:00", "Z"), "armed_at": armed_at or None, "result": result,
+        "reason": one(reason, 400), "baton": baton, "log": log, "earlier": earlier,
+        "compact_sent": sent == "1", "request": request or None})
+
+
 def main(argv):
     mode = argv[1]
     if mode == "check":
-        kind, why = check(*argv[2:8])
+        kind, why = check(*argv[2:9])
         print(kind + "\t" + why)
         return 0
     if mode == "mark-dispatch":
+        # The run ids the last look accepted go with it: t3-api.sh's dispatch recheck
+        # (compact_arm_guard) asks to look again for any finished notification turn not among them.
         rec = load_arm(argv[2])
         rec["dispatch_started"] = True
-        write_private(argv[2], json.dumps(rec, indent=1, ensure_ascii=False) + "\n")
+        rec["refire_seen_runs"] = argv[3:]
+        write_json(argv[2], rec)
+        return 0
+    if mode == "unmark-dispatch":
+        # Only after a definite no-send answer (the dispatch recheck's exit 9).
+        rec = load_arm(argv[2])
+        rec["dispatch_started"] = False
+        write_json(argv[2], rec)
+        return 0
+    if mode == "field":
+        rec = load_arm(argv[2])
+        value = rec.get(argv[3])
+        print(value if isinstance(value, str) else "")
         return 0
     if mode == "gate":
         return gate(*argv[2:8])
     if mode == "compose":
-        sys.stdout.write(compose(argv[2], argv[3]))
+        sys.stdout.write(compose(argv[2], argv[3], argv[4] if len(argv) > 4 else ""))
+        return 0
+    if mode == "standdown":
+        standdown(*argv[2:11])
+        return 0
+    if mode == "refire-state":
+        # path thread armed_at look looks until why log
+        path, thread, armed_at, look, looks, until, why, log = argv[2:10]
+        write_json(path, {"thread": thread, "armed_at": armed_at or None, "look": int(look), "looks": int(looks),
+                          "until": until, "why": one(why, 300), "log": log})
         return 0
     return 2
 
@@ -775,13 +991,36 @@ t3_thread_retry() {
   printf '%s' "$out"; return "$rc"
 }
 
-# arm_stand_down <result> <reason>: nothing is sent. The baton goes back to the draft path (or
-# beside it when a newer draft is there, never over it), the record and any trailer go, and the
-# status and log say why. Sets ARM_DONE to the result so the cycle ends here.
+# arm_stand_down <result> <reason> [<label>]: nothing is sent. The baton goes back to the draft path
+# (or beside it when a newer draft is there, never over it), the record and any trailer go, and the
+# status and log say why (the line starts SUPERSEDED, or LABEL). Sets ARM_DONE to the result so the
+# cycle ends here.
 arm_stand_down() {
   arm_return_baton
-  result "$1"; say "SUPERSEDED: $2; no /compact was sent; the baton is now at $ARM_DEST"
+  result "$1"; say "${3:-SUPERSEDED}: $2; no /compact was sent; the baton is now at $ARM_DEST"
   ARM_DONE="$1"
+}
+
+# arm_rearmed <why>: RE-FIRE's third rule. The arm record or the baton changed under this armed
+# cycle between two looks: a newer arming (rest-stop arm refuses while this cycle's lock is live, so
+# only a file moved by hand or a route around the lock gets here), or the files were moved. Nothing
+# is sent, so there is never a second compaction, and only what is still this cycle's own is touched:
+# the baton goes back to the draft path when its sha256 is still the armed one, the record goes when
+# its armed_at is still this cycle's. A newer arming's files are left exactly as they are. No
+# stand-down record: whoever moved the files is acting on this thread already.
+arm_rearmed() {
+  local dest="left where it is (it is not this arming's)"
+  ARM_DONE=rearmed
+  rm -f "$TRAILER"
+  if [ -n "$BATON" ] && [ -f "$BATON" ] && [ "$(sha256sum < "$BATON" 2>/dev/null | cut -d' ' -f1)" = "$ARM_SHA" ]; then
+    dest="$DRAFT"
+    [ -e "$dest" ] && dest="$DRAFT.superseded-$(date +%Y%m%dT%H%M%S)"
+    mv "$BATON" "$dest" || dest="$BATON (the move failed)"
+    dest="back at $dest"
+  fi
+  if [ -f "$ARM" ] && [ "$(arm_py field "$ARM" armed_at 2>/dev/null)" = "$ARM_AT" ]; then rm -f "$ARM"; fi
+  result rearmed
+  say "REARMED: $1; no /compact was sent, so this thread is never compacted twice; this arming's baton is $dest"
 }
 
 # arm_return_baton [file]: the baton (default $BATON) back to the draft path (beside it as
@@ -924,8 +1163,16 @@ arm_match() {
   verdict="$(arm_py check "$ARM" "${BATON:-}" "$TARGET" "$NO_RESUME" "${RESUME_TEXT:+inline}" "$TRAILER")" || verdict=""
   case "${verdict%%$'\t'*}" in
     use|damaged) ARM_MATCHED=1 ;;
-    recovery) arm_recovery_needed "${verdict#*$'\t'}" ;;
+    # Return its 5 here: the RE-FIRE block below ends in an if, which would turn it into 0 and let
+    # a replacement worker go on to T3 (with the server down it then reported t3-api-error, not
+    # recovery-needed, so the agent was told the pause did not happen).
+    recovery) arm_recovery_needed "${verdict#*$'\t'}"; return ;;
   esac
+  # This cycle's arming, for every later look (RE-FIRE) and for the stand-down record.
+  if [ "${verdict%%$'\t'*}" = use ]; then
+    ARM_AT="${verdict#*armed_at=}"; ARM_AT="${ARM_AT%% *}"
+    ARM_SHA="$(sha256sum < "$BATON" 2>/dev/null | cut -d' ' -f1)"
+  fi
 }
 
 # arm_release_unsent: called on every way out of the worker. An armed cycle that ends before
@@ -938,17 +1185,29 @@ arm_release_unsent() {
   say "armed baton released: the cycle ended before /compact was accepted; the baton is back at $ARM_DEST and nothing is armed"
 }
 
-# arm_gate: the two armed steps (stand down, or write the trailer). Returns 0 to go on (ARMED
-# or the record ignored; a non-empty ARM_DONE means the cycle stood down and is over) or the exit of a
-# failed thread read, through t3_read_fail like every read before anything is sent.
+# arm_gate: one look for an armed cycle (stand down, wait, or write the trailer). Returns 0 to go
+# on (ARMED or the record ignored; a non-empty ARM_DONE means the cycle stood down and is over; a
+# non-empty ARM_WAIT means look again once the thread is idle, RE-FIRE) or the exit of a failed thread
+# read, through t3_read_fail like every read before anything is sent. A go sets REFIRE_NOTICE and
+# REFIRE_SEEN when notification turns ran after the arming.
 arm_gate() {
-  local verdict kind what tf out rc
-  verdict="$(arm_py check "$ARM" "${BATON:-}" "$TARGET" "$NO_RESUME" "${RESUME_TEXT:+inline}" "$TRAILER")" \
+  local verdict kind what tf out rc k v
+  ARM_WAIT="" REFIRE_NOTICE="" REFIRE_SEEN=""
+  # A later look drops this cycle's own trailer first: check's rule about a trailer newer than the
+  # record is for a cycle from before the dispatch marker, never this cycle's earlier look.
+  [ "$ARMED" -eq 1 ] && rm -f "$TRAILER"
+  verdict="$(arm_py check "$ARM" "${BATON:-}" "$TARGET" "$NO_RESUME" "${RESUME_TEXT:+inline}" "$TRAILER" "$ARM_AT")" \
     || verdict="damaged"$'\t'"the arm record check could not run"
   kind="${verdict%%$'\t'*}"; what="${verdict#*$'\t'}"
   case "$kind" in
-    ignore) log "arm record $ARM ignored: $what; running the plain cycle"; return 0 ;;
-    use)    ARMED=1; log "armed by rest-stop: $what" ;;
+    ignore)
+      # A cycle that started armed never falls back to the plain cycle: its record changed under it.
+      if [ "$ARM_MATCHED" -eq 1 ]; then arm_rearmed "the arm record no longer matches this cycle ($what)"; return 0; fi
+      log "arm record $ARM ignored: $what; running the plain cycle"; return 0 ;;
+    rearmed) arm_rearmed "$what"; return 0 ;;
+    use)
+      if [ "$ARMED" -eq 0 ]; then ARMED=1; log "armed by rest-stop: $what"
+      else log "look $((LOOK + 1)): the arm record is still this cycle's ($what)"; fi ;;
     recovery) arm_recovery_needed "$what"; return $? ;;
     *)      arm_stand_down arm-invalid "the arm record cannot be used ($what)"; return 0 ;;
   esac
@@ -960,10 +1219,88 @@ arm_gate() {
   rm -f "$tf"
   if [ "$rc" -eq 6 ]; then t3_read_fail "reading thread $T3_THREAD for the arm check" 6 "nothing was sent"; return $?; fi
   if [ "$rc" -ne 0 ]; then arm_stand_down arm-invalid "the arm check failed (exit $rc, see the log)"; return 0; fi
-  kind="${out%%$'\t'*}"; what="${out#*$'\t'}"
-  if [ "$kind" = superseded ]; then arm_stand_down superseded "$what"; return 0; fi
-  log "arm check passed: $what"
-  return 0
+  kind="" what=""
+  while IFS=$'\t' read -r k v; do
+    case "$k" in
+      superseded|wait|go) kind="$k" what="$v" ;;
+      notice) REFIRE_NOTICE="$v" ;;
+      seen)   REFIRE_SEEN="$v" ;;
+    esac
+  done <<< "$out"
+  case "$kind" in
+    superseded) arm_stand_down superseded "$what"; return 0 ;;
+    wait)       ARM_WAIT="$what"; log "arm check: not yet: $what"; return 0 ;;
+    go)         log "arm check passed: $what"; [ -z "$REFIRE_NOTICE" ] || log "arm check: the resume opens with: $REFIRE_NOTICE"; return 0 ;;
+    *)          arm_stand_down arm-invalid "the arm check gave no verdict (see the log)"; return 0 ;;
+  esac
+}
+
+# refire_time_left: may this armed cycle keep waiting (RE-FIRE)? The whole wait stays within
+# REFIRE_MAX_S of the worker's first idle wait. refire_left: may it also take another look (at most
+# REFIRE_LOOKS after the first)?
+refire_time_left() {
+  [ "$ARM_MATCHED" -eq 1 ] && [ "$(date +%s)" -lt "$REFIRE_DEADLINE" ]
+}
+refire_left() {
+  refire_time_left && [ "$LOOK" -lt "$REFIRE_LOOKS" ]
+}
+
+# refire_again <why> [busy]: count a look (not for a thread that was only still busy), size the next
+# idle wait (--idle-timeout, never past the deadline), say so, and leave the state file rest-stop arm
+# reads while this cycle waits.
+refire_again() {
+  local left
+  [ "${2:-}" = busy ] || LOOK=$((LOOK + 1))
+  left=$(( REFIRE_DEADLINE - $(date +%s) ))
+  ITIMEOUT="$IDLE_TIMEOUT"; [ "$left" -lt "$ITIMEOUT" ] && ITIMEOUT="$left"
+  [ "$ITIMEOUT" -ge 1 ] || ITIMEOUT=1
+  say "REFIRE: $1; the arming stands: waiting for the thread to go idle again, then look $((LOOK + 1)) (at most $((REFIRE_LOOKS + 1)); wait at most ${ITIMEOUT}s; the cycle gives up at $(date -u -d "@$REFIRE_DEADLINE" +%H:%M:%S) UTC)"
+  arm_py refire-state "$REFIRE_STATE" "$TARGET" "$ARM_AT" "$((LOOK + 1))" "$((REFIRE_LOOKS + 1))" \
+    "$(date -u -d "@$REFIRE_DEADLINE" +%Y-%m-%dT%H:%M:%SZ)" "$1" "$LOG" 2>>"$LOG" \
+    || log "the re-fire state file $REFIRE_STATE could not be written (rest-stop arm will not explain its refusal)"
+}
+
+# refire_exhausted <why>: the last look found the thread still not clean; stand down (RE-FIRE).
+refire_exhausted() {
+  arm_stand_down refire-exhausted "the thread did not settle for a clean compaction in $((LOOK + 1)) looks over $(( $(date +%s) - REFIRE_DEADLINE + REFIRE_MAX_S ))s (the last: $1)" "STOOD DOWN"
+}
+
+# arm_standdown_note: STAND-DOWN NOTICE (header). On the way out of an armed cycle that compacted
+# nothing it can vouch for (every result but ok, ok-*, and rearmed), write the record the
+# rest-stop-notice hook surfaces to the thread's next turn, once. A record that cannot be written is a
+# log line: the cycle's own result stands.
+arm_standdown_note() {
+  local baton
+  [ "$ARM_MATCHED" -eq 1 ] || [ "$ARMED" -eq 1 ] || return 0
+  case "$RESULT_WORD" in ""|ok|ok-*|rearmed) return 0 ;; esac
+  baton="${ARM_DEST:-$BATON}"
+  arm_py standdown "$STANDDOWN" "$TARGET" "$ARM_AT" "$RESULT_WORD" "${LAST_ERR:-the cycle ended with result $RESULT_WORD}" \
+    "$baton" "$LOG" "$COMPACT_MAY_HAVE_SENT" "${LAST_MID:-}" 2>>"$LOG" && log "stand-down record written: $STANDDOWN" \
+    || log "the stand-down record $STANDDOWN could not be written; this stand-down reaches the thread only through this log"
+}
+
+# t3_wait_idle <seconds>: step (1). 0 when activeTurnId is null and STAYS null for T3_CONFIRM
+# polls in a row, 1 when the thread is still busy at the deadline, any other code a failed read
+# (already recorded through t3_read_fail; never 1).
+t3_wait_idle() {
+  local deadline idle=0 poll rc
+  deadline=$(( $(date +%s) + $1 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    poll="$(t3_poll_retry)"; rc=$?
+    if [ "$rc" -ne 0 ]; then t3_read_fail "waiting for thread $T3_THREAD to go idle" "$rc" "nothing was sent"; return $?; fi
+    poll_fields "$poll"
+    if [ "$P_ATID" = "null" ]; then idle=$((idle+1)); else idle=0; fi
+    [ "$idle" -ge "$T3_CONFIRM" ] && return 0
+    sleep "$T3_POLL"
+  done
+  return 1
+}
+
+# arm_done_exit: the exit for a cycle its look stood down. superseded and rearmed are designed
+# outcomes (exit 0); an unusable record or a wait that never settled is a defect (exit 5).
+arm_done_exit() {
+  case "$ARM_DONE" in superseded|rearmed) return 0 ;; esac
+  return 5
 }
 
 # The full worker cycle. Sets the STATUS via result() and returns an exit code
@@ -992,54 +1329,82 @@ t3_worker_cycle() {
   # names this case), so the verdict would call it busy and its compaction would never run.
   # The probe did not exercise a PR-watch monitor, so (b) rests on idle_verdict, not on a
   # recorded exchange.
-  local deadline idle=0 poll atid lerr
-  deadline=$(( $(date +%s) + IDLE_TIMEOUT ))
-  while [ "$(date +%s)" -lt "$deadline" ]; do
-    poll="$(t3_poll_retry)"; rc=$?
-    if [ "$rc" -ne 0 ]; then t3_read_fail "waiting for thread $T3_THREAD to go idle" "$rc" "nothing was sent"; return $?; fi
-    poll_fields "$poll"; atid="$P_ATID"
-    if [ "$atid" = "null" ]; then idle=$((idle+1)); else idle=0; fi
-    [ "$idle" -ge "$T3_CONFIRM" ] && break
-    sleep "$T3_POLL"
-  done
-  if [ "$idle" -lt "$T3_CONFIRM" ]; then
-    # Never dispatch /compact into a busy thread. Over the API a queued turn is
-    # invisible, so the gap between the running turn ending and a queued /compact
-    # starting would read as "compaction done" and fire the resume early. Only a
-    # confirmed-idle thread is compacted; otherwise abort untouched.
-    result busy; say "ERR_BUSY: target still active after ${IDLE_TIMEOUT}s (activeTurnId=${P_ATID:-?} session.status=${P_STATUS:-unknown}); not dispatching /compact"; return 5
-  fi
-  # (1b) Armed by rest-stop: stand down or write the trailer, before anything is sent. With no
-  # arm record this block is skipped and the cycle is the plain one.
-  if [ -f "$ARM" ]; then
-    arm_gate; rc=$?
-    [ "$rc" -eq 0 ] || return "$rc"
-    # Stood down: superseded is the designed outcome (exit 0); an unusable record is a defect (exit 5).
-    if [ -n "$ARM_DONE" ]; then [ "$ARM_DONE" = superseded ] && return 0; return 5; fi
-  fi
-  say "target idle: requesting native compaction"
-
-  # T3 recognizes ONLY bare /compact. Arguments become ordinary model input.
-  # Preservation instructions belong in the synthesis/baton, not this command.
-  local mid evidence cdeadline ok=0 noop=0 busy_after=0
-  local -a compact_args=("$T3_THREAD")
-  if [ "$ARMED" -eq 1 ]; then
-    if ! arm_py mark-dispatch "$ARM" 2>>"$LOG"; then
-      arm_stand_down arm-invalid "the arm record could not be marked for dispatch (see the log)"
-      return 5
+  #
+  # An ARMED cycle loops over (1), its look at the thread and the dispatch (RE-FIRE in the
+  # header): a run the owner did not start makes it wait for idle and look again, at most
+  # REFIRE_LOOKS more times within REFIRE_MAX_S. A plain cycle goes through once, as before.
+  local atid lerr mid evidence cdeadline ok=0 noop=0 busy_after=0
+  local -a compact_args
+  REFIRE_DEADLINE=$(( $(date +%s) + REFIRE_MAX_S )) ITIMEOUT="$IDLE_TIMEOUT"
+  while :; do
+    t3_wait_idle "$ITIMEOUT"; rc=$?
+    [ "$rc" -le 1 ] || return "$rc"   # a failed read, already recorded
+    if [ "$rc" -eq 1 ]; then
+      # Still busy. An armed cycle that may look again reads the thread: the owner's input stands it
+      # down now; anything else (a wake still running, or the armed turn itself) is waited out.
+      if refire_time_left; then
+        arm_gate; rc=$?
+        [ "$rc" -eq 0 ] || return "$rc"
+        if [ -n "$ARM_DONE" ]; then arm_done_exit; return $?; fi
+        refire_again "the thread was still busy after ${ITIMEOUT}s (activeTurnId=${P_ATID:-?})${ARM_WAIT:+: $ARM_WAIT}" busy
+        continue
+      fi
+      # Never dispatch /compact into a busy thread. Over the API a queued turn is
+      # invisible, so the gap between the running turn ending and a queued /compact
+      # starting would read as "compaction done" and fire the resume early. Only a
+      # confirmed-idle thread is compacted; otherwise abort untouched.
+      result busy; say "ERR_BUSY: target still active after ${ITIMEOUT}s (activeTurnId=${P_ATID:-?} session.status=${P_STATUS:-unknown}); not dispatching /compact"; return 5
     fi
-    compact_args+=(--arm-record "$ARM")
-    # A signal or lost reply during dispatch can leave T3 with the request.
-    # Clear the marker only on a definite no-send result.
-    COMPACT_MAY_HAVE_SENT=1
-  fi
-  mid="$(t3api compact "${compact_args[@]}")"; rc=$?
-  if [ "$ARMED" -eq 1 ]; then
-    case "$rc" in
-      9) arm_stand_down superseded "${mid:-the final dispatch check found the thread busy}"; return 0 ;;
-      2|3|5|7|8|10|11|12) COMPACT_MAY_HAVE_SENT=0 ;;
-    esac
-  fi
+    # (1b) Armed by rest-stop: stand down, wait, or write the trailer, before anything is sent. With
+    # no arm record (and a cycle that did not start armed) this block is skipped: the plain cycle.
+    if [ "$ARM_MATCHED" -eq 1 ] || [ -f "$ARM" ]; then
+      arm_gate; rc=$?
+      [ "$rc" -eq 0 ] || return "$rc"
+      if [ -n "$ARM_DONE" ]; then arm_done_exit; return $?; fi
+      if [ -n "$ARM_WAIT" ]; then
+        if refire_left; then refire_again "$ARM_WAIT"; continue; fi
+        refire_exhausted "$ARM_WAIT"; return 5
+      fi
+    fi
+    say "target idle: requesting native compaction"
+
+    # T3 recognizes ONLY bare /compact. Arguments become ordinary model input.
+    # Preservation instructions belong in the synthesis/baton, not this command.
+    compact_args=("$T3_THREAD")
+    if [ "$ARMED" -eq 1 ]; then
+      # shellcheck disable=SC2086  # REFIRE_SEEN is a space-separated list of run ids (no spaces in an id)
+      if ! arm_py mark-dispatch "$ARM" $REFIRE_SEEN 2>>"$LOG"; then
+        arm_stand_down arm-invalid "the arm record could not be marked for dispatch (see the log)"
+        return 5
+      fi
+      compact_args+=(--arm-record "$ARM")
+      # A signal or lost reply during dispatch can leave T3 with the request.
+      # Clear the marker only on a definite no-send result.
+      COMPACT_MAY_HAVE_SENT=1
+    fi
+    mid="$(t3api compact "${compact_args[@]}")"; rc=$?
+    if [ "$ARMED" -eq 1 ]; then
+      case "$rc" in
+        9)
+          # The dispatch recheck refused: nothing was sent. "retry: " is a run the owner did not
+          # start (still active, or not yet in the resume notice): look again (RE-FIRE). Anything
+          # else is a stand-down, as before.
+          COMPACT_MAY_HAVE_SENT=0
+          case "$mid" in
+            "retry: "*)
+              if ! arm_py unmark-dispatch "$ARM" 2>>"$LOG"; then
+                arm_stand_down arm-invalid "the dispatch recheck asked to look again, and the arm record could not be unmarked (see the log)"
+                return 5
+              fi
+              if refire_left; then refire_again "the dispatch recheck: ${mid#retry: }"; continue; fi
+              refire_exhausted "the dispatch recheck: ${mid#retry: }"; return 5 ;;
+          esac
+          arm_stand_down superseded "${mid:-the final dispatch check found the thread busy}"; return 0 ;;
+        2|3|5|7|8|10|11|12) COMPACT_MAY_HAVE_SENT=0 ;;
+      esac
+    fi
+    break
+  done
   [ "$rc" -eq 0 ] && [ -z "$mid" ] && rc=6   # accepted but no message id to verify against
   if [ "$rc" -ne 0 ]; then
     local consequence="no resume"
@@ -1117,7 +1482,7 @@ t3_worker_cycle() {
     if [ "$ARMED" -eq 1 ]; then
       # The armed resume: baton body plus the trailer, capped. A compose failure never blocks
       # the resume of a verified compaction: the baton goes out alone and the log says so.
-      msg="$(arm_py compose "$BATON" "$TRAILER" 2>>"$LOG")" || { log "trailer compose failed; sending the baton alone"; msg=""; }
+      msg="$(arm_py compose "$BATON" "$TRAILER" "$REFIRE_NOTICE" 2>>"$LOG")" || { log "trailer compose failed; sending the baton alone"; msg=""; }
     fi
     [ -n "$msg" ] || msg="$(cat "$BATON")"
   else
@@ -1127,7 +1492,8 @@ t3_worker_cycle() {
   if [ "$rc" -ne 0 ]; then t3_write_fail "resume dispatch" "$rc" "the baton is kept, no resume was recorded"; return $?; fi
   [ -n "$BATON" ] && [ -f "$BATON" ] && mv "$BATON" "$BATON.sent-$(date +%Y%m%dT%H%M%S)"
   # The .prev draft is the one an earlier rest-stop prep set aside; once this baton is sent it is only clutter.
-  if [ "$ARMED" -eq 1 ]; then rm -f "$ARM" "$TRAILER" "$DRAFT.prev"; log "arm record and trailer removed after the dispatch"; fi
+  # An older stand-down record is stale once this thread is compacted and resumed (STAND-DOWN NOTICE).
+  if [ "$ARMED" -eq 1 ]; then rm -f "$ARM" "$TRAILER" "$DRAFT.prev" "$STANDDOWN"; log "arm record and trailer removed after the dispatch"; fi
   if [ "$noop" -eq 1 ]; then result ok-nothing-to-compact; else result ok; fi
   say "resume dispatched: cycle complete"
   return 0
@@ -1169,15 +1535,26 @@ if [ "$WORKER" -eq 0 ]; then
   [ "$NO_RESUME" -eq 1 ] && CMD="$CMD --no-resume"
   # setsid so the worker outlives the caller's turn ending; it holds its own lock
   # and self-cleans via finish(). Its output goes to the log.
+  # Its own systemd scope as well: setsid leaves the session, not the cgroup. T3 runs
+  # each Claude process in a transient scope and stops that scope when it recycles an
+  # idle session (an account switch does this), and stopping a scope kills every
+  # process in it. In one afternoon that killed three armed compactors in their
+  # grace window (result=aborted, to the second of "Stopping t3code-claude-*.scope").
+  # CC_CYCLE_OWN_SCOPE=0 turns this off; without a user systemd it falls back to setsid.
+  LAUNCH=(setsid)
+  if [ "${CC_CYCLE_OWN_SCOPE:-1}" != 0 ] && command -v systemd-run >/dev/null 2>&1 \
+     && systemctl --user show-environment >/dev/null 2>&1; then
+    LAUNCH=(systemd-run --user --scope --quiet --collect --description "compact-cycle worker for $TARGET" -- setsid)
+  fi
   if [ "${CC_CYCLE_WAIT_FOR_START:-0}" = 1 ]; then
     # A successful background launch alone says nothing about setsid or the lock.
     # rest-stop leaves the context backstop suppressed only after the worker acks.
-    if ! IFS= read -r -t 10 CSESS < <(setsid bash -c "$CMD --report-ready" </dev/null 2>>"$LOG"); then
+    if ! IFS= read -r -t 10 CSESS < <("${LAUNCH[@]}" bash -c "$CMD --report-ready" </dev/null 2>>"$LOG"); then
       say "ERR_START: armed compactor did not acknowledge startup (see $LOG)"
       exit 5
     fi
   else
-    setsid bash -c "$CMD" </dev/null >>"$LOG" 2>&1 &
+    "${LAUNCH[@]}" bash -c "$CMD" </dev/null >>"$LOG" 2>&1 &
     disown 2>/dev/null || true
     CSESS="detached-pid-$!"
   fi
@@ -1189,7 +1566,7 @@ fi
 # ---------------- worker ----------------
 if [ "$REPORT_READY" -eq 1 ]; then exec 3>&1 >>"$LOG" || exit 5; fi
 lock_take || { say "ERR_LOCK: lock held, exiting ($LOCK_WHY)"; exit 4; }
-finish() { arm_release_unsent; rm -rf "$LOCK"; }
+finish() { arm_release_unsent; arm_standdown_note; rm -f "$REFIRE_STATE"; rm -rf "$LOCK"; }
 trap finish EXIT
 # Operator abort = killing the compactor process -> SIGHUP/TERM. Without these
 # traps the EXIT trap never runs on signal death and the lock leaks. SIGKILL runs
