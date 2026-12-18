@@ -527,6 +527,20 @@ class CardTest(unittest.TestCase):
         out = json.loads(self.ok("messages", "--json").stdout)
         self.assertEqual(len(out["messages"]), 3)
 
+    def test_reviewed_through_a_question_card_answer_id(self):
+        # T3 ids the answer to a question card with a long runtime-request id (335 characters on
+        # 2026-12-13); a 300-character cap refused the id card check itself asked for.
+        answer = ("async-answer:runtime-request:provider:claudeAgent:provider-turn:provider-turn%3Aprovider%3A"
+                  "claudeAgent%3Anative-turn%3Aturn%253Arun-attempt%253Arun%253Arun%25253Athread%25253A"
+                  "154238fa-3884-442a-bf92-8f1499ff8cd3%25253Aordinal%25253A79%253Aattempt%253A1:native-request:"
+                  "toolu_014wjLtt29CmRCxh9W4ZMrXk:d6653aa9-2a59-4044-b21a-1e0699a0dc47")
+        self.assertGreater(len(answer), 300)
+        self.set_messages(BASE_MESSAGES + [msg(answer, "2026-12-01T14:00:00.000Z", "Remove both (Recommended)")])
+        self.init()
+        self.ok("reviewed", "--through", answer, "--nothing-changes")
+        out = json.loads(self.ok("messages", "--unreviewed", "--json").stdout)
+        self.assertEqual(out["messages"], [])
+
     def test_messages_limit_and_chars(self):
         self.init()
         out = json.loads(self.ok("messages", "--limit", "2", "--chars", "10", "--json").stdout)

@@ -4,6 +4,33 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2026-12-18: card takes a long question-card answer id, and repo-working docs reach the template
+
+- **`card` accepts the id of an answer to a question card.** T3 Code names that answer with a
+  runtime-request id of about 335 characters, and `card`'s 300-character cap on a message id
+  (`--through`, `--source`) refused the very id `card check` had asked the agent to review
+  through, so the rest stop could not be armed. The cap is 600 now, with the reason beside it.
+  Test: `tests/card-test.py` reviews through a 335-character answer id (it fails on the
+  previous `card`).
+- **`card`'s secret scan moved to `bin/lib/secret_shapes.py`.** The patterns are data, kept
+  apart from the command so a second tool that must refuse the same shapes can import them.
+  The behaviour is unchanged, the pointer list still mirrors `secrets-scan.sh`, and the module's
+  header says to keep the two in step.
+- **`AGENTS.md`: a "How to hurt yourself here" section and a Glossary.** The four traps (racing the
+  shared checkout, killing by pattern, testing a deleter for real, publishing the private
+  layer) now sit in one section, each with how it happens and the safe way instead; the three
+  that were bullets under "Invariants and bans" moved there, and the fourth, testing a deleter,
+  is new in this file (it was already a rule in `how-i-work.md`). The Glossary fixes one
+  meaning for the dozen words the harness uses (foreman, lane, thread, box, seat, baton,
+  package, gate, guard and the rest).
+- **`project-kata.md`: the agent-loaded how-we-work file.** A new portable section sets what
+  an `AGENTS.md` holds, what it never holds, its size budget (16 KiB cap, 8 KiB target), the
+  lessons file's shape, and how Claude Code chooses between `AGENTS.md` and `CLAUDE.md`
+  (measured on 2.1.322; re-measure on a newer release before relying on a line).
+- **`how-i-work.md` Git operations: PR descriptions.** A pull request or issue description is
+  short and plain enough for a busy reader: problem, what changed, how it was tested, at most
+  one folded block, 350 words each, with the evidence left with the work.
+
 ## 2026-12-17: reviews report what people would hit, and rounds stop on edge cases
 
 - **The reviewer's bar.** `second-vendor-review`'s preamble asked for every defect, ranked. It
