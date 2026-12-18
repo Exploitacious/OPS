@@ -1134,6 +1134,75 @@ header says which event.
   copy. Test: `hooks/foreman-context-selftest.sh`. A template sync
   (`harness-update-scan.sh`) carries `foreman.md` with `core.md`, which points at it.
 
+## `hooks/unarmed-pause-stop.sh`: an announced compaction pause must have been armed
+
+A Stop hook. A thread's compaction is real only when its turn ran `rest-stop prep` and
+`rest-stop arm`, which start the compactor that fires `/compact` once the turn ends. An agent can
+end a turn saying "I'm pausing briefly to save my working notes; the work resumes by itself" or
+"compacting now" without having run either: the pause is then only text, nothing compacts, and
+the thread sits idle while the Operator waits for a pause that never starts. The hook reads the
+turn's final assistant reply and, when it announces a pause for or the start of a compaction or
+rest stop in the agent's own forward-looking voice and the turn armed nothing, blocks the stop
+once: run `rest-stop prep` and `rest-stop arm` now and end the turn, or take the claim out of the
+reply.
+
+- Files: `hooks/unarmed-pause-stop.sh` (the wrapper: exit 0 always, an 8-second limit, only its
+  one block line reaches stdout), `hooks/unarmed-pause-stop.py` (the rules; its docstring has the
+  reasoning), `hooks/unarmed-pause-stop-selftest.sh` (the cases, run through the wrapper; CI picks
+  it up by the `hooks/*-selftest.sh` glob), `hooks/unarmed-pause-stop-corpus.tsv` (labeled
+  synthetic sentences the selftest judges as labeled, and which must reach every rule family).
+- Applies only to a main T3 thread on the card route: a Claude session with `$CARD_THREAD` or
+  `$T3CODE_THREAD_ID` (not a `thread:delegated-task:` or `thread:provider:` child),
+  `CC_THREAD_CARD` not 0, an executable `rest-stop` beside the hook, no `agent_id` in the payload,
+  and `bin/lane-class` not saying `t3-lane` or `agent-lane`. This is the test `context-watch.sh`
+  (`rest_stop_thread` and `compact_route`), `session-end` (`card_route`) and `rest-stop`
+  (`lane_class`) already use, so a helper, subagent, delegated lane or workflow lane passes
+  untouched.
+- It also needs the box to be able to self-compact, the same conditions as `context-watch.sh`'s
+  `SELF_COMPACT`: a T3 session (not tmux) on Linux with `setsid`, executable
+  `bin/compact-cycle.sh` and `bin/t3-api.sh`, and a readable, non-empty harness token
+  (`$OPS_T3_TOKEN_FILE`, default `~/.config/ops/t3-harness.token`). Without them `context-watch.sh`
+  tells the Operator to run `/compact` by hand, so the hook stays silent rather than ask the agent
+  to arm a compaction the box cannot run.
+- An announcement is a sentence whose subject is the agent ("I'm", "we're", "this thread", "this
+  session"), or that opens with the verb, saying it is compacting now, pausing to compact or clear
+  its working memory or save its notes, taking a rest stop, or that a compaction is armed,
+  underway, requested or "can go ahead". Not announcements: discussion ("why compactions fail"),
+  a wait ("I'm pausing here until you answer"), the past ("this thread compacted earlier"), a
+  denial ("I'm not compacting yet"), a plan ("then I compact", "once the review is in") and
+  another party's words. Quoted wording, code, block quotes and table rows are dropped first. The
+  rule list is `ANNOUNCE` in the helper, one family per phrasing. The rules were fitted to one
+  harness's agent wording, so a team whose agents phrase a pause differently will see misses
+  (never a block on its own, since a miss only means the hook stays silent); add a family and a
+  corpus row for each phrasing you meet, and check any change with the selftest.
+- "Armed in this turn" is any of: (a) a Bash call in the turn that ran `rest-stop arm` (or
+  `compact-cycle.sh`) whose result has `Armed: <resume> (arm record <path>).` plus `END YOUR TURN
+  NOW`, or `OK compactor spawned` plus `END YOUR TURN NOW`; (b) `$RUNDIR/arm-<key>.json` names this
+  thread and its `armed_at` is under 30 minutes old (an armed cycle that has neither fired nor
+  stood down, which covers a wake-up turn that only says the cycle fires); (c) a live compactor
+  lock `$RUNDIR/<key>.lock` (`compact-cycle.sh` `lock_state`: the owner pid and start time still
+  match, or no owner file and under 1,500 s old), which covers the hand-run legacy route. `RUNDIR`
+  is `$CC_CYCLE_RUNDIR` or `~/.claude-compact-cycle`. A refused arm, `rest-stop prep` alone, an
+  arm in an earlier turn with no record left, an arm inside a subagent, and the success lines
+  echoed by a `Read` all count as not armed. Every doubt errs toward allowing. The 30 minutes and
+  the 1,500 seconds are `BATON_FRESH_S` in `context-watch.sh` and `LOCK_NO_OWNER_MAX_S` in
+  `compact-cycle.sh`; change them together.
+- Never loops: a stop that is already the retry (`stop_hook_active`) passes, and a second Stop in
+  the same turn passes (a turn hash under `$OPS_STATE_DIR/unarmed-pause-stop/<session>.json`,
+  pruned after 7 days).
+- Fails open: a bad transcript, an unreadable payload, an unwritable state dir, a missing python3
+  or a timeout allow the stop and write one line to `$OPS_STATE_DIR/unarmed-pause-stop.log`
+  (default `~/.local/state/ops/`) and one to stderr, so the Stage-1 registration has no
+  `2>/dev/null`: the stderr line is the signal that the check did not run. A hook that errored and
+  blocked anyway would leave a thread that cannot end its turn. The log records each block by
+  session, thread and rule family only, never reply text, because a reply can hold a credential in
+  any format; it is cut to its newest half past 256 KB.
+- Off: `UNARMED_PAUSE_STOP=0` or `CC_THREAD_CARD=0` in the hook's environment (the second turns the
+  whole card route off). `UNARMED_PAUSE_STOP_NOW` pins the clock for the selftest only.
+- Claude Code only, like `report-lint` and `askuser-cancel`: it reads Claude Code's transcript
+  shape. The Stage-1 `settings.json` registers it on Stop behind a `test -x` guard with a 10 second
+  timeout, so it runs once this checkout ships the file.
+
 ## `origin-private-check`: the push gate
 
 `origin-private-check [dir]` exits 0 only when every push URL of the repo's
