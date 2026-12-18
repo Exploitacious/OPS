@@ -88,29 +88,42 @@ current task allows.
   exception: the drift gate FAILs on a banned or retired model id (checks 15
   and 15b) and edits nothing.
 
+## How to hurt yourself here
+
+The mistakes that have done real damage in this tree, each with how it happens
+and the safe way instead. A style preference is not one.
+
+1. **Racing the shared checkout.** `~/OPS` is one working tree that every
+   session on the box uses, and memory and batons are committed to its trunk
+   all day. A `git checkout`, `stash`, `reset` or rebase there rewrites files
+   under another session. Branch work goes in a worktree; in the shared tree
+   you only add, commit your own paths, and fast-forward.
+2. **Killing by pattern.** Never `pkill -f`, `pgrep -f` or `killall` on a name:
+   your own shell and sibling lanes carry the same strings in their arguments,
+   and in the harness OPS is ported from this killed the caller over a hundred
+   times. Kill a PID you recorded, or use `.claude-config/bin/safe-pkill`.
+3. **Testing a deleter for real.** A test of anything that deletes or moves
+   files stubs the deleter and runs under `.claude-config/bin/sandbox-run`. In
+   the harness OPS is ported from, one sweep ran the real deleter and wiped
+   most of a home directory. The suite starts with the sandbox guard, and
+   `verify-ops.sh` check 24 fails one that names a destructive tool without it.
+4. **Publishing the private layer.** The template is public. Nothing from
+   `CONTEXT/`, `.claude-memory/`, `.claude-handoffs/`, `NOTES/`,
+   `DELIVERABLES/`, or `PROJECTS/` crosses into it, and a private copy is never
+   published: they hold the Operator's identity and work. Port the mechanic
+   and rewrite it ([CONTRIBUTING.md](CONTRIBUTING.md)); never paste the file.
+
 ## Invariants and bans
 
 - Never write `~/.claude/settings.json`: on a linuxploitacious host it is a
   symlink into that tracked checkout, and a local edit fails its next
   `git pull --ff-only` whenever upstream changed the same file.
-- Never publish a private copy or anything from `CONTEXT/`, `.claude-memory/`,
-  `.claude-handoffs/`, `NOTES/`, `DELIVERABLES/`, or `PROJECTS/`: they hold
-  the Operator's identity and work.
 - `CONTEXT/core.md` stays under 15,360 bytes (`verify-ops.sh` check 16): every
   session and lane pays for it on every turn. `CONTEXT/foreman.md` stays under
   8,192 bytes: the foreman-context hook prints a larger file as nothing, so
   the main thread would fall back to reading it by hand.
 - No root `CLAUDE.md`. With one present, Claude Code reads it instead of this
   file and skips every `AGENTS.md` in the repos under `PROJECTS/`.
-- Never race the shared checkout. `~/OPS` is one working tree that every
-  session on the box uses, and memory and batons are committed to its trunk
-  all day. A `git checkout`, `stash`, `reset` or rebase there rewrites files
-  under another session. Branch work goes in a worktree; in the shared tree you
-  only add, commit your own paths, and fast-forward.
-- Never kill by pattern. No `pkill -f`, `pgrep -f` or `killall` on a name:
-  your own shell and sibling lanes carry the same strings in their arguments,
-  and in the harness OPS is ported from this killed the caller over a hundred
-  times. Kill a PID you recorded, or use `.claude-config/bin/safe-pkill`.
 
 ## Every surface
 
@@ -134,6 +147,25 @@ walk this list:
 - **Docs and the way back.** `DEPLOYMENT.md`, `.claude-config/bin/README.md`,
   and the skill that names the changed thing; and if you added a way to turn
   something on, the way to turn it off.
+
+## Glossary
+
+Use these words, each with this meaning, in every message, brief and doc:
+
+- **foreman**: the main thread; it scopes, briefs, decides and checks.
+- **lane**: a subagent with its own context, given a brief, returning a report.
+- **thread**: one T3 Code conversation. **turn**: one request-to-reply cycle in
+  it.
+- **box**: a machine or container that runs sessions.
+- **seat**: one Claude subscription login.
+- **memory pool**: the git-synced folder of memory entries for one working
+  directory.
+- **baton**: the handoff file a paused or moved session leaves.
+- **package**: one finished, verified body of work sent to the reviewer.
+- **pin**: a model, effort or version fixed in settings.
+- **gate**: `verify-ops.sh`. **guard**: a PreToolUse hook that can block a
+  call.
+- **the Operator**: the person who owns this copy of OPS.
 
 ## Where to look
 

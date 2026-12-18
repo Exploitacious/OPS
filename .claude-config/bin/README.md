@@ -1463,8 +1463,8 @@ things are done in this thread, and who set each hold.
   else `$T3CODE_THREAD_ID`; no cwd or session fallback), in the file-name form
   `compact-cycle.sh` uses. No key: every command exits 5. Every write is locked
   (fcntl on a sibling `.lock`), atomic (temp file, fsync, rename), stamped from the
-  tool's clock, and refused when the text matches a secret shape (the patterns of
-  `secrets-scan.sh`, mirrored).
+  tool's clock, and refused when the text matches a secret shape (`lib/secret_shapes.py`,
+  the patterns of `secrets-scan.sh`, mirrored).
 - Main thread only. A write exits 7 when `lane-class --self` names a lane; an
   in-process helper (a hook payload with `agent_id`) shares its main thread's thread
   id, so `hooks/git-guard.sh` blocks its `card` writes and every `rest-stop` there.

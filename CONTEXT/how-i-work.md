@@ -181,6 +181,27 @@ Conventional Commits use `<type>(<scope>): <imperative summary>`, a subject
 of 50 characters when possible and 72 at most, no trailing period, a body
 only when the why is not obvious, and no AI attribution.
 
+PR descriptions. Every pull request description and issue text, in your own
+repos and in anyone else's, is short and plain enough for a busy reader to
+follow in minutes. The visible part is 350 words at most: the issue link where
+there is one; the problem in two or three sentences (what a person sees go
+wrong, or what is missing); what the change does in one sentence, plus one
+small "Today / With this change" table when a before-and-after makes the
+point; how it was tested in three bullets at most (where, what happened, that
+the automated tests pass); one to three captioned screenshots when the change
+is visible; and up to three bullets worth knowing before merge (a limit, a
+follow-up, a risk). At most one folded `<details>` block, also 350 words at
+most, carries what the destination repo's conventions ask for or a careful
+reviewer needs. A small change gets a small description: the problem, the fix
+and the test, with no headings. Use plain words: say what a thing is before
+using its name, leave out internal labels, round numbers and lane or harness
+names, and name a function, command or setting only where a reader needs it to
+find the change. A number or a claim appears once, and every sentence is still
+something the evidence shows. The evidence stays with the work (the commit, the
+ticket, the test output); the description does not recite it. Why: a
+description a reviewer cannot read in minutes gets skimmed, and the risk in it
+goes unseen.
+
 For an eligible green `MERGEABLE` PR, use `gh pr merge --squash` and report
 the SHA. Never add `--delete-branch`: worktrees share a ref store and that
 flag can rotate another session's checkout. `.claude-config/bin/branch-gc`

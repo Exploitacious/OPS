@@ -550,6 +550,190 @@ Four files to read. Everything else is on demand.
 
 ---
 
+## The agent-loaded how-we-work file
+
+Rule 1's how-we-work slot has a second reader when the repo is worked on by
+coding agents: every session opened in the repo loads that file on every turn,
+right after `core.md`. It is the repo's own core, and the same shape applies:
+rules a session needs every turn, each stated once, with everything
+situational reachable through a table. The rules above still govern the file's
+role (Rule 1, the README boundary, Rules 4 and 5); this section adds what an
+agent-loaded file needs that a human-read CONTRIBUTING.md does not: a content
+class test and a hard size budget, which for this one file replaces Rule 6's
+soft cap.
+
+### Which file
+
+`AGENTS.md` holds the content, and beside it sits a `CLAUDE.md` whose only
+line is `@AGENTS.md`. Other agents (Codex, OpenCode) read only `AGENTS.md`, so
+a repo whose rules live only in `CLAUDE.md` is worked on by them without the
+rules. Convert with `git mv CLAUDE.md AGENTS.md`, then add the one-line
+`CLAUDE.md`, so blame survives. Never keep content in `CLAUDE.md`, and never
+set `claude-md-and-agents-md`, which would load the pointer's target twice.
+
+How Claude Code chooses, measured on 2.1.322 (2026-11-10) with marker files in
+headless runs (a T3 Code thread is one too). Re-measure on a newer release
+before relying on a line here:
+
+- One `CLAUDE.md` anywhere from the session's directory upward switches the
+  whole session to `CLAUDE.md` files, and every bare `AGENTS.md` is skipped.
+  So inside a repo, every `AGENTS.md`, nested ones included, has its pointer
+  beside it.
+- The pointer's import is followed only when the pointer sits at or below the
+  directory the session started in. Start sessions at the repo root, as T3
+  Code does: a session started in a subfolder, or in a repo beneath a folder
+  that holds only a pointer, reads the line `@AGENTS.md` and nothing else.
+- A bare `AGENTS.md` loads when no `CLAUDE.md` is on the path, from folders
+  above the repo too, but only with user settings loaded.
+
+So a folder whose rules must reach the repos beneath it keeps a bare
+`AGENTS.md` and no `CLAUDE.md`: a harness copy's root is the example (its
+`AGENTS.md` says "No root `CLAUDE.md`"). Those rules reach only repos that
+carry no `CLAUDE.md` of their own. An upstream clone that ships its own
+`CLAUDE.md` gets your rules as a git-ignored `CLAUDE.local.md` at its root,
+which loads whenever the session loads the `local` setting source (T3 Code
+passes `--setting-sources=user,project,local`; a run with only `project,user`
+skipped it). Symlinked `.claude/rules/*.md` files are ignored; real ones load.
+
+A symlink (`CLAUDE.md` linked to `AGENTS.md`) loaded in every layout tested,
+and is the fallback where the pointer does not; it is not the default because
+a Windows clone without symlink support turns it into a text file holding one
+word.
+
+### What it holds
+
+Write it to the agent as a peer who is about to change this repo: what the
+thing is, who relies on it, and what the owner cares about, in plain sentences
+with the reason beside each rule. Defaults with their reasons carry further
+than shouted rules, and the owner's own words, where they have given them,
+belong near the top. The size budget below still holds.
+
+Fixed sections, in this order, so a session finds a rule by heading and a
+missing section is visible. Sections 1, 3, 5, 6 and 8 are required; 2, 4 and 7
+are written when the repo has something real to put in them.
+
+1. **What this repo is**, in a few lines: what it does, who uses it, and what
+   it is not (a "what this is NOT" line stops the most common wrong build).
+   Then what it must never compromise: the two to four things its users rely
+   on, each with its reason, so a change is weighed against them before it is
+   written.
+2. **How to hurt yourself here**: the two or three mistakes that do real damage
+   in this repo, each with how it happens and the safe way instead (killing a
+   process by pattern, writing to the live install, baking a dev URL into a
+   bundle). Hazards only; a style preference is not one.
+3. **Build, test, land**: the exact commands; what to run before pushing, and
+   what never to run locally because CI owns it; what proof a change needs by
+   its kind (a logic or data bug gets a test that fails first, a visual fix
+   gets before and after captures and no test, a config change gets a
+   read-back); what is worth testing here and what is not. Only the branch,
+   review, CI, and deploy gates that differ from `core.md`: core already
+   carries the commit format, the PR rule, the review gate, and the no-bypass
+   rule, and a restated rule drifts from its original (Rule 4).
+4. **Every surface**: the repo's most common defect, written as the list a
+   session walks before calling work done, saying which entries applied. Build
+   it from defects the repo has shipped: a change that worked where it was
+   tested and was missing everywhere else.
+5. **Conventions and taste**: code style, naming, where new files go, and the
+   judgment calls the owner would make, each with its reason and, where one
+   exists, the lint, hook or test that enforces it, by name. Only the deltas
+   from core and this kata. It ends with the way out: when a rule here fights
+   the task, say so, break it if the task needs it, and note why in the PR.
+6. **Invariants and bans**: what a change must never break, each with its
+   one-line why (P1), leading with what removing the rule would break.
+7. **Glossary**: the dozen words this repo uses, one meaning each, and who
+   "you", "we" and "the user" are. Use them in every message and doc; a second
+   name for the same thing is a defect.
+8. **Where to look**: a table routing everything situational. Shape:
+
+   ```markdown
+   | Need                                | Home                                          |
+   | ----------------------------------- | --------------------------------------------- |
+   | Infrastructure, services, env vars  | `README.md`                                   |
+   | Internals, decisions, schemas       | `ARCHITECTURE.md`, component docs by the code |
+   | Runbooks, deep dives, backlog       | `docs/README.md` index                        |
+   | History                             | `CHANGELOG.md`, `git log`                     |
+   | Current state                       | the handoff baton                             |
+   | Gotchas, rulings, dead ends         | `CONTEXT/projects/<project>-lessons.md`       |
+   ```
+
+The test for any line: would a session that never touches this area still
+need it this turn? If not, it is on demand and belongs behind the table.
+
+Two habits from the same file apply to every repo. Most changes need no doc
+change: before adding a paragraph, ask what a maintainer would get wrong
+without it, and when a documented decision changes, rewrite or remove the text
+instead of appending a second account (Rule 5). And plans, research notes and
+agent scratch stay out of the repo's tree: the merged PR is the record of what
+was built.
+
+### What it never holds
+
+- Session history, dated narratives, incident write-ups, shipped logs, resume
+  protocols, per-PR or per-wave state. Homes: `git log`, `CHANGELOG.md`,
+  `docs/archive/`, the handoff baton. Why: a session reads them at most once;
+  this file is read every turn.
+- Reference material: API route inventories, table and schema catalogs,
+  response shapes, environment-variable and retention tables, port maps.
+  Homes: README for the infrastructure surface, the spec slot (allowed to be
+  long), `docs/`, or the code that already defines it. Why: it changes with
+  the code, so the copy drifts (Rule 5), and a session that needs it reads the
+  source anyway.
+- Procedures longer than a command block (a three-phase checklist, a
+  page-build workflow): a `docs/` runbook or a skill, with the one-line rule
+  that invokes it kept under Invariants. Why: a procedure is read when run.
+- Anything `core.md` already says, including this kata's documentation rules;
+  link the section instead of restating it.
+- Private hosts, keys, people, clients, and ticket numbers in a public repo
+  ([core: Memory](core.md#memory-and-where-knowledge-goes)).
+
+### Size budget
+
+Hard cap 16 KiB (16,384 bytes); target 8 KiB. Measure in bytes (`wc -c`),
+which any session can do; at about 4 bytes per token the cap is about 4K
+tokens. Why this number: the file rides every turn behind `core.md`, which
+this repo holds under 15 KiB and which carries the universal rules for all
+work. One repo's delta rules needing more room than the harness's universal
+rules is evidence of reference or history leaking in, not of a complex repo.
+The two files together are re-sent with every tool call, in the foreman and in
+every lane, so a large file is paid for many times a turn. A file over the cap
+is restructured against the class test above, never trimmed by cutting facts:
+every moved block gets a home and a row in Where to look, so nothing useful is
+thrown away.
+
+### Lessons file
+
+The home follows [core: Memory](core.md#memory-and-where-knowledge-goes): the
+repo's own docs by PR when the team reads that tree, else
+`CONTEXT/projects/<project>-lessons.md`, with a one-line pointer from the
+repo's Where to look. Fixed sections: `## Durable lessons` grouped by topic,
+each lesson one paragraph naming the defect it prevents and pointing at the
+commit or PR that holds the narrative; `## Standing rulings`, dated, each with
+its why; `## Dead ends`, each with the new input that would reopen it (P14);
+`## References`. Not in it: active-program state and batons (the handoff
+baton), shipped logs (`CHANGELOG.md`, `git log`), and dated session sections
+appended rather than merged ("2026-09-08 PM", "Folded from ..."): fold a
+lesson into its topic when writing it, because the next reader searches by
+topic, not by date. Soft cap 32 KiB (about 8K tokens): the file is read whole
+once per session that enters the project, not every turn, so it may run twice
+the context file; over that, split by topic (`<project>-<topic>-lessons.md`,
+indexed from the parent) or fold narratives into their lessons.
+
+### The check
+
+Run from the repo root at a pass and before merging a change to the file. The
+harness gate does not sweep project repos, so this is the check.
+
+```bash
+f=AGENTS.md; [ -f CLAUDE.md ] && ! grep -qx '@AGENTS.md' CLAUDE.md && f=CLAUDE.md
+wc -c "$f"                                  # 16384 or less; 8192 is the target
+grep -cE '\b20[0-9]{2}-[01][0-9]-[0-3][0-9]\b|\bPR[ -]?#?[0-9]+|\bWave [0-9]' "$f"
+                                            # dated, per-PR, per-wave lines: target 0
+grep -c '^## ' "$f"                         # the fixed sections, few others
+wc -c ~/OPS/CONTEXT/projects/<project>-lessons.md   # 32768 or less
+```
+
+---
+
 ## Sandboxed-agent git constraint
 
 **Scope: sandboxed agent environments only**: any agent surface
