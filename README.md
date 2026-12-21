@@ -39,8 +39,8 @@ What it gives you, out of the box:
 OPS ships the author's working configuration, not a set of neutral defaults you
 have to assemble yourself. That means:
 
-- **Fixed model tiers** instead of per-task model shopping: Opus 5.5 is the
-  foreman, Sonnet 5.5 every sub-agent's default, Opus 5.5 again for
+- **Fixed model tiers** instead of per-task model shopping: Opus 5.6 is the
+  foreman, Sonnet 5.6 every sub-agent's default, Opus 5.6 again for
   high-criticality lanes, Haiku 5.5 for cheap bounded reads, Fable 5.2 as the
   second mind the foreman consults at set moments (optional: a copy whose plan
   lacks it loses nothing). Effort defaults to `high`, `medium` on Fable, and

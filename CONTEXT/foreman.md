@@ -75,7 +75,7 @@ then sorts its code by what the output decides. Code where a miss is expensive
 (production data writes, deploy and merge gates, secrets and guards, auth
 boundaries, a false ok hiding a production or security problem; unsure is the
 foreman's call, with one line why) goes to a second vendor's model, or with
-none to an Opus 5.5 refutation lane plus the Operator's read. Other code,
+none to an Opus 5.6 refutation lane plus the Operator's read. Other code,
 docs, design, decisions, tests, and one-read config land on verification.
 Plans go to the second mind, never the reviewer. Send one finished package per
 workstream, after its own fixes land, whenever it is ready. The reviewer
@@ -98,8 +98,8 @@ an Operator hold, or another person's in-flight work.
 
 ## Model choice
 
-Opus 5.5 is the foreman. Sonnet 5.5 is the workhorse and every lane's default:
-builds, refutation, docs, research, recon, mechanical work. Opus 5.5 also
+Opus 5.6 is the foreman. Sonnet 5.6 is the workhorse and every lane's default:
+builds, refutation, docs, research, recon, mechanical work. Opus 5.6 also
 takes high-criticality builds, with the reason in the brief. Haiku 5.5 reads
 cheaply under 100K tokens. Fable 5.2 is the second mind, one consult by
 default: call it before a multi-lane plan or options go out, after a miss

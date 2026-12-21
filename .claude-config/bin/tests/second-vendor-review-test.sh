@@ -59,7 +59,7 @@ STUB
 chmod +x "$T/reviewer"
 
 out="$(cd "$R" && env -u OPS_REVIEWER_CMD "$TOOL" --base HEAD~1 --digest "$T/digest.md" 2>&1)"; rc=$?
-[ "$rc" = 3 ] && grep -q 'optional' <<<"$out" && grep -q 'Opus 5.5 refutation lane' <<<"$out" \
+[ "$rc" = 3 ] && grep -q 'optional' <<<"$out" && grep -q 'Opus 5.6 refutation lane' <<<"$out" \
   && ok "unconfigured: exit 3, names the fallback" || bad "unconfigured: rc=$rc: $out"
 
 out="$(cd "$R" && OPS_REVIEWER_CMD="$T/reviewer" "$TOOL" --base HEAD~1 --digest "$T/digest.md" --exclude fixtures --out "$T/res.md" 2>&1)"; rc=$?
@@ -163,7 +163,7 @@ done
 printf '#!/usr/bin/env bash\ncat >/dev/null; : > "%s/late-ran"; sleep 5; echo "late review"\n' "$T" > "$T/late"; chmod +x "$T/late"
 start=$SECONDS
 out="$(cd "$R" && PATH="$T/noto" OPS_REVIEWER_CMD="$T/late" "$TOOL" --base HEAD~1 --digest "$T/digest.md" --timeout 1 --out "$T/noto.md" 2>&1)"; rc=$?
-[ "$rc" = 3 ] && grep -q 'no timeout command' <<<"$out" && grep -q 'Opus 5.5 refutation lane' <<<"$out" \
+[ "$rc" = 3 ] && grep -q 'no timeout command' <<<"$out" && grep -q 'Opus 5.6 refutation lane' <<<"$out" \
   && [ ! -e "$T/late-ran" ] && [ ! -e "$T/noto.md" ] \
   && ok "no timeout command: exit 3, the reviewer is never run unbounded" \
   || bad "no timeout command: rc=$rc after $((SECONDS - start)) s, reviewer ran: $([ -e "$T/late-ran" ] && echo yes || echo no): $out"

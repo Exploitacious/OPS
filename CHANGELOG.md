@@ -4,6 +4,16 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2026-12-21: Opus 5.6 and Sonnet 5.6 replace 5.5
+
+- **Same tiers, new models.** Opus 5.6 is the foreman and high-criticality lane, Sonnet 5.6 every
+  lane's default. The `ops-worker` and `ops-auditor` pins, the `harness-audit.js` judgment lanes,
+  `verify-ops.sh` (check 14's foreman pin and the repin messages), the context-watch window map and
+  the doctrine moved together. Pull linuxploitacious (`ff38bc9` or later) for the Stage-1 pins.
+- **Effort does not carry over.** Claude Code starts 5.6 at medium whatever was saved for 5.5, so
+  Stage-1 saves `high` for the 5.6 ids too. Details and the data-retention note are in
+  `CONTEXT/model-roles.md`, "What changed from 5.5 to 5.6". A pin an owner keeps on 5.5 fails nothing.
+
 ## 2026-12-18: an armed rest stop compacts after a wake and reports every stand-down
 
 - **Re-fire after wakes.** An armed compaction stood down whenever any run started after the

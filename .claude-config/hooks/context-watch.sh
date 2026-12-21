@@ -368,7 +368,7 @@ sid = os.environ["CW_SID"]
 # with the 1M window on every plan; Opus 4.6 and Sonnet 4.6 reach 1M only
 # through their [1m] variant, which the transcript cannot show, so their bare
 # ids get the safe 200K, and LANE_WINDOW_OVERRIDE=1000000 covers a [1m] lane on
-# them; Haiku 4.5 is 200K) and the Sonnet 5.5 release note (1M). Older ids are
+# them; Haiku 4.5 is 200K) and the Sonnet 5.5 and 5.6 release notes (1M). Older ids are
 # pinned nowhere in this harness (CONTEXT/model-roles.md); add a row before
 # running a lane on one. Haiku 5.5's row is a PRICE ceiling, not its window: the
 # model has a native 1M window, but every rate is 5x once a request's prompt
@@ -377,6 +377,7 @@ sid = os.environ["CW_SID"]
 # text names a ceiling, not a hard window.
 LANE_WINDOWS = {
     "claude-fable-5-1": 1_000_000, "claude-fable-5": 1_000_000,
+    "claude-sonnet-5-6": 1_000_000, "claude-opus-5-6": 1_000_000,
     "claude-sonnet-5-5": 1_000_000, "claude-sonnet-5": 1_000_000,
     "claude-opus-5-5": 1_000_000, "claude-opus-5": 1_000_000,
     "claude-opus-4-8": 1_000_000, "claude-opus-4-7": 1_000_000,

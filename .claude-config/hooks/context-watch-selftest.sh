@@ -610,7 +610,7 @@ chk "lane A fires (session sameS)"            'lane] Reminder'  "$(run_lane post
 chk "lane B same session still fires"         'lane] Reminder'  "$(run_lane posttool 600000 sameS aidB $M1)"
 # (6) The model-to-window map: every 1M row is silent at 599K and wraps at 800K;
 # the 200K rows remind at 120K and wrap at 160K.
-for m in claude-fable-5-1 claude-sonnet-5-5 claude-opus-5-5 claude-opus-4-8; do
+for m in claude-fable-5-1 claude-sonnet-5-6 claude-opus-5-6 claude-sonnet-5-5 claude-opus-5-5 claude-opus-4-8; do
   chk "map: $m silent at 599K"   EMPTY           "$(run_lane posttool 599000 m-$m a-$m-s "$m")"
   chk "map: $m wraps at 800K"    'lane] Wrap up' "$(run_lane posttool 800000 m-$m a-$m-w "$m")"
 done
