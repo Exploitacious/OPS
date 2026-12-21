@@ -39,7 +39,7 @@ Opus 5.6, Sonnet 5.6, and Fable 5.2 run with a 1M-token window; the 4.6-era ids 
 
 Opus 5.6 and Sonnet 5.6 replaced Opus 5.5 and Sonnet 5.5 in every role on 2026-12-21, at the same prices, 1M window and 128K output cap. What an id swap alone misses:
 
-- Saved effort does not carry over between generations and both models default to `medium`, so the Stage-1 settings carry their own `modelSettings` entries at `high` for the 5.6 ids. The 5.5 entries stay for open threads and the fallback below.
+- Saved effort does not carry over between generations and both models default to `medium`, so the Stage-1 settings carry their own `modelSettings` entries for the 5.6 ids. That shared file saves `xhigh` for both, its maintainer's own level; the default here stays `high`, and a team holds it with `modelSettings` in managed settings, which outrank a saved level. On your own machine, save the level you want with `/effort`. The 5.5 entries stay for open threads and the fallback below.
 - Opus 5.6 needs 30-day data retention. An organization on zero data retention gets a 400: point the Opus pins back at `claude-opus-5-5[1m]` there.
 - A safety refusal can fall back to a 5.5 model (or older), and nothing here pins 5.5 any more; a pin an owner keeps on 5.5 still works and fails no check.
 - Opus 5.6 follows a writing-style rule literally where 5.5 mostly did not, so a terse rule in a prompt or doctrine file bites harder.

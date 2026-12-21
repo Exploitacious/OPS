@@ -11,7 +11,8 @@ prehistory is deliberately not part of it.
   `verify-ops.sh` (check 14's foreman pin and the repin messages), the context-watch window map and
   the doctrine moved together. Pull linuxploitacious (`ff38bc9` or later) for the Stage-1 pins.
 - **Effort does not carry over.** Claude Code starts 5.6 at medium whatever was saved for 5.5, so
-  Stage-1 saves `high` for the 5.6 ids too. Details and the data-retention note are in
+  Stage-1 saves a level for the 5.6 ids too (`xhigh`, its maintainer's own; the default here
+  stays `high`, which a team holds through managed settings). Details and the data-retention note are in
   `CONTEXT/model-roles.md`, "What changed from 5.5 to 5.6". A pin an owner keeps on 5.5 fails nothing.
 
 ## 2026-12-18: an armed rest stop compacts after a wake and reports every stand-down
