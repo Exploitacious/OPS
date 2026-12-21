@@ -483,13 +483,13 @@ check_ship_gate() {
   [ -z "$bad" ] && ok "ship gate: README present, no build markers" || fail "ship gate:$bad"
 }
 
-# 14. Session pin (CONTEXT/model-roles.md: Opus 5.5 is the foreman). The
+# 14. Session pin (CONTEXT/model-roles.md: Opus 5.6 is the foreman). The
 # top-level "model" key is what boots. WARN, never FAIL: an Operator may pin
 # another tier on purpose, and the pin lives in the Stage-1 file OPS never
 # writes, so a different pin is a nudge, not a gate. The Haiku pin and every
 # banned or retired id are FAILs in checks 15 and 15b. Same deployed-then-
 # stage-1 settings fallback as check_autonomy_settings.
-OPS_FOREMAN_PIN="claude-opus-5-5[1m]"
+OPS_FOREMAN_PIN="claude-opus-5-6[1m]"
 check_model_policy() {
   local settings="$HOME/.claude/settings.json" pin
   [ -f "$settings" ] || settings="$HOME/linuxploitacious/claude/.claude/settings.json"
@@ -554,8 +554,8 @@ OPS_MODEL_KEY="(^|[^[:alnum:]_])[\"'\`]?model[\"'\`]?[[:space:]]*:[[:space:]]*[\
 # already spent the budget. Scoped to PINS only (agent frontmatter, Workflow
 # lane objects, the settings files), so the doctrine's own ban text, which must
 # name the id to be readable, never trips its own gate. The id must END at
-# `claude-opus-5` (then `[1m]`, a quote, whitespace, or EOL): Opus 5.5
-# (`claude-opus-5-5[1m]`) is the foreman and allowed, and the earlier bare
+# `claude-opus-5` (then `[1m]`, a quote, whitespace, or EOL): Opus 5.6
+# (`claude-opus-5-6[1m]`) is the foreman and allowed, and the earlier bare
 # prefix match failed every fresh install against the current Stage-1 settings.
 check_opus5_ban() {
   local hits="" f found
@@ -571,7 +571,7 @@ check_opus5_ban() {
   if [ -z "$hits" ]; then
     ok "no claude-opus-5 pins (Opus 5 ban intact)"
   else
-    fail "claude-opus-5 is BANNED but still pinned (repin a foreman or high-criticality pin to $OPS_FOREMAN_PIN, a lane pin to claude-sonnet-5-5[1m]):"$'\n'"$hits"
+    fail "claude-opus-5 is BANNED but still pinned (repin a foreman or high-criticality pin to $OPS_FOREMAN_PIN, a lane pin to claude-sonnet-5-6[1m]):"$'\n'"$hits"
   fi
 }
 
@@ -584,7 +584,7 @@ check_opus5_ban() {
 # scripts skills ship (SKILLS/**/*.js), and the Claude settings files (whole
 # file). Not prose. The id must END at its last digit (then `[1m]`, a quote,
 # whitespace, `}`, or EOL): `claude-sonnet-5` is a bare prefix of the live
-# `claude-sonnet-5-5`, so a prefix match would ban the new default.
+# `claude-sonnet-5-6`, so a prefix match would ban the new default.
 #
 # Haiku: exactly `claude-haiku-5-5` is allowed; every other Haiku id is banned
 # wherever a pin can live. The scan matches WHOLE TOKENS case-insensitively,
@@ -679,7 +679,7 @@ check_retired_model_pins() {
   if [ -z "$hits" ]; then
     ok "no live pin of a retired id (claude-sonnet-5, claude-opus-4-8) or of a Haiku other than $HAIKU_OK"
   else
-    fail "retired or banned id still pinned (repin a retired lane id to claude-sonnet-5-5[1m] and a retired foreman id to $OPS_FOREMAN_PIN; the one allowed Haiku is $HAIKU_OK, named in full; for a Stage-1 settings file, pull linuxploitacious rather than editing it):"$'\n'"$hits"
+    fail "retired or banned id still pinned (repin a retired lane id to claude-sonnet-5-6[1m] and a retired foreman id to $OPS_FOREMAN_PIN; the one allowed Haiku is $HAIKU_OK, named in full; for a Stage-1 settings file, pull linuxploitacious rather than editing it):"$'\n'"$hits"
   fi
 
   settings="$(_ops_settings_files)"

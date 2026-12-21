@@ -69,7 +69,7 @@ case "$LANE_CLASS" in
 esac
 
 # --- worker posture ---
-gate="Sonnet 5.5 default lane · Opus 5.5 foreman and high-criticality lanes"
+gate="Sonnet 5.6 default lane · Opus 5.6 foreman and high-criticality lanes"
 
 # --- config posture (parse flat keys from the resolved settings.json) ---
 val() { grep -iE "\"$1\"[[:space:]]*:" "$SETTINGS" 2>/dev/null | head -1 | sed -E 's/.*:[[:space:]]*//; s/[",]//g; s/[[:space:]]*$//'; }

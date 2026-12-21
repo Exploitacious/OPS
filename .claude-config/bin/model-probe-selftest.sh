@@ -58,12 +58,12 @@ reset() {
   cat > "$SETTINGS" <<'JSON'
 {
   "env": {
-    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5[1m]",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5[1m]",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-6[1m]",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-6[1m]",
     "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5",
-    "CLAUDE_CODE_SUBAGENT_MODEL": "claude-sonnet-5-5[1m]"
+    "CLAUDE_CODE_SUBAGENT_MODEL": "claude-sonnet-5-6[1m]"
   },
-  "model": "claude-opus-5-5[1m]"
+  "model": "claude-opus-5-6[1m]"
 }
 JSON
   unset MOCK_REJECT MOCK_QUOTA MOCK_SLEEP OPS_MODEL_PROBE_TIMEOUT 2>/dev/null || true
@@ -88,8 +88,8 @@ reset
 probe --list
 chk "--list exits 0"                     "$([ "$RC" = 0 ]; echo $?)"
 chk "--list makes no CLI call"           "$([ ! -e "$MOCK_RECORD" ]; echo $?)"
-chk "--list groups keys per id"          "$(printf '%s' "$OUT" | grep -qF 'pinned  claude-sonnet-5-5[1m]  (ANTHROPIC_DEFAULT_SONNET_MODEL, CLAUDE_CODE_SUBAGENT_MODEL)'; echo $?)"
-chk "--list puts the session pin first"  "$(printf '%s' "$OUT" | grep 'pinned' | head -1 | grep -qF 'claude-opus-5-5[1m]  (model, ANTHROPIC_DEFAULT_OPUS_MODEL)'; echo $?)"
+chk "--list groups keys per id"          "$(printf '%s' "$OUT" | grep -qF 'pinned  claude-sonnet-5-6[1m]  (ANTHROPIC_DEFAULT_SONNET_MODEL, CLAUDE_CODE_SUBAGENT_MODEL)'; echo $?)"
+chk "--list puts the session pin first"  "$(printf '%s' "$OUT" | grep 'pinned' | head -1 | grep -qF 'claude-opus-5-6[1m]  (model, ANTHROPIC_DEFAULT_OPUS_MODEL)'; echo $?)"
 
 # 2. All answer: exit 0, each distinct id probed exactly once, nothing written.
 reset
@@ -103,12 +103,12 @@ chk "HOME byte-identical after a probe"  "$([ "$before" = "$after" ]; echo $?)"
 # 3. A rejected id: FAIL line, exit 1, settings untouched (no pin rewrite).
 reset
 before="$(snapshot)"
-MOCK_REJECT="claude-opus-5-5[1m]" probe
+MOCK_REJECT="claude-opus-5-6[1m]" probe
 after="$(snapshot)"
 chk "rejected id -> exit 1"              "$([ "$RC" = 1 ]; echo $?)"
-chk "rejected id -> FAIL line"           "$(printf '%s' "$OUT" | grep -qF 'FAIL    claude-opus-5-5[1m]'; echo $?)"
+chk "rejected id -> FAIL line"           "$(printf '%s' "$OUT" | grep -qF 'FAIL    claude-opus-5-6[1m]'; echo $?)"
 chk "rejected id -> HOME byte-identical" "$([ "$before" = "$after" ]; echo $?)"
-chk "pin still the original value"       "$([ "$(jq -r .model "$SETTINGS")" = 'claude-opus-5-5[1m]' ]; echo $?)"
+chk "pin still the original value"       "$([ "$(jq -r .model "$SETTINGS")" = 'claude-opus-5-6[1m]' ]; echo $?)"
 
 # 4. Quota-shaped refusal and timeout are UNSURE, not FAIL.
 reset
@@ -144,9 +144,9 @@ chk "--force is rejected (exit 2)"       "$([ "$RC" = 2 ]; echo $?)"
 # 8. Probe the selected profile, not another account's default settings.
 reset
 mkdir -p "$TH/other-profile"
-printf '%s\n' '{"model":"claude-sonnet-5-5[1m]"}' > "$TH/other-profile/settings.json"
+printf '%s\n' '{"model":"claude-sonnet-5-6[1m]"}' > "$TH/other-profile/settings.json"
 CLAUDE_CONFIG_DIR="$TH/other-profile" probe --list
-chk "--list reads the active profile" "$(printf '%s' "$OUT" | grep -qF 'claude-sonnet-5-5[1m]' && ! printf '%s' "$OUT" | grep -qF 'claude-opus-5-5'; echo $?)"
+chk "--list reads the active profile" "$(printf '%s' "$OUT" | grep -qF 'claude-sonnet-5-6[1m]' && ! printf '%s' "$OUT" | grep -qF 'claude-opus-5-6'; echo $?)"
 CLAUDE_CONFIG_DIR="$TH/missing-profile" probe --list
 chk "missing active profile -> exit 2 (no fallback)" "$([ "$RC" = 2 ]; echo $?)"
 

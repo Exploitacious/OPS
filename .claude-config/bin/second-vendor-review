@@ -8,7 +8,7 @@
 # deploy and merge gates, secrets and guards, auth and tenant boundaries,
 # anything that can report a real problem as ok) to a model from another
 # vendor, whose blind spots the Claude builder lanes do not share. Without one,
-# that code gets an Opus 5.5 refutation lane plus the Operator's own read
+# that code gets an Opus 5.6 refutation lane plus the Operator's own read
 # instead; this script is only the hand-off when a second vendor exists.
 #
 # What it does: builds one packet (a fixed reviewer preamble, your digest, the
@@ -100,7 +100,7 @@ done
 # Checked before any git work so an unconfigured copy says so first: this is
 # the optional path, and the fallback is the Opus refutation lane, not an error.
 if [ "$DRY" = 0 ] && [ -z "${OPS_REVIEWER_CMD:-}" ]; then
-  die 3 "OPS_REVIEWER_CMD is not set. This reviewer is optional: without a second vendor, expensive-miss code gets an Opus 5.5 refutation lane plus the Operator's read (CONTEXT/how-i-work.md, Review pickup)."
+  die 3 "OPS_REVIEWER_CMD is not set. This reviewer is optional: without a second vendor, expensive-miss code gets an Opus 5.6 refutation lane plus the Operator's read (CONTEXT/how-i-work.md, Review pickup)."
 fi
 # The reviewer runs under a timeout command or not at all. Without one the cap
 # was skipped in silence: a hung reviewer blocked forever and a slow one was
@@ -111,7 +111,7 @@ if [ "$DRY" = 0 ]; then
   for t in timeout gtimeout; do
     command -v "$t" >/dev/null 2>&1 && { TOBIN="$t"; break; }
   done
-  [ -n "$TOBIN" ] || die 3 "no timeout command (timeout or gtimeout) is on PATH, so --timeout cannot be enforced and the reviewer was not run. Install GNU coreutils (macOS: brew install coreutils); until then expensive-miss code gets the fallback, an Opus 5.5 refutation lane plus the Operator's read (CONTEXT/how-i-work.md, Review pickup)."
+  [ -n "$TOBIN" ] || die 3 "no timeout command (timeout or gtimeout) is on PATH, so --timeout cannot be enforced and the reviewer was not run. Install GNU coreutils (macOS: brew install coreutils); until then expensive-miss code gets the fallback, an Opus 5.6 refutation lane plus the Operator's read (CONTEXT/how-i-work.md, Review pickup)."
 fi
 
 REPO="$(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null)" || die 6 "$REPO is not inside a git repository"

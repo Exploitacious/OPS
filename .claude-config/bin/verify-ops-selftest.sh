@@ -43,12 +43,12 @@ stage1_settings() {
   cat <<'JSON'
 {
   "env": {
-    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5[1m]",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5[1m]",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-6[1m]",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-6[1m]",
     "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5",
-    "CLAUDE_CODE_SUBAGENT_MODEL": "claude-sonnet-5-5[1m]"
+    "CLAUDE_CODE_SUBAGENT_MODEL": "claude-sonnet-5-6[1m]"
   },
-  "model": "claude-opus-5-5[1m]",
+  "model": "claude-opus-5-6[1m]",
   "hooks": {
     "SessionStart": [
       { "matcher": "startup|clear", "hooks": [
@@ -105,7 +105,7 @@ new_case shipped
 run model_checks
 chk "shipped tree + Stage-1 settings: 0 fail" "$([ "$FAILS" = 0 ]; echo $?)"
 chk "shipped tree + Stage-1 settings: 0 warn" "$([ "$WARNS" = 0 ]; echo $?)"
-chk "Opus 5.5 pins do not trip the Opus 5 ban" "$(printf '%s' "$OUT" | grep -q 'OK:   no claude-opus-5 pins'; echo $?)"
+chk "Opus 5.6 pins do not trip the Opus 5 ban" "$(printf '%s' "$OUT" | grep -q 'OK:   no claude-opus-5 pins'; echo $?)"
 chk "exact Haiku 5.5 pin accepted"             "$(printf '%s' "$OUT" | grep -q 'OK:   Haiku pin set'; echo $?)"
 run check_sessionstart_matchers
 chk "session-work-init on resume|compact is not heavy" "$([ "$WARNS" = 0 ] && [ "$FAILS" = 0 ]; echo $?)"
@@ -156,9 +156,9 @@ set_settings '.model = "claude-opus-4-8[1m]"'
 run model_checks
 chk "settings model claude-opus-4-8[1m] -> FAIL (15b) + WARN (14)" "$([ "$FAILS" = 1 ] && [ "$WARNS" = 1 ]; echo $?)"
 new_case live-sonnet
-printf -- '---\nname: x\nmodel: claude-sonnet-5-5[1m]\n---\n' > "$OPS/.claude-config/agents/x.md"
+printf -- '---\nname: x\nmodel: claude-sonnet-5-6[1m]\n---\n' > "$OPS/.claude-config/agents/x.md"
 run check_retired_model_pins
-chk "agent model claude-sonnet-5-5[1m] passes (boundary match)" "$([ "$FAILS" = 0 ]; echo $?)"
+chk "agent model claude-sonnet-5-6[1m] passes (boundary match)" "$([ "$FAILS" = 0 ]; echo $?)"
 
 # 5. Haiku: the earlier tripwire value, a missing key, a suffix, a banned id,
 # and the bare alias all FAIL; the exact id on a workflow stage passes.
@@ -189,7 +189,7 @@ chk "workflow model 'claude-haiku-5-5' passes" "$([ "$FAILS" = 0 ]; echo $?)"
 
 # 6. A different session pin is a nudge (WARN), never a gate.
 new_case other-pin
-set_settings '.model = "claude-sonnet-5-5[1m]"'
+set_settings '.model = "claude-sonnet-5-6[1m]"'
 run check_model_policy
 chk "non-foreman session pin -> WARN, not FAIL" "$([ "$WARNS" = 1 ] && [ "$FAILS" = 0 ]; echo $?)"
 

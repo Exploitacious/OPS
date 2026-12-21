@@ -236,7 +236,7 @@ the expensive kind).
   Claude builder lanes do not share. `.claude-config/bin/second-vendor-review`
   is the optional hand-off: one packet (digest plus diff) piped to the CLI in
   `OPS_REVIEWER_CMD`, the result in a file.
-- **No second vendor (OPS rule):** that same code gets an Opus 5.5
+- **No second vendor (OPS rule):** that same code gets an Opus 5.6
   refutation lane (`ops-auditor` with `model: "opus"`, the reason in the
   brief) plus the Operator's own read of the diff before it merges. Neither
   alone replaces the second vendor's independence; together they are the
@@ -248,7 +248,7 @@ the expensive kind).
   docs, decisions, and Operator rulings recorded as config; front-end content
   and styling; tests-only changes, config checkable in one read, generated
   files, lockfiles, fixtures; live-incident hotfixes (their code rides the
-  next review). A Sonnet 5.5 refutation lane (`ops-auditor`) is for a claim
+  next review). A Sonnet 5.6 refutation lane (`ops-auditor`) is for a claim
   in this bucket the foreman cannot probe cheaply, not a standing pass.
 
 Plans go to the second mind, never the reviewer. Before the first build lane
@@ -316,7 +316,7 @@ one-line reason; a point raised again without new evidence stays declined. A
 third round on one workstream first takes a shape check from the second mind
 ([model-roles.md](model-roles.md), its after-a-miss moment): one question, "is
 this converging, or is the design wrong?", and its one-line answer goes into
-the third round's digest. A copy without the consult model has Opus 5.5 answer
+the third round's digest. A copy without the consult model has Opus 5.6 answer
 it. Rounds are not capped, because later rounds do catch real defects; the
 rule ends the loop in which each pass raises new edge cases on code that never
 changed (in the week before that measurement, about one workstream in twelve

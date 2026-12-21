@@ -138,10 +138,10 @@ Review and merge belong to the foreman: `CONTEXT/foreman.md`.
 
 ## Models
 
-Effort defaults to high on Opus 5.5, Sonnet 5.5 and Haiku 5.5 and to medium on
+Effort defaults to high on Opus 5.6, Sonnet 5.6 and Haiku 5.5 and to medium on
 Fable 5.2, never max on any Claude model. Defaults only: the foreman sets a
 thread's or lane's effort, low to xhigh, when the work needs it. Banned
-everywhere: Opus 5 (the exact id `claude-opus-5`, not 5.5) and every Haiku
+everywhere: Opus 5 (the exact id `claude-opus-5`, not 5.6) and every Haiku
 except Haiku 5.5 (`claude-haiku-5-5`, the exact id); the
 `ANTHROPIC_DEFAULT_HAIKU_MODEL` pin never comes out. Sonnet 5 and Opus 4.8
 are retired. Honor the Operator's session model and effort; never restore an

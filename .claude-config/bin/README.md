@@ -212,7 +212,7 @@ digest, the diff stat, and `git diff <base>...HEAD` without lock files or
 `--exclude` paths), pipes it to the command in `OPS_REVIEWER_CMD`, and writes
 the result to a file. The command runs in an empty scratch directory, so the
 reviewer sees the packet and never your tree. Without `OPS_REVIEWER_CMD` it
-exits 3 and names the fallback (an Opus 5.5 refutation lane plus the
+exits 3 and names the fallback (an Opus 5.6 refutation lane plus the
 Operator's read). Nothing runs it on its own.
 
 The preamble states the review bar (`CONTEXT/how-i-work.md`, Review pickup):
