@@ -292,12 +292,13 @@ In order:
     brings copies that are already installed current: it never installs a
     first one, never creates the env file and never enables or starts the
     timer, so an update never starts the settle on a box by itself.
-12. **Link the agent browser's commands** (Linux): `agent-browser`, `pkc` and
-    `agent-browser-view` into `~/.local/bin`, so an agent's shell finds them
-    as bare commands. A file or link of your own already at one of those paths
-    is left alone with a warning; only a missing link is made. Links are all
-    deploy does: the browser itself is the per-box step under "Agent browser"
-    below.
+12. **Link the agent browser's and the shared desktop's commands** (Linux):
+    `agent-browser`, `pkc`, `agent-browser-view` and `adesk` into
+    `~/.local/bin`, so an agent's shell finds them as bare commands. A file or
+    link of your own already at one of those paths is left alone with a
+    warning; only a missing link is made. Links are all deploy does: the
+    browser and the desktop are the per-box steps under "Agent browser" and
+    "Shared desktop" below.
 
 On a host where a T3 Code runtime is present, deploy ends with a pointer to the
 one-time browser setup ("T3 Code hosts" below); it never runs it.
@@ -322,8 +323,9 @@ CLI reads as step 9); and a Git Bash pin plus the guard self-test (its
 is slow under Git Bash).
 
 **Windows parity gap:** the root wrapper is Linux-only (a root/user lock is
-meaningless on single-user Windows). So is the agent browser (step 12 and
-"Agent browser" below): it needs Linux pidfds and Xvfb.
+meaningless on single-user Windows). So are the agent browser and the shared
+desktop (step 12, "Agent browser" and "Shared desktop" below): they need Linux
+pidfds, Xvfb and Wayland.
 
 ### Agent browser (Linux, one step per box)
 
@@ -383,6 +385,30 @@ to the original Serve command for each of those routes. Then run
 three links in `~/.local/bin`. A rerun of `deploy.sh` makes the links again;
 move a file of your own to each path to keep them out. The sign-in guard
 needs no step: with no live browser it allows everything.
+
+### Shared desktop (Linux x86_64, one step per box)
+
+A Linux desktop that agents drive with `adesk` and the owner can open in a
+browser: for a native or multi-window program, for motion and layout judged
+live, and for short clips an agent puts in its reply
+(`.claude-config/bin/README.md`, section `adesk`). Deploy only links the
+command (step 12). A box that wants it runs, once and again after an update:
+
+```bash
+adesk install                # about 80 MB of apt packages, three user services and one root socket; asks for sudo
+adesk status                 # what runs, and whether the owner can open it
+```
+
+It needs a systemd user session that outlives the login (`loginctl
+enable-linger`), and `agent-browser install` for its Chrome build. Tested on
+Ubuntu 26.04 and Debian 13, also in an unprivileged container. It opens
+nothing on the local network and uses about 200 MB while idle.
+
+Agents have it from there. Opening it from the owner's own devices is the
+owner's choice: sign in to Tailscale, `adesk publish`, then `adesk allow
+<device>` for each device (one list with the agent browser's view).
+`adesk unpublish` takes it back. The removal steps end the `adesk` section of
+`.claude-config/bin/README.md`.
 
 ### Verifying Stage 2
 

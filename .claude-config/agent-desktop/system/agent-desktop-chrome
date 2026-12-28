@@ -1,0 +1,7 @@
+# Lets Playwright's Chrome build keep its own sandbox (Ubuntu blocks user namespaces for programs without a profile).
+abi <abi/4.0>,
+include <tunables/global>
+
+profile agent-desktop-chrome @HOME@/.cache/ms-playwright/chromium-*/chrome-linux64/chrome flags=(unconfined) {
+  userns,
+}

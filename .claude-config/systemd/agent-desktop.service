@@ -1,0 +1,28 @@
+[Unit]
+Description=Shared desktop: the headless Sway session the owner and the agents use
+# Installed by `adesk install`. TailRemote and the gate are held up by this unit, so they return after a restart here.
+StartLimitIntervalSec=0
+Upholds=tailremote-host.service adesk-gate.service
+
+[Service]
+Type=notify
+NotifyAccess=all
+Slice=agent-desktop.slice
+RuntimeDirectory=adesk
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UnsetEnvironment=DISPLAY WAYLAND_DISPLAY
+Environment=WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman
+Environment=XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway SWAYSOCK=%t/adesk/sway.sock
+# Sway picks another path when the last run's socket is still there.
+ExecStartPre=/usr/bin/rm -f %t/adesk/sway.sock %t/adesk/env
+ExecStart=/usr/bin/sway -c %h/.config/agent-desktop/sway.conf
+ExecStopPost=/usr/bin/rm -f %t/adesk/env
+# Ubuntu's crash reporter keeps a crashed Sway around for 15 seconds before a restart can begin.
+LimitCORE=0
+Restart=always
+RestartSec=2
+TimeoutStartSec=20
+
+[Install]
+WantedBy=default.target

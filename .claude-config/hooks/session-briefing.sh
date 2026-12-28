@@ -464,6 +464,20 @@ browser_line() {
 }
 browser_line
 
+# --- desktop: the shared desktop the owner and the agents both use (adesk, 2026-12-28) ---
+# Says it is there, with the address, so a thread knows the owner can come and work beside it. `adesk briefing`
+# prints nothing on a box without the desktop, and "down" with the reason on a box where it should be up.
+# Same cap as the browser line and never fatal.
+desktop_line() {
+  local helper="$HOOK_DIR/../bin/adesk" to out
+  [ -x "$helper" ] || return 0
+  if to="$(hook_timeout)"; then out="$("$to" -k 1 4 "$helper" briefing 2>/dev/null)" || out=""
+  else out="$("$helper" briefing 2>/dev/null)" || out=""; fi
+  [ -n "$out" ] && printf '%s\n' "$out" | head -n 1
+  return 0
+}
+desktop_line
+
 # --- memory health (two-tier: soft flush budget, hard platform ceiling) ---
 # Charter § Eviction: routine drainage happens at every closeout, by the thread
 # that closes; a deeper prune is for drift, not maintenance.

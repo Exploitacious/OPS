@@ -26,7 +26,8 @@
 #  11. Keep the nightly memory settle's units current where a rollout installed
 #      them (never installs, enables or starts them; opt-in by presence)
 #  12. Link the agent browser's commands (agent-browser, pkc, agent-browser-view)
-#      into ~/.local/bin (Linux; never replaces a file or link already there)
+#      and the shared desktop's (adesk) into ~/.local/bin (Linux; never replaces
+#      a file or link already there)
 #
 # Flags:
 #   --no-system   skip every step that writes outside $HOME (the root rc
@@ -885,10 +886,11 @@ link_bin_command() {
 }
 if [[ "$(uname -s)" == Linux ]]; then
   echo ""
-  c_yel "Linking the agent browser's commands into ~/.local/bin..."
+  c_yel "Linking the agent browser's and the shared desktop's commands into ~/.local/bin..."
   link_bin_command agent-browser
   link_bin_command pkc
   link_bin_command agent-browser-view
+  link_bin_command adesk
 fi
 
 # --- T3 Code hosts: the headless browser (pointer only) ---

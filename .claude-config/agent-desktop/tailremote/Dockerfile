@@ -1,0 +1,2 @@
+FROM debian:trixie-slim
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends build-essential git ca-certificates cmake ninja-build pkg-config libwayland-dev libdrm-dev wayland-protocols libpipewire-0.3-dev libssl-dev libpam0g-dev libsystemd-dev libei-dev libx264-dev libxkbcommon0 libxkbcommon-dev libcairo2-dev libpango1.0-dev libcurl4-openssl-dev python3 dpkg-dev binutils file >/dev/null

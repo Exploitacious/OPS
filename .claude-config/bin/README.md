@@ -2441,3 +2441,57 @@ Xvfb).
   For an offline run with a populated npm cache, add `--no-net --ro-bind
   "$HOME/.npm/_cacache"` and put `env npm_config_offline=true` before
   `python3`.
+
+## `adesk`: the shared desktop
+
+A headless Linux desktop the owner opens in a browser (`https://<box>.<tailnet>.ts.net:7443/`) and agents drive from
+the shell. Commands: `adesk --help`. One step per box (`DEPLOYMENT.md`, "Shared desktop"). Source:
+`.claude-config/agent-desktop/`, the units in `systemd/`.
+
+```
+browser -> tailscale serve :7443 -> adesk-gate (user) -> /run/adesk-relay.sock (root, no powers) -> TailRemote -> Sway
+```
+
+- **The owner opens it, or not.** `adesk install` gives the agents a desktop on any box, Tailscale or none. `adesk publish`
+  lets the owner's devices open it; that is the owner's own choice, so an agent never runs it unasked. Without it
+  `adesk ask` refuses, because nobody would see it.
+- **Nothing opens on the LAN.** `TAILREMOTE_TAILNET_ONLY=1` in its unit. TailRemote by itself announces the box over mDNS,
+  and where Tailscale is not installed it opens port 7444 on every interface. `adesk install` ends by checking its sockets.
+- **Who gets in.** The shared Chrome's list (`~/.config/agent-browser/view-devices`): `adesk allow|deny` and
+  `agent-browser-view allow|deny` are the same command, and `deny` ends streams of both. Agent boxes are not on it.
+- **What they reach.** `gate.py` passes the addresses the viewer page needs and refuses the rest (update, wake, direct
+  mode, peers), so a new TailRemote address is closed until it is added there.
+- **Whose turn.** An agent's action is refused (exit 4, nothing done, nothing queued) for 8 s after the owner's last
+  input, while "I'm driving" is on (ends by itself after 30 min without them), and while another thread has the turn (2
+  min, renewed by each action). Someone who only watches blocks nobody. If it cannot tell, it refuses.
+  Typing goes out in bursts of 40 characters with the same check before each; a takeover drops the rest (exit 5).
+- **Asks.** One per thread on the bar, each with a Done button; Done also ends "I'm driving". The bar shows the two oldest.
+- **The menu** on the bar is the owner's, for a phone with no keyboard: Terminal, Files, Browser (throwaway), Close window
+  (the focused one, whoever's it is).
+- **Clips** are H.264 at 15 frames a second and show whatever is on the screen, the owner's and other threads' work too.
+- **TailRemote is our build**, 2.5.1 plus three commits from a fork (`Exploitacious/tailremote`, branch `patched`;
+  `tailremote/build.sh` says why and how to move to a new release). The author takes no pull requests and asks that forks
+  are not promoted in the issues. `adesk status` tells of a newer
+  release; nothing installs one. The official build crashes the desktop on a diagonal scroll.
+- **Limits.** One viewer at a time, the newest wins. No sound. All of it together gets a quarter of the box: 2 to 8 cores, 3 to 16
+  GB. Idle it holds about 200 MB. A crash of Sway closes every program on it; it is back in about a second.
+
+Keep when editing:
+
+- `sway.conf` leaves out `/etc/sway/config.d`, whose systemd file would push this display into every user service.
+- Programs run under `dbus-run-session`: on the user's bus Chrome asks systemd for a scope outside the slice, away from
+  its limits, and the owner's keyring answers.
+- Serve sends the opened address in `X-Forwarded-Host` for a unix socket, not in `Host`.
+- `bar.py` prints only on a change: each print is an encoded frame for the viewer.
+- Scroll and drag go through `adesk`'s own small Wayland mouse (`Mouse`). Sway's cursor command moves nothing while a button is
+  down and scrolls 1/120 of a notch; `wlrctl` scrolls as a finger, and a web page glides on for thousands of pixels.
+- `adesk install` reloads a running Sway for a new bar or config; windows stay.
+
+Tests: `tests/adesk-test.py` (the gate, the turns; runs in CI). By hand after a change to TailRemote, Sway or the gate,
+with a second device or this box allowed for the test: video through the gate, a diagonal scroll, an agent refused while a
+person moves the mouse, "I'm driving" and "Hand back", a file drop that stalls for 15 s, `deny` during a stream, `kill -9`
+of Sway, a reboot. Runs on Ubuntu 26.04 and on Debian 13, also in an unprivileged container (2026-12-28).
+
+Remove: `adesk unpublish`, `systemctl --user disable --now agent-desktop adesk-gate tailremote-host`, `sudo systemctl
+disable --now adesk-relay.socket`, then the packages, `/etc/systemd/system/adesk-relay.*` and
+`/etc/apparmor.d/agent-desktop-chrome`.

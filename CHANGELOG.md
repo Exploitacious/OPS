@@ -4,6 +4,22 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2026-12-28: a shared desktop for the owner and the agents
+
+- **`adesk`.** A Linux desktop on the box that agents drive from the shell: start a program, click,
+  type, scroll, drag, take a picture, record a short clip for the reply. The owner can open the same
+  desktop in a browser and take over at any moment; an agent stops within a fraction of a second,
+  and "I'm driving" keeps every agent off until they hand it back.
+- **Per box, and quiet.** `deploy.sh` only links the command; `adesk install` sets it up
+  (`DEPLOYMENT.md`, "Shared desktop"). It opens nothing on the local network. Letting the owner's
+  own devices in is the owner's choice: `adesk publish`, `adesk allow <device>`.
+- **One device list.** `agent-browser-view deny` now also ends that device's session on the desktop.
+- The session briefing gets a `Desktop:` line where it is installed, `session-end close` names a
+  thread's programs on it, and the harness skill says when to use it ("The shared desktop").
+- The remote view is TailRemote (AGPL-3.0) with three fixes, built from source by
+  `.claude-config/agent-desktop/tailremote/build.sh`.
+- Tests: `bin/tests/adesk-test.py`, `bin/tests/deploy-bin-links-test.sh`.
+
 ## 2026-12-21: Opus 5.6 and Sonnet 5.6 replace 5.5
 
 - **Same tiers, new models.** Opus 5.6 is the foreman and high-criticality lane, Sonnet 5.6 every

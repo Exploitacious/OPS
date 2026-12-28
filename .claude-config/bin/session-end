@@ -857,6 +857,18 @@ def creations(tx):
     return uniq
 
 
+def desktop_programs():
+    """This thread's programs on the shared desktop. They outlive a pause on purpose, so a close has to name them."""
+    adesk = os.path.join(os.path.dirname(os.path.realpath(__file__)), "adesk")
+    try:
+        done = subprocess.run([adesk, "mine"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as e:
+        return ["desktop programs: not read (%s)" % e]
+    if done.returncode:
+        return ["desktop programs: not read (%s)" % (done.stderr.strip()[:120] or "exit %s" % done.returncode)]
+    return ["desktop program %s (adesk close ends all of yours)" % u for u in done.stdout.split()]
+
+
 def docker_present(kind, name):
     rc, out, err = run(["docker", "inspect", "--type", kind, name], 15)
     if rc == 0:
@@ -1523,6 +1535,7 @@ def cmd_end(args, idn):
                         unknown.append(line)
                         continue
                 (owned if own else unknown).append(line)
+            owned += desktop_programs()
             out = ["created by this thread and still present (remove by exact path or id if disposable; never over a live-worktree hold):"]
             out += ["  " + l for l in owned] or ["  (none found)"]
             if unknown:

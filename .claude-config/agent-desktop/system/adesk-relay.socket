@@ -1,0 +1,10 @@
+[Unit]
+Description=Shared desktop: the relay the gate uses to reach TailRemote
+
+[Socket]
+ListenStream=/run/adesk-relay.sock
+SocketUser=@USER@
+SocketMode=0600
+
+[Install]
+WantedBy=sockets.target
