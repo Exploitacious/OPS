@@ -1,0 +1,997 @@
+#!/usr/bin/env python3
+"""adesk: the desktop the owner and this box's agents share. The owner sees it in a browser and can take over.
+
+Acting (refused while the owner is using it, while "I'm driving" is on, or while another thread has the turn):
+  adesk run CMD...            start a program; prints its window
+  adesk browser [URL]         a throwaway Chrome, deleted when it closes; signed-in work stays in pkc
+  adesk click X Y [right|middle|double] | move X Y | drag X1 Y1 X2 Y2
+  adesk scroll X Y up|down|left|right [NOTCHES]     3 unless given
+  adesk type TEXT|-           type text; - reads it from stdin
+  adesk key COMBO...          Return, ctrl+l, ctrl+shift+t
+  adesk focus ID | close [ID] one window of yours; close alone ends everything you started
+  adesk release               give the turn back now instead of in two minutes
+Looking and talking (always allowed):
+  adesk shot FILE.png [ID]    the screen, or one window sharp and cropped
+  adesk record FILE.mp4 [SECONDS] | record stop     a clip for your reply; returns at once, 20 s unless given, 120 at most
+  adesk windows | status [--json]
+  adesk clip [TEXT|-]         print the shared clipboard, or set it
+  adesk ask TEXT | unask      show the owner what you need on the desktop's bar; prints the link for your reply
+  adesk wait [SECONDS]        ends when the owner presses Done on it; run it in the background so it wakes you
+The box:
+  adesk install               put the desktop on this box, or bring it up to date
+  adesk publish | unpublish   the owner's choice, never an agent's: let their own devices open it over Tailscale
+  adesk allow DEVICE | deny DEVICE | url | published
+
+Exit: 0 ok, 1 failed, 2 usage, 4 not your turn (nothing was done; the message says why and for how long),
+5 the owner stepped in partway and the rest was dropped (the message says how far it got).
+See bin/README.md, section adesk.
+"""
+
+import contextlib
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SRC = HERE.parent / "agent-desktop"
+UNIT_SRC = HERE.parent / "systemd"
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+RUN = Path(os.environ.get("ADESK_RUN") or Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "adesk")
+HOST_PORT = int(os.environ.get("ADESK_HOST_PORT", "7442"))
+HTTPS_PORT = 7443
+OUTPUT = "HEADLESS-1"
+QUIET = 8            # seconds after the owner's last input before an agent may act
+TURN = 120           # seconds a thread keeps the turn after its last action
+HOLD_IDLE = 30 * 60  # "I'm driving" ends after this long without input from the owner
+BURST = 40           # characters typed between two looks at whether the owner stepped in, about a fifth of a second
+SLICE = "agent-desktop.slice"
+USER_UNITS = ("agent-desktop.service", "tailremote-host.service", "adesk-gate.service")
+VERSION = "2.5.1+umb2"
+
+
+class NotNow(RuntimeError):
+    """Not this thread's turn. Nothing was done."""
+
+
+class SteppedIn(RuntimeError):
+    """The owner took over during an action. What was not done yet is dropped."""
+
+
+# ---- state ---------------------------------------------------------------------------------------------------
+
+def load(name):
+    try:
+        data = json.loads((RUN / f"{name}.json").read_text())
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def save(name, data):
+    temp = RUN / f".{name}.{os.getpid()}"
+    temp.write_text(json.dumps(data))
+    temp.replace(RUN / f"{name}.json")
+
+
+def drop(name):
+    (RUN / f"{name}.json").unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def lock(name="lock", wait=True):
+    """`lock` guards the state files and is held for a moment. `acting` is held for one whole action and never waited for."""
+    RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open(RUN / name, "w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        yield
+
+
+def me():
+    """This thread's short name. Hashed as pkc does, so one thread has the same id in both."""
+    raw = os.environ.get("ADESK_THREAD")
+    if raw is not None:
+        if not re.fullmatch(r"[a-z0-9-]{1,24}", raw):
+            raise ValueError("ADESK_THREAD must be 1 to 24 characters of a-z, 0-9 and -")
+        return raw
+    thread = os.environ.get("T3CODE_THREAD_ID")
+    return "t-" + hashlib.sha256(thread.encode()).hexdigest()[:10] if thread else "shell"
+
+
+def thread_title(short):
+    if short.startswith("t-") and os.environ.get("T3CODE_THREAD_ID") and "ADESK_THREAD" not in os.environ:
+        with contextlib.suppress(OSError, ValueError, KeyError, subprocess.SubprocessError):
+            out = subprocess.run([HERE / "t3-api.sh", "thread-meta", os.environ["T3CODE_THREAD_ID"]],
+                                 capture_output=True, text=True, timeout=6, check=True).stdout
+            return json.loads(out)["thread"]["title"]
+    return short
+
+
+# Words Sway's `workspace` command acts on instead of taking them as a name.
+SWAY_WORDS = {"number", "next", "prev", "next_on_output", "prev_on_output", "current", "back_and_forth", "output", "gaps"}
+
+
+def title(short):
+    """What the owner reads on the bar: the thread's title, looked up once and never changed after that, because its
+    windows live on the workspace of that name."""
+    if short in (names := load("names")):
+        return names[short]
+    text = thread_title(short)  # slow, so outside the lock
+    # It becomes a Sway workspace name: keep it to characters Sway's command parser takes literally.
+    text = re.sub(r"[^A-Za-z0-9 ._-]+", " ", text).strip(" -")[:32].strip() or short
+    with lock("names.lock"):
+        names = load("names")
+        if short in names:
+            return names[short]
+        # Sway compares names without regard to case, and "Desktop" is the empty workspace it starts on.
+        taken = {name.lower() for name in names.values()} | {"desktop"}
+        if text.lower() in taken or text.split()[0].lower() in SWAY_WORDS:
+            text = f"T {text[:20].strip()} {short[-6:]}"
+        names[short] = text
+        save("names", names)
+    return text
+
+
+# ---- the owner -----------------------------------------------------------------------------------------------
+
+def viewer():
+    """(is anyone watching, seconds since the person's last input or None). Raises when it cannot tell."""
+    try:
+        key = (CONFIG / "tailremote/local.key").read_text().strip()
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", HOST_PORT, timeout=4)) as conn:
+            conn.request("GET", "/api/status", headers={"X-TailRemote-Local": key})
+            reply = conn.getresponse()
+            body = reply.read()
+    except (ConnectionRefusedError, FileNotFoundError):
+        return False, None  # TailRemote is down, and every viewer's connection ends in it
+    if reply.status != 200:
+        raise RuntimeError(f"TailRemote answered {reply.status}")
+    sessions = json.loads(body)["sessions"]
+    if any("lastInputAgoMs" not in s for s in sessions):
+        raise RuntimeError("this TailRemote is not our build, so it cannot say when the owner last used the desktop (adesk install)")
+    ages = [s["lastInputAgoMs"] / 1000 for s in sessions if s["lastInputAgoMs"] >= 0]
+    # A file drop or paste comes in over HTTP; the gate stamps it (gate.py, Person).
+    with contextlib.suppress(FileNotFoundError):
+        ages.append(max(0.0, time.time() - (RUN / "person").stat().st_mtime))
+    return bool(sessions), min(ages) if ages else None
+
+
+def hold(seen_ago):
+    """The "I'm driving" state, or {} once it has run out."""
+    state = load("hold")
+    if not state:
+        return {}
+    now = time.time()
+    if seen_ago is not None and now - seen_ago > state["last"]:
+        state["last"] = now - seen_ago
+        save("hold", state)
+    if now - state["last"] > HOLD_IDLE:
+        drop("hold")
+        return {}
+    return state
+
+
+# ---- Sway ----------------------------------------------------------------------------------------------------
+
+def desktop_env():
+    env = dict(os.environ, XDG_SESSION_TYPE="wayland", XDG_CURRENT_DESKTOP="sway")
+    try:
+        lines = (RUN / "env").read_text().splitlines()
+    except FileNotFoundError:
+        raise RuntimeError("the desktop is not running on this box (adesk status)") from None
+    env.update(line.split("=", 1) for line in lines if "=" in line)
+    return env
+
+
+def sway(*args, kind=None):
+    command = ["swaymsg", "-r", *(["-t", kind] if kind else []), "--", *args] if args else ["swaymsg", "-r", "-t", kind]
+    done = subprocess.run(command, env=desktop_env(), capture_output=True, text=True, timeout=5)
+    reply = json.loads(done.stdout or "[]")
+    if done.returncode or (not kind and any(not r.get("success") for r in reply)):
+        raise RuntimeError(f"sway: {(done.stderr or done.stdout).strip()[:160]}")
+    return reply
+
+
+def windows():
+    found = []
+
+    def walk(node, space):
+        space = node["name"] if node.get("type") == "workspace" else space
+        if node.get("pid") and node.get("type") in ("con", "floating_con"):
+            rect = node["rect"]
+            found.append({"id": node["id"], "app": node.get("app_id") or (node.get("window_properties") or {}).get("class"),
+                          "title": node.get("name"), "workspace": space, "focused": node.get("focused", False),
+                          "pid": node["pid"], "at": [rect["x"], rect["y"], rect["width"], rect["height"]]})
+        for child in node.get("nodes", []) + node.get("floating_nodes", []):
+            walk(child, space)
+    walk(sway(kind="get_tree"), None)
+    return found
+
+
+def visible():
+    return next(w["name"] for w in sway(kind="get_workspaces") if w["visible"] and w["output"] == OUTPUT)
+
+
+def quoted(name):
+    return '"' + name + '"'  # title() leaves nothing in a name that needs escaping
+
+
+def show_mine(watching):
+    """Bring this thread's workspace up. Never takes another thread's windows from under a person who is watching."""
+    mine, now = title(me()), visible()
+    if now == mine:
+        return
+    if watching and any(w["workspace"] == now for w in windows()):
+        raise NotNow(f"the owner is watching '{now}'. Ask them to switch to your tab: adesk ask \"...\"")
+    sway("workspace", quoted(mine))
+    if visible() != mine:
+        raise RuntimeError(f"Sway did not bring up your workspace '{mine}', so nothing was done")
+
+
+# ---- turns ---------------------------------------------------------------------------------------------------
+
+def owner_busy():
+    """(why agents must keep their hands off now or None, is anyone watching). Call it with the state lock held."""
+    try:
+        watching, ago = viewer()
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, http.client.HTTPException) as exc:
+        return f"cannot tell whether the owner is using the desktop, so hands off: {exc}", True
+    if hold(ago):
+        return "the owner is driving (\"I'm driving\" is on). It ends when they press Hand back; adesk ask \"...\" reaches them", watching
+    if ago is not None and ago < QUIET:
+        return f"the owner is using the desktop; try again in {int(QUIET - ago) + 1} s", watching
+    return None, watching
+
+
+def stop_if_busy(done):
+    """Between the steps of a long action: stop when the owner stepped in."""
+    with lock():
+        busy, _ = owner_busy()
+    if busy:
+        raise SteppedIn(f"stopped after {done}: {busy}")
+
+
+def go_on(window, done):
+    """The same for typing, which also stops when the keyboard is no longer on our window."""
+    stop_if_busy(done)
+    if next((w["id"] for w in windows() if w["focused"]), None) != window:
+        raise SteppedIn(f"stopped after {done}: the keyboard moved to another window")
+
+
+@contextlib.contextmanager
+def turn(view=True, keep=True):
+    """One action by this thread, or NotNow with nothing done. Refused at once and never queued, not even behind another
+    action of the same thread: a click that waited would land on a screen that has changed. `keep` holds the desktop for
+    this thread's next action; a look does not."""
+    who = me()
+    title(who)  # may ask T3's server, so before the locks
+    acting = lock("acting", wait=False)
+    try:
+        acting.__enter__()
+    except BlockingIOError:
+        raise NotNow("another action on the desktop is still running; look at the screen again before you repeat this one") from None
+    try:
+        with lock():
+            busy, watching = owner_busy()
+            if busy:
+                raise NotNow(busy)
+            held = load("turn")
+            if held and held["thread"] != who and held["until"] > time.time():
+                raise NotNow(f"'{title(held['thread'])}' has the desktop for up to {int(held['until'] - time.time()) + 1} s more")
+            if view:
+                show_mine(watching)
+            if keep:
+                save("turn", {"thread": who, "until": time.time() + TURN})
+        # The state lock is free from here, so the owner's button works while a slow action (a program starting) runs.
+        yield
+        with lock():
+            if keep and load("turn").get("thread") == who:  # gone if it was released meanwhile
+                save("turn", {"thread": who, "until": time.time() + TURN})
+    finally:
+        acting.__exit__(None, None, None)
+
+
+def my_window(ident=None):
+    mine = [w for w in windows() if w["workspace"] == title(me())]
+    if ident is None:
+        if not mine:
+            raise RuntimeError("you have no window on the desktop (adesk run CMD)")
+        return next((w for w in mine if w["focused"]), None)
+    for w in mine:
+        if w["id"] == ident:
+            return w
+    raise RuntimeError(f"window {ident} is not one of yours (adesk windows)")
+
+
+def keyboard():
+    """The window that typing goes to: the focused one when it is this thread's, else its newest, which gets the focus."""
+    if focused := my_window():
+        return focused["id"]
+    newest = max(w["id"] for w in windows() if w["workspace"] == title(me()))
+    sway(f"[con_id={newest}]", "focus")
+    return newest
+
+
+# ---- commands ------------------------------------------------------------------------------------------------
+
+def unit_active(unit):
+    return subprocess.run(["systemctl", "--user", "is-active", "-q", unit], timeout=10).returncode == 0
+
+
+def start(argv, extra=(), who=None):
+    """Start a program on the desktop as a unit under its limits; returns the unit."""
+    program = shutil.which(argv[0])
+    if not program:
+        raise RuntimeError(f"{argv[0]}: command not found")
+    unit = f"adesk-{who or me()}-{time.time_ns() // 10**6 % 10**9}"
+    env = desktop_env()
+    # A session bus of its own: Chrome and Electron ask systemd over the bus for a scope outside our slice, which
+    # would take them out from under its limits, and the owner's keyring answers on the shared one.
+    command = ["systemd-run", "--user", "--quiet", "--collect", f"--slice={SLICE}", f"--unit={unit}",
+               f"--working-directory={Path.home() if who else os.getcwd()}", *extra]
+    command += [f"--setenv={k}={env[k]}" for k in ("WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "PATH") if env.get(k)]
+    subprocess.run([*command, "--", "dbus-run-session", "--", program, *argv[1:]], check=True, timeout=15)
+    return unit
+
+
+def launch(argv, extra=()):
+    before = next((w["id"] for w in windows() if w["focused"]), None)
+    unit = start(argv, extra)
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        for w in windows():
+            with contextlib.suppress(OSError):
+                if f"/{unit}.service" in Path(f"/proc/{w['pid']}/cgroup").read_text():
+                    if w["workspace"] != title(me()):
+                        sway(f"[con_id={w['id']}]", "move", "container", "to", "workspace", quoted(title(me())))
+                    with lock():
+                        busy, _ = owner_busy()
+                    if busy and before and w["focused"]:  # it opened under the owner's hands: give them their window back
+                        sway(f"[con_id={before}]", "focus")
+                    print(f"{w['id']}\t{w['app']}\t{w['title']}")
+                    return 0
+        if not unit_active(unit):
+            log = subprocess.run(["journalctl", "--user", "-u", unit, "-n", "6", "--no-pager", "-o", "cat"],
+                                 capture_output=True, text=True, timeout=10).stdout.strip()
+            raise RuntimeError(f"{argv[0]} ended without a window\n{log}")
+        time.sleep(0.15)
+    print(f"{argv[0]} is running and has not opened a window yet (adesk windows)")
+    return 0
+
+
+def cmd_run(argv):
+    with turn():
+        return launch(argv)
+
+
+def chrome(argv):
+    """(command, systemd properties) of a throwaway Chrome."""
+    builds = sorted((Path.home() / ".cache/ms-playwright").glob("chromium-*/chrome-linux64/chrome"),
+                    key=lambda p: int(p.parts[-3].split("-")[1]))
+    if not builds:
+        raise RuntimeError("no Chrome build on this box (agent-browser install)")
+    # systemd removes a unit's runtime directory when it ends, so the profile goes with the browser.
+    name = f"adesk-profile-{time.time_ns() // 10**6}"
+    profile = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / name
+    return ([str(builds[-1]), f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check", "--disable-gpu",
+             "--disable-infobars", "--ozone-platform=wayland", argv[0] if argv else "about:blank"],
+            (f"--property=RuntimeDirectory={name}", "--property=RuntimeDirectoryMode=0700"))
+
+
+def cmd_browser(argv):
+    with turn():
+        return launch(*chrome(argv))
+
+
+def point(x, y):
+    rect = next(o["rect"] for o in sway(kind="get_outputs") if o["name"] == OUTPUT)
+    if not (0 <= x < rect["width"] and 0 <= y < rect["height"]):
+        raise ValueError(f"{x},{y} is outside the {rect['width']}x{rect['height']} screen")
+    sway("seat", "-", "cursor", "set", str(x), str(y))
+
+
+def button(action, which="button1"):
+    sway("seat", "-", "cursor", action, which)
+
+
+class Mouse:
+    """A virtual mouse that speaks Wayland itself, for what no tool does right. Sway's cursor command sends no motion while a
+    button is down and a hundredth of a wheel notch; wlrctl scrolls as a finger, which web pages turn into a long glide. A
+    real wheel notch says both 15 units and one step, so every program moves by the same amount."""
+
+    def __init__(self):
+        env = desktop_env()
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(5)
+        self.sock.connect(str(Path(env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / env["WAYLAND_DISPLAY"]))
+        self.last, self.globals = 2, {}
+        self.send(1, 1, 2)  # wl_display.get_registry -> object 2
+        self.sync()
+        seat = self.bind("wl_seat", 1)
+        manager = self.bind("zwlr_virtual_pointer_manager_v1", 1)
+        self.last += 1
+        self.pointer = self.last
+        self.send(manager, 0, seat, self.pointer)  # create_virtual_pointer
+        self.sync()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.sock.close()
+
+    def send(self, thing, opcode, *args):
+        body = b""
+        for arg in args:
+            if isinstance(arg, str):
+                raw = arg.encode() + b"\0"
+                body += struct.pack("=I", len(raw)) + raw + b"\0" * (-len(raw) % 4)
+            else:
+                body += struct.pack("=i" if arg < 0 else "=I", arg)
+        self.sock.sendall(struct.pack("=II", thing, (8 + len(body)) << 16 | opcode) + body)
+
+    def bind(self, name, version):
+        if name not in self.globals:
+            raise RuntimeError(f"Sway does not offer {name}")
+        self.last += 1
+        self.send(2, 0, self.globals[name], name, version, self.last)  # wl_registry.bind
+        return self.last
+
+    def sync(self):
+        """Wait until Sway has handled everything sent so far."""
+        self.last += 1
+        done = self.last
+        self.send(1, 0, done)
+        while True:
+            thing, size = struct.unpack("=II", self.read(8))
+            body, opcode = self.read((size >> 16) - 8), size & 0xFFFF
+            if thing == 1 and opcode == 0:
+                raise RuntimeError(f"Sway refused the mouse: {body[12:].rstrip(bytes(1)).decode(errors='replace')}")
+            if thing == 2 and opcode == 0:
+                name, length = struct.unpack("=II", body[:8])
+                self.globals[body[8:7 + length].decode()] = name
+            if thing == done:
+                return
+
+    def read(self, count):
+        data = b""
+        while len(data) < count:
+            chunk = self.sock.recv(count - len(data))
+            if not chunk:
+                raise RuntimeError("Sway closed the connection")
+            data += chunk
+        return data
+
+    def move(self, dx, dy):
+        self.send(self.pointer, 0, 0, dx * 256, dy * 256)
+        self.send(self.pointer, 4)
+        self.sync()
+
+    def notch(self, axis, way):
+        """axis 0 is vertical; way 1 is down or right."""
+        self.send(self.pointer, 7, 0, axis, way * 15 * 256, way)  # axis_discrete
+        self.send(self.pointer, 5, 0)  # source: wheel. After the axis, see tailremote/build.sh on the scroll crash
+        self.send(self.pointer, 4)
+        self.sync()
+
+
+def cmd_click(argv):
+    x, y = int(argv[0]), int(argv[1])
+    how = argv[2] if len(argv) > 2 else "left"
+    which = {"left": "button1", "double": "button1", "middle": "button2", "right": "button3"}[how]
+    with turn():
+        point(x, y)
+        for _ in range(2 if how == "double" else 1):
+            button("press", which)
+            button("release", which)
+    return 0
+
+
+def cmd_move(argv):
+    with turn():
+        point(int(argv[0]), int(argv[1]))
+    return 0
+
+
+def cmd_scroll(argv):
+    x, y, notches = int(argv[0]), int(argv[1]), int(argv[3]) if len(argv) > 3 else 3
+    if not 1 <= notches <= 100:
+        raise ValueError("scroll 1 to 100 notches")
+    axis, way = {"up": (0, -1), "down": (0, 1), "left": (1, -1), "right": (1, 1)}[argv[2]]
+    with turn(), Mouse() as mouse:
+        point(x, y)
+        for n in range(notches):
+            if n and not n % 5:
+                stop_if_busy(f"{n} of {notches} notches")
+            mouse.notch(axis, way)
+    return 0
+
+
+def cmd_drag(argv):
+    x1, y1, x2, y2 = map(int, argv)
+    steps = max(4, min(30, max(abs(x2 - x1), abs(y2 - y1)) // 20))
+    with turn(), Mouse() as mouse:
+        point(x2, y2)  # refuses an end outside the screen before anything is held
+        point(x1, y1)
+        button("press")
+        try:
+            at = (x1, y1)
+            for n in range(1, steps + 1):
+                if n > 1:
+                    stop_if_busy(f"dragging to {at[0]},{at[1]} and letting go there")
+                to = (x1 + (x2 - x1) * n // steps, y1 + (y2 - y1) * n // steps)
+                mouse.move(to[0] - at[0], to[1] - at[1])
+                at = to
+        finally:
+            button("release")  # never leave a button down under the owner's hands
+    return 0
+
+
+def wtype(*args, text=None):
+    subprocess.run(["wtype", *args], env=desktop_env(), input=text, text=True, check=True, timeout=60)
+
+
+def argument(argv):
+    return sys.stdin.read() if argv == ["-"] else " ".join(argv)
+
+
+def cmd_type(argv):
+    text = argument(argv)
+    with turn():
+        window = keyboard()
+        for at in range(0, len(text), BURST):
+            if at:
+                go_on(window, f"{at} of {len(text)} characters")
+            wtype("-", text=text[at:at + BURST])
+    return 0
+
+
+MODS = {"ctrl": "ctrl", "control": "ctrl", "alt": "alt", "shift": "shift", "super": "logo", "win": "logo", "cmd": "logo"}
+
+
+def cmd_key(argv):
+    presses = []
+    for combo in argv:
+        *mods, key = combo.split("+") if combo != "+" else ["plus"]
+        mods = [MODS[m.lower()] for m in mods]
+        presses.append([a for m in mods for a in ("-M", m)] + ["-k", key] + [a for m in reversed(mods) for a in ("-m", m)])
+    with turn():
+        window = keyboard()
+        for n, press in enumerate(presses):
+            if n:
+                go_on(window, " ".join(argv[:n]))
+            wtype(*press)
+    return 0
+
+
+def cmd_focus(argv):
+    with turn():
+        sway(f"[con_id={my_window(int(argv[0]))['id']}]", "focus")
+    return 0
+
+
+def my_units():
+    out = subprocess.run(["systemctl", "--user", "list-units", "--plain", "--no-legend", "--no-pager", f"adesk-{me()}-*.service"],
+                         capture_output=True, text=True, check=True, timeout=10).stdout
+    return [line.split()[0] for line in out.splitlines() if line.strip()]
+
+
+def cmd_mine(_):
+    """For session-end close: this thread's running programs, one unit a line."""
+    for unit in my_units():
+        print(unit)
+    return 0
+
+
+def cmd_close(argv):
+    with turn(view=False):
+        if argv:
+            sway(f"[con_id={my_window(int(argv[0]))['id']}]", "kill")
+        elif units := my_units():
+            subprocess.run(["systemctl", "--user", "stop", *units], check=True, timeout=60)
+    if not argv:
+        cmd_release([])
+        unask(me())
+    return 0
+
+
+def cmd_release(_):
+    with lock():
+        if load("turn").get("thread") == me():
+            drop("turn")
+    return 0
+
+
+def cmd_shot(argv):
+    """The picture is of whatever is on the screen. It says so when that is not this thread's workspace."""
+    target = Path(argv[0]).absolute()
+    mine = title(me())
+    window = my_window(int(argv[1])) if len(argv) > 1 else None
+
+    def picture():
+        area = ["-o", OUTPUT]
+        if window:
+            x, y, w, h = my_window(window["id"])["at"]
+            area = ["-g", f"{x},{y} {w}x{h}"]
+        subprocess.run(["grim", *area, str(target)], env=desktop_env(), check=True, timeout=15)
+
+    if visible() == mine or not any(w["workspace"] == mine for w in windows()):
+        picture()
+    else:
+        try:
+            with turn(keep=False):  # brings this thread's windows up for the picture, and takes no turn
+                picture()
+        except NotNow as exc:
+            if window:
+                raise  # a hidden window has no picture
+            print(f"adesk: this picture shows '{visible()}', not your windows: {exc}", file=sys.stderr)
+            picture()
+    print(target)
+    return 0
+
+
+def cmd_record(argv):
+    """A clip of the screen, whoever is on it. A unit of its own, so the thread can act while it runs."""
+    unit = f"adesk-{me()}-record"
+    if argv == ["stop"]:
+        if not unit_active(unit):
+            print("no recording of yours is running (one stops by itself when its time is up)")
+            return 0
+        subprocess.run(["systemctl", "--user", "kill", "--signal=INT", "--kill-whom=all", unit], check=True, timeout=10)
+        deadline = time.monotonic() + 15
+        while unit_active(unit) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        return 0
+    target, seconds = Path(argv[0]).absolute(), int(argv[1]) if len(argv) > 1 else 20
+    if target.suffix != ".mp4" or not 1 <= seconds <= 120:
+        raise ValueError("record FILE.mp4 [SECONDS], 1 to 120 seconds")
+    if unit_active(unit):
+        raise RuntimeError("you are recording already (adesk record stop)")
+    env = desktop_env()
+    # yuv420p, so phones and browsers play it. ffmpeg moves the index to the front, so it starts before it has loaded, and
+    # corrects the colour range: wf-recorder writes 16 to 235 and labels it 0 to 255, which turns white grey.
+    # The old clip must survive a failed capture. Work beside it under a private name, then rename the finished clip.
+    script = """trap : INT
+tmp=$(mktemp -d "$1.XXXXXX") || exit 1
+trap 'rm -f "$tmp/raw.mp4" "$tmp/ready.mp4"; rmdir "$tmp"' EXIT
+timeout -s INT "$2" wf-recorder -y -D -r 15 -o "$3" -c libx264 -x yuv420p -p preset=veryfast -p crf=26 -f "$tmp/raw.mp4"
+case $? in 0|124|130) ;; *) exit 1 ;; esac
+[ -s "$tmp/raw.mp4" ] || exit 1
+if ffmpeg -v error -y -i "$tmp/raw.mp4" -c copy -bsf:v h264_metadata=video_full_range_flag=0 -movflags +faststart "$tmp/ready.mp4"; then
+    mv -fT "$tmp/ready.mp4" "$1"
+else
+    [ ! -e "$1" ] && mv -T "$tmp/raw.mp4" "$1"
+fi"""
+    subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--slice={SLICE}", f"--unit={unit}", "--property=KillSignal=SIGINT",
+                    *(f"--setenv={k}={env[k]}" for k in ("WAYLAND_DISPLAY", "PATH")), "--", "bash", "-c", script, "record", str(target), str(seconds), OUTPUT],
+                   check=True, timeout=15)
+    print(f"recording {seconds} s to {target}; adesk record stop ends it early. The file is there when it has ended")
+    return 0
+
+
+def cmd_windows(_):
+    mine = title(me())
+    for w in windows():
+        print("\t".join([str(w["id"]), w["app"] or "?", "{},{} {}x{}".format(*w["at"]),
+                         "yours" if w["workspace"] == mine else w["workspace"], w["title"] or ""]))
+    return 0
+
+
+def cmd_clip(argv):
+    if argv:
+        # A pipeline can wait indefinitely. Check the owner's turn only once the clipboard text is ready.
+        text = argument(argv)
+        with turn(view=False):
+            subprocess.run(["wl-copy"], env=desktop_env(), input=text, text=True, check=True, timeout=10)
+        return 0
+    done = subprocess.run(["wl-paste", "--no-newline"], env=desktop_env(), capture_output=True, timeout=10)
+    if done.returncode:
+        raise RuntimeError(done.stderr.decode(errors="replace").strip()[:120] or "the clipboard is empty")
+    sys.stdout.buffer.write(done.stdout)
+    return 0
+
+
+def cmd_ask(argv):
+    text = " ".join(argument(argv).split())[:120]
+    if reason := why_closed():
+        raise RuntimeError(f"the owner cannot see this desktop ({reason}), so ask in your reply")
+    who = me()
+    tab = title(who)
+    with lock():
+        save("asks", {**load("asks"), who: {"text": text, "at": time.time(), "tab": tab, "done": None}})
+    print(f"On the desktop's bar now. Put this link in your reply, they may not have it open: {url()}")
+    print("adesk wait, run in the background, ends when they press Done.")
+    return 0
+
+
+def unask(who):
+    with lock():
+        asks = load("asks")
+        if asks.pop(who, None):
+            save("asks", asks)
+
+
+def cmd_unask(_):
+    unask(me())
+    return 0
+
+
+def cmd_wait(argv):
+    who, deadline = me(), time.monotonic() + (int(argv[0]) if argv else 3600)
+    while time.monotonic() < deadline:
+        ask = load("asks").get(who)
+        if not ask:
+            raise RuntimeError("you have no ask on the bar (adesk ask TEXT)")
+        if ask["done"]:
+            unask(who)
+            print(f"Done, pressed by the owner: {ask['text']}")
+            return 0
+        time.sleep(1)
+    raise RuntimeError("the owner has not pressed Done yet; your ask is still on the bar")
+
+
+def cmd_answered(argv):
+    """The Done button (bar.py). It hands the desktop back as well: the owner is finished with what they came for."""
+    with lock():
+        asks = load("asks")
+        if ask := asks.get(argv[0]):
+            ask["done"] = time.time()
+            save("asks", asks)
+        drop("hold")
+    return 0
+
+
+def cmd_open(argv):
+    """The bar's menu: what the owner opens or closes without a keyboard. Their own action, so no turn is asked for."""
+    kind = argv[0]
+    if kind == "close":
+        sway("kill")
+    elif kind == "browser":
+        start(*chrome([]), who="owner")
+    else:
+        start({"terminal": ["foot"], "files": ["thunar", str(Path.home())]}[kind], who="owner")
+    return 0
+
+
+def cmd_hold(argv):
+    """The button on the bar (bar.py). It is the owner's; an agent has no reason to call it."""
+    with lock():
+        if argv == ["on"]:
+            save("hold", {"since": time.time(), "last": time.time()})
+        elif argv == ["off"]:
+            drop("hold")
+        else:
+            raise ValueError("hold on|off")
+    return 0
+
+
+# ---- the box ------------------------------------------------------------------------------------------------
+
+def tailnet_name(timeout=5):
+    try:
+        done = subprocess.run(["tailscale", "status", "--json", "--peers=false"], capture_output=True, text=True, timeout=timeout)
+        status = json.loads(done.stdout)
+    except FileNotFoundError:
+        raise RuntimeError("Tailscale is not installed on this box") from None
+    except (ValueError, subprocess.TimeoutExpired):
+        raise RuntimeError("Tailscale is not answering on this box") from None
+    if status.get("BackendState") != "Running" or not (status.get("Self") or {}).get("DNSName"):
+        raise RuntimeError("Tailscale is not signed in on this box")
+    return status["Self"]["DNSName"].rstrip(".")
+
+
+def url():
+    return f"https://{tailnet_name()}:{HTTPS_PORT}/"
+
+
+def gate_socket():
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "adesk-gate/gate.sock"
+
+
+def installed():
+    return (CONFIG / "systemd/user/adesk-gate.service").exists()
+
+
+def why_down():
+    """None when the desktop runs, so agents can use it, else the reason."""
+    if not installed():
+        return "not installed (adesk install)"
+    if not (RUN / "env").exists():
+        return "the desktop is down (systemctl --user status agent-desktop)"
+    try:
+        with socket.create_connection(("127.0.0.1", HOST_PORT), timeout=1):
+            pass
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.settimeout(1)
+            probe.connect(str(gate_socket()))
+    except OSError as exc:
+        return f"it is not accepting viewers ({exc})"
+    return None
+
+
+def served():
+    """(is the desktop on this box's tailnet port, what else is there or ""). Raises when Tailscale cannot say."""
+    host = f"{tailnet_name()}:{HTTPS_PORT}"
+    done = subprocess.run(["tailscale", "serve", "status", "--json"], capture_output=True, text=True, timeout=5, check=True)
+    config = json.loads(done.stdout or "{}")
+    handlers = dict(((config.get("Web") or {}).get(host) or {}).get("Handlers") or {})
+    ours = (handlers.get("/") or {}).get("Proxy") == route()
+    if ours:
+        del handlers["/"]
+    if (config.get("AllowFunnel") or {}).get(host):
+        return ours, "the public internet (Tailscale Funnel)"
+    if handlers:
+        return ours, ", ".join(f"{path} to {h.get('Proxy') or 'something else'}" for path, h in sorted(handlers.items()))
+    return ours, "" if ours or str(HTTPS_PORT) not in (config.get("TCP") or {}) else "something else"
+
+
+def route():
+    return f"unix:{gate_socket()}"
+
+
+def why_closed():
+    """None when an allowed device can open the desktop now, else the reason. Read-only and quick: the briefing asks."""
+    if reason := why_down():
+        return reason
+    try:
+        if not served()[0]:
+            return "it is not published on the tailnet; that is the owner's choice (adesk publish)"
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        return str(exc)
+    devices = CONFIG / "agent-browser/view-devices"
+    if not devices.exists() or not any(line.split("#")[0].strip() for line in devices.read_text().splitlines()):
+        return "no device may open it yet (adesk allow DEVICE)"
+    return None
+
+
+def cmd_publish(_):
+    if reason := why_down():
+        raise RuntimeError(reason)
+    ours, other = served()
+    if other:
+        raise RuntimeError(f"port {HTTPS_PORT} of this box already serves {other}; nothing changed")
+    if not ours:  # root, because the target is a unix socket
+        subprocess.run(["sudo", "tailscale", "serve", "--bg", f"--https={HTTPS_PORT}", route()], check=True, stdout=subprocess.DEVNULL, timeout=60)
+    reason = why_closed()
+    print(f"published at {url()}" + (f"; {reason}" if reason else ""))
+    return 0
+
+
+def cmd_unpublish(_):
+    was = served()[0]
+    if was:  # only our own path; anything else on the port is the owner's
+        subprocess.run(["sudo", "tailscale", "serve", f"--https={HTTPS_PORT}", "--set-path=/", "off"], check=True, stdout=subprocess.DEVNULL, timeout=60)
+        if served()[0]:
+            raise RuntimeError("Tailscale still serves the desktop (tailscale serve status)")
+        # Serve handles signalling only. An established WebRTC stream still carries video and input directly.
+        if installed():
+            try:
+                subprocess.run(["systemctl", "--user", "try-restart", "tailremote-host.service"], check=True, timeout=30)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise RuntimeError("unpublished, but a viewer may still be connected. Retry systemctl --user try-restart tailremote-host.service") from exc
+    print("no longer published; the agents keep the desktop" if was else "it was not published")
+    return 0
+
+
+def cmd_running(_):
+    if reason := why_down():
+        raise RuntimeError(reason)
+    return 0
+
+
+def cmd_published(_):
+    reason = why_closed()
+    print(url() if not reason else f"not published: {reason}", file=sys.stderr if reason else sys.stdout)
+    return 1 if reason else 0
+
+
+def cmd_briefing(_):
+    """One line for the session briefing; silent on a box without the desktop."""
+    if not installed():
+        return 0
+    if reason := why_down():
+        print(f" Desktop: down: {reason}")
+    elif reason := why_closed():
+        print(f" Desktop: a desktop for your own use (adesk) · the owner cannot open it: {reason}")
+    else:
+        print(f" Desktop: shared desktop live · you and the owner can both use it (adesk) · view {url()}")
+    return 0
+
+
+def newer_release():
+    """The TailRemote release after ours, or None. Only told, never installed: ours carries patches (build.sh)."""
+    with contextlib.suppress(OSError, ValueError, KeyError):
+        request = urllib.request.Request("https://api.github.com/repos/LewisOrton/tailremote/releases/latest", headers={"User-Agent": "adesk"})
+        with urllib.request.urlopen(request, timeout=4) as reply:
+            tag = json.load(reply)["tag_name"].lstrip("v")
+        if [int(n) for n in tag.split(".")] > [int(n) for n in VERSION.split("+")[0].split(".")]:
+            return tag
+    return None
+
+
+def cmd_status(argv):
+    down = why_down()
+    reason = down or why_closed()
+    state = {"running": not down, "open": not reason, "why": reason, "url": None, "watching": None, "owner_input_seconds_ago": None,
+             "driving": False, "turn": None, "asks": load("asks"), "you": me()}
+    with contextlib.suppress(OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
+        state["url"] = url()
+    if (RUN / "env").exists():
+        state["watching"], ago = viewer()
+        state["owner_input_seconds_ago"] = None if ago is None else round(ago, 1)
+        with lock():
+            state["driving"] = bool(hold(ago))
+        held = load("turn")
+        if held and held["until"] > time.time():
+            state["turn"] = {"thread": held["thread"], "title": title(held["thread"]), "seconds": int(held["until"] - time.time())}
+    if argv == ["--json"]:
+        print(json.dumps(state))
+    else:
+        print("desktop   " + (f"open at {state['url']}" if not reason else f"NOT RUNNING: {down}" if down else f"running; the owner cannot open it: {reason}"))
+        seen = state["owner_input_seconds_ago"]
+        print(f"owner     {'watching' if state['watching'] else 'not watching'}"
+              f"{', driving' if state['driving'] else ''}{'' if seen is None else f', last input {seen:.0f} s ago'}")
+        turn_now = state["turn"]
+        print(f"turn      {turn_now['title'] + ' for ' + str(turn_now['seconds']) + ' s' if turn_now else 'free'} (you are {title(me())})")
+        for unit in USER_UNITS:
+            print(f"{'up' if unit_active(unit) else 'DOWN':<9} {unit}")
+        if newer := newer_release():
+            print(f"update    TailRemote {newer} is out, this is {VERSION} (agent-desktop/tailremote/build.sh)")
+    return 1 if down else 0
+
+
+def cmd_device(argv, verb):
+    # One list for the shared Chrome's view and the desktop; the view's command keeps it.
+    return subprocess.run([HERE / "agent-browser-view", verb, *argv]).returncode
+
+
+def cmd_install(_):
+    return subprocess.run([SRC / "install.sh"]).returncode
+
+
+COMMANDS = {  # name: (function, fewest arguments, most)
+    "run": (cmd_run, 1, None), "browser": (cmd_browser, 0, 1), "click": (cmd_click, 2, 3), "move": (cmd_move, 2, 2),
+    "scroll": (cmd_scroll, 3, 4), "drag": (cmd_drag, 4, 4), "type": (cmd_type, 1, None),
+    "key": (cmd_key, 1, None), "focus": (cmd_focus, 1, 1), "close": (cmd_close, 0, 1), "release": (cmd_release, 0, 0),
+    "shot": (cmd_shot, 1, 2), "record": (cmd_record, 1, 2), "windows": (cmd_windows, 0, 0), "clip": (cmd_clip, 0, None), "status": (cmd_status, 0, 1),
+    "mine": (cmd_mine, 0, 0), "ask": (cmd_ask, 1, None), "unask": (cmd_unask, 0, 0), "wait": (cmd_wait, 0, 1),
+    "answered": (cmd_answered, 1, 1), "open": (cmd_open, 1, 1), "hold": (cmd_hold, 1, 1), "url": (lambda _: print(url()) or 0, 0, 0),
+    "published": (cmd_published, 0, 0), "publish": (cmd_publish, 0, 0),
+    "unpublish": (cmd_unpublish, 0, 0), "running": (cmd_running, 0, 0), "briefing": (cmd_briefing, 0, 0), "install": (cmd_install, 0, 0),
+    "allow": (lambda a: cmd_device(a, "allow"), 1, 1), "deny": (lambda a: cmd_device(a, "deny"), 1, 1),
+}
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    function, fewest, most = COMMANDS.get(argv[0], (None, 0, 0))
+    if not function or len(argv) - 1 < fewest or (most is not None and len(argv) - 1 > most):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    try:
+        return function(argv[1:])
+    except NotNow as exc:
+        print(f"adesk: {exc}", file=sys.stderr)
+        return 4
+    except SteppedIn as exc:
+        print(f"adesk: {exc}", file=sys.stderr)
+        return 5
+    except (OSError, ValueError, KeyError, TypeError, StopIteration, RuntimeError, subprocess.SubprocessError, http.client.HTTPException) as exc:
+        print(f"adesk: {exc if str(exc) else type(exc).__name__}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

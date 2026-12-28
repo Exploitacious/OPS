@@ -1,0 +1,11 @@
+[Unit]
+Description=Shared desktop: the door (which devices may open it, and which addresses they may use)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+RuntimeDirectory=adesk-gate
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/python3 @SRC@/gate.py %t/adesk-gate/gate.sock %t/adesk/person
+Restart=always
+RestartSec=2

@@ -40,6 +40,7 @@ ENV_FILE = CONFIG / "agent-browser/view.env"
 # every tab. vnc and web carry only the picture and restart freely.
 PARTS = ("display", "browser", "vnc", "web", "api")
 UNITS = {part: f"agent-browser-{'ext' if part == 'browser' else part}.service" for part in PARTS}
+DESKTOP_UNITS = ("adesk-gate.service", "tailremote-host.service")
 LEGACY_SERVICES = ("websockify", "x11vnc", "Xvfb")
 TOKEN = "AGENT_BROWSER_VIEW_TOKEN"
 TAG = "agent-browser-audit"
@@ -460,17 +461,24 @@ def cmd_allow(cfg, name, allow):
         temp.write_text(body)
         temp.replace(DEVICES)
     if not allow:
-        # An open stream ends only with the web part. Retry even if a previous deny already removed this device.
-        try:
-            systemctl("restart", UNITS["web"])
-        except (OSError, subprocess.SubprocessError) as exc:
-            detail = (getattr(exc, "stderr", None) or str(exc)).strip()
-            raise RuntimeError(f"{shown} is off the allow list, but existing streams may still be open. "
-                               f"Retry systemctl --user restart {UNITS['web']}. {detail}") from exc
+        # An open stream ends only with the part that carries it: the web part here, and TailRemote for the shared
+        # desktop, which has the same list (bin/adesk). Retry even if a previous deny already removed this device.
+        # The streams are independent. A failed browser restart must not leave a desktop session connected.
+        failures = []
+        for unit in (UNITS["web"], *DESKTOP_UNITS):
+            try:
+                if "LoadState=not-found" in systemctl("show", unit, "-p", "LoadState", check=False).stdout:
+                    continue  # not on this box, so it carries no stream
+                systemctl("restart" if unit == UNITS["web"] else "try-restart", unit)
+            except (OSError, subprocess.SubprocessError) as exc:
+                detail = (getattr(exc, "stderr", None) or str(exc)).strip()
+                failures.append(f"Retry systemctl --user restart {unit}. {detail}")
+        if failures:
+            raise RuntimeError(f"{shown} is off the allow list, but existing streams may still be open. " + " ".join(failures))
     if changed:
         log(f"{shown} {'allowed' if allow else 'removed'} by {caller()}")
     if allow:
-        print(f"{shown} may now open {url(cfg)}")
+        print(f"{shown} may now open the browser view and the shared desktop, where this box has them")
     else:
         print(f"{shown} may no longer open the view" if changed else f"{shown} was already off the allow list")
     return 0

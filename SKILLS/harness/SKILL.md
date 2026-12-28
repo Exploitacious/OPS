@@ -80,6 +80,15 @@ Pick by what they need:
 - A subagent shares its thread's tab; a parallel helper sets `AGENT_BROWSER_TAB=<name>` on every `pkc` call. Workers that must not share a session at all each start their own throwaway browser: `agent-browser start plain <name>`, driven with `AGENT_BROWSER_MODE=plain AGENT_BROWSER_NAME=<name> pkc ...`, and stop only the one they started. `agent-browser status` lists what is running.
 - Not installed on this box: `agent-browser install`, then `agent-browser-view install` (`bin/README.md`, section `agent-browser`; `DEPLOYMENT.md`, "Agent browser"). Linux only.
 
+## The shared desktop
+
+- Where the briefing has a `Desktop:` line, the box has a Linux desktop you drive with `adesk` (`adesk --help`). Use it for a native or multi-window program, or motion judged live. Sign-ins stay in `pkc`, pages in `preview_*`.
+- Show that something works with a clip: `adesk record FILE.mp4`, then `![what it shows](/absolute/file.mp4)` in your reply.
+- Need the owner there: `adesk ask "what you need"`, give the link in your reply, and run `adesk wait` in the background; it wakes you at their Done.
+- Exit 4: not your turn, nothing was done; look again before you repeat a click. Exit 5: the owner stepped in partway. Never go around it with `swaymsg` or `wtype`.
+- Opening it from their own devices is the owner's choice: Tailscale signed in, `adesk publish`, `adesk allow <device>`. Never unasked.
+- `adesk close` when you are done. Not installed: `adesk install` (`DEPLOYMENT.md`, "Shared desktop").
+
 ## The desk
 
 - "Clean my desk" means the owner's review of their own standing rulings: `desk review` lists at most ten, and for each one the owner says keep, narrow (with new text) or retire (with their reason).

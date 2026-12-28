@@ -13,7 +13,7 @@
 #   - a missing or non-executable script is a recorded deploy failure
 #     (bin-links), never a silent skip
 #   - warns when ~/.local/bin is not on PATH
-#   - deploy.sh links exactly agent-browser, pkc and agent-browser-view, on Linux
+#   - deploy.sh links exactly agent-browser, pkc, agent-browser-view and adesk, on Linux
 #
 # Run:  bash ~/OPS/.claude-config/bin/tests/deploy-bin-links-test.sh (inside sandbox-run)
 # Exit: 0 = all pass; non-zero on first failure.
@@ -108,8 +108,8 @@ pass "warns when ~/.local/bin is not on PATH"
 
 # --- what deploy.sh links ---
 calls="$(grep -E '^[[:space:]]+link_bin_command [a-z-]+$' "$DEPLOY" | awk '{print $2}' | tr '\n' ' ')"
-[ "$calls" = "agent-browser pkc agent-browser-view " ] || fail "deploy.sh links '$calls', not the three agent browser commands"
+[ "$calls" = "agent-browser pkc agent-browser-view adesk " ] || fail "deploy.sh links '$calls', not the agent browser's three commands and adesk"
 grep -q '^if \[\[ "$(uname -s)" == Linux \]\]; then$' "$DEPLOY" || fail "the link step is not gated on Linux"
-pass "deploy.sh links the three agent browser commands, on Linux"
+pass "deploy.sh links the agent browser's three commands and adesk, on Linux"
 
 echo "deploy-bin-links-test: all passed"
