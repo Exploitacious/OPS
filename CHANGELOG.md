@@ -4,6 +4,20 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2026-12-29: a pause reads its own thread, not every thread
+
+- **Threads failed to compact with "T3 unreachable" on a host with a long history.** The compactor
+  asked T3 for its whole thread list at every step to learn about one thread. T3 lists every thread
+  it ever made, helper and settled ones included. With 16,861 of them the list was 49 MB and took 30
+  to 64 seconds, past the client's 30 second cap, and a fifth of the cycles failed. `compact-cycle.sh`
+  and `rest-stop` now read that one thread (`t3-api.sh snapshot <id>`, `active-turn <id>` and
+  `thread <id> --no-shell`), in about half a second of server time.
+- **Every read of the compactor gets three tries.** The first two had none.
+- `t3-api.sh` waits up to 120 seconds for the whole list, which `settle`, `stop` and `server-busy`
+  still need. `OPS_T3_HTTP_TIMEOUT` still overrides it.
+- Tests: `bin/tests/compact-cycle-t3-test.sh` (no cycle may read the whole list),
+  `bin/tests/t3-api-test.sh`.
+
 ## 2026-12-28: a shared desktop for the owner and the agents
 
 - **`adesk`.** A Linux desktop on the box that agents drive from the shell: start a program, click,

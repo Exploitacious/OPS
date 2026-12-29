@@ -142,15 +142,24 @@
 # SUBCOMMANDS:
 #   token                     print the token FILE PATH        (exit 3 if missing)
 #   base                      print the resolved server origin
-#   snapshot                  V1: GET /api/orchestration/snapshot (raw JSON). V2: the
+#   snapshot [thread-id]      V1: GET /api/orchestration/snapshot (raw JSON). V2: the
 #                             V1-shaped shell (V2 has no snapshot route over HTTP), so
 #                             archived and deleted threads are absent; every current
-#                             snapshot caller skips those anyway.
-#   thread <id> [turnLimit]   V1: GET /api/orchestration/threads/<id>?turnLimit=N. V2: GET
+#                             snapshot caller skips those anyway. With an id on V2: the same
+#                             shape holding that one thread, from its /bounded alone (exit 5
+#                             when it is not a live root thread). compact-cycle.sh polls with
+#                             it. WHY: the shell carries every thread ever made; with 16,861 of
+#                             them it was 49 MB and 30 to 64 s against 0.5 s (2026-12-29,
+#                             lib/t3_api_v2.py own_entry). V1 ignores the id.
+#   thread <id> [turnLimit] [--no-shell]
+#                             V1: GET /api/orchestration/threads/<id>?turnLimit=N. V2: GET
 #                             /api/orchestration/threads/<quoted id>/bounded plus the shell
 #                             for run state, V1-shaped; turnLimit is ignored (the server
 #                             bounds the answer to the latest messages, page.hasMoreHistory
-#                             says older ones exist; `history` below reads those).
+#                             says older ones exist; `history` below reads those). --no-shell
+#                             on V2 skips the shell: run state comes from the thread's runs, and
+#                             background work reads as unknown (busy), so never judge a settle
+#                             by it.
 #   thread-messages <id>      The messages and page of `thread` without its run state. V2:
 #                             /bounded alone, as {thread: {id, messages[] with turnId},
 #                             page, snapshotSequence}; the shell is not read (it is the whole
@@ -382,7 +391,8 @@
 #                         stray setting can never raise the floor or spin the server. The
 #                         settle tests drive scripted threads that advance one step per
 #                         read, and at a 1 s floor that suite spent about 80 s waiting.
-#   OPS_T3_HTTP_TIMEOUT  hard cap per request, seconds (default 30), and
+#   OPS_T3_HTTP_TIMEOUT  hard cap per request, seconds (default 30, or 120 for the
+#                         shell, the whole thread list), and
 #   OPS_T3_CONNECT_TIMEOUT  connect cap (default 5). Every call here is a short
 #                         request and response (a snapshot read or one dispatch); nothing
 #                         streams or long-polls, so nothing is exempt. A hung server fails
@@ -469,8 +479,12 @@ http_to() {
   # parent _TMPDIR is already 0700.
   ( umask 077; printf 'header = "Authorization: Bearer %s"\n' "$(cat "$TOKEN_FILE")" > "$cfg" )
   # -w prints the status and the content type, tab-separated, for the fail-loud check.
+  # The shell is the whole thread list: 30 to 64 s on a host with 16,861 threads (2026-12-29), so the 30 s that
+  # fits every other read failed it about half the time. A caller that set its own cap keeps it.
+  local cap="${OPS_T3_HTTP_TIMEOUT:-30}"
+  [ "$path" = /api/orchestration/shell ] && cap="${OPS_T3_HTTP_TIMEOUT:-120}"
   local -a args=( -sS -K "$cfg" -o "$file" -w '%{http_code}\t%{content_type}' -X "$method"
-                  --max-time "${OPS_T3_HTTP_TIMEOUT:-30}" --connect-timeout "${OPS_T3_CONNECT_TIMEOUT:-5}" )
+                  --max-time "$cap" --connect-timeout "${OPS_T3_CONNECT_TIMEOUT:-5}" )
   if [ "$T3_PROTO" = 2 ] && [ "$path" != "$ENV_PATH" ]; then
     args+=( -H 'x-t3-orchestration-protocol: 2' )
   fi
@@ -514,7 +528,7 @@ PY
       rc=6
     fi
   else
-    echo "t3-api: transport error calling $method $path (server down, or no answer within ${OPS_T3_HTTP_TIMEOUT:-30}s)" >&2
+    echo "t3-api: transport error calling $method $path (server down, or no answer within ${cap}s)" >&2
     rc=4
   fi
   rm -f "$cfg"
@@ -660,19 +674,31 @@ v2_shell_as() {
   python3 -I "$LIB" v1-shell "$sf" "$1"
 }
 
+# v2_own <own-snapshot|active-turn> <thread-id>: one thread's run state from its /bounded alone.
+v2_own() {
+  local bf="$_TMPDIR/bounded.json"
+  v2_bounded "$2" "$bf" quiet || return $?
+  python3 -I "$LIB" "$1" "$bf" "$2"
+}
+
 cmd_snapshot() {
+  if [ "$T3_PROTO" = 2 ] && [ -n "${1:-}" ]; then v2_own own-snapshot "$1"; return $?; fi
   if [ "$T3_PROTO" = 2 ]; then v2_shell_as snapshot; return $?; fi
   local b; b="$(http GET /api/orchestration/snapshot)" || return $?
   printf '%s\n' "$b"
 }
 
 cmd_thread() {
-  local id="$1" lim="${2:-}" path
+  local id="$1" lim="" path a noshell=0
+  shift
+  for a in "$@"; do if [ "$a" = --no-shell ]; then noshell=1; else lim="$a"; fi; done
   if [ "$T3_PROTO" = 2 ]; then
-    # /bounded carries no run state, so the shell is read too and laid over it.
+    # /bounded carries no background-task state, so the shell is read too and laid over it,
+    # unless --no-shell: run state then comes from its runs (lib/t3_api_v2.py own_entry).
     local q bf="$_TMPDIR/bounded.json" sf="$_TMPDIR/shell.json"
     q="$(python3 -I "$LIB" quote "$id")" || return 4
     http_to "$bf" GET "/api/orchestration/threads/$q/bounded" || return $?
+    if [ "$noshell" -eq 1 ]; then python3 -I "$LIB" own-thread "$bf" "$id"; return $?; fi
     http_to "$sf" GET /api/orchestration/shell || return $?
     python3 -I "$LIB" v1-thread "$bf" "$sf" "$id"
     return $?
@@ -794,12 +820,7 @@ PY
 
 cmd_active_turn() {
   local id="$1"
-  if [ "$T3_PROTO" = 2 ]; then
-    local sf="$_TMPDIR/shell.json"
-    http_to "$sf" GET /api/orchestration/shell || return $?
-    python3 -I "$LIB" active-turn "$sf" "$id"
-    return $?
-  fi
+  if [ "$T3_PROTO" = 2 ]; then v2_own active-turn "$id"; return $?; fi
   local b; b="$(http GET /api/orchestration/snapshot)" || return $?
   # Pass the snapshot as a file (not a pipe): `python3 -` reads its program from
   # the heredoc on stdin, so a piped body would be swallowed as program source.
@@ -1309,8 +1330,8 @@ sub="$1"; shift
 case "$sub" in
   token)               cmd_token ;;
   base)                cmd_base ;;
-  snapshot)            need_protocol; cmd_snapshot ;;
-  thread)              [ $# -ge 1 ] || die_usage "thread <thread-id> [turnLimit]"; need_protocol; cmd_thread "$@" ;;
+  snapshot)            [ $# -le 1 ] || die_usage "snapshot [thread-id]"; need_protocol; cmd_snapshot "$@" ;;
+  thread)              [ $# -ge 1 ] || die_usage "thread <thread-id> [turnLimit] [--no-shell]"; need_protocol; cmd_thread "$@" ;;
   thread-messages)     { [ $# -eq 1 ] && [ -n "$1" ]; } || die_usage "thread-messages <thread-id>"; need_protocol; cmd_thread_messages "$1" ;;
   thread-meta)         { [ $# -eq 1 ] && [ -n "$1" ]; } || die_usage "thread-meta <thread-id>"; need_protocol; cmd_thread_meta "$1" ;;
   history)             { [ $# -ge 1 ] && [ -n "$1" ]; } || die_usage "history <thread-id> [--until <ISO time>] [--max-pages N]"; need_protocol; cmd_history "$@" ;;

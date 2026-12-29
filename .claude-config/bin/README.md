@@ -1382,7 +1382,9 @@ HTTP: `snapshot`, `shell`, `thread <id>`, `active-turn <id>`, `thread-for-sessio
 `compact-status <id> <message id>` (pending, completed, failed, or
 nothing-to-compact), `server-busy`, `thread-messages <id>` (the messages and page of
 `thread` without its run state, so it skips the whole-thread-list read that makes
-`thread` slow on a busy box), `thread-meta <id>` (the thread's own record, `issues`,
+`thread` slow on a busy box; `snapshot <id>`, `active-turn <id>` and `thread <id>
+--no-shell` give one thread's run state without that read too, which is how
+`compact-cycle.sh` and `rest-stop` poll), `thread-meta <id>` (the thread's own record, `issues`,
 `title` and `group` included, without messages or run state: protocol 2 reads
 `/bounded` alone, about 3 s against 10 to 14 s for `thread` on a busy box, and refuses
 a `/bounded` answer for another thread with exit 6; protocol 1 is `thread <id> 1`;
@@ -1421,7 +1423,7 @@ id, which the server deduplicates; a refusal (exit 11) or a decode defect (exit
 12) is never retried. `OPS_T3_DRY=1` prints a write instead of sending it.
 Settings: `OPS_T3_BASE` (server origin; default from T3's `server-runtime.json`),
 `OPS_T3_CALLER` and `OPS_T3_COMMAND_KEY` (command ids), `OPS_T3_HTTP_TIMEOUT`
-(30 s) and `OPS_T3_CONNECT_TIMEOUT` (5 s), `OPS_T3_POLL_SECONDS` (waiter poll,
+(30 s, 120 s for the whole thread list) and `OPS_T3_CONNECT_TIMEOUT` (5 s), `OPS_T3_POLL_SECONDS` (waiter poll,
 5 s). Exit codes: 0 ok, 2 usage, 3 no token, 4 transport or local read error, 5
 not found, 6 bad answer, 7 refused on protocol 2, 8 unsupported protocol, 9 not
 idle, 10 guard, 11 refused by the server, 12 server could not decode. The script

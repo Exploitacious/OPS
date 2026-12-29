@@ -286,7 +286,7 @@ def card_check():
 
 def thread_read(tid):
     """(thread dict or None, failure line or None) through t3-api.sh thread."""
-    rc, out, err = run([tool("t3-api.sh", "T3_API"), "thread", tid], timeout=60)
+    rc, out, err = run([tool("t3-api.sh", "T3_API"), "thread", tid, "--no-shell"], timeout=60)
     if rc != 0:
         return None, "t3-api.sh thread exit %d (%s)" % (rc, one(err, 120))
     try:
