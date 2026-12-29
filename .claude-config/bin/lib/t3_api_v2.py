@@ -13,7 +13,10 @@ writes anything; every database open is mode=ro with PRAGMA query_only=1. Run it
   quote <thread-id>                           percent-encode for a route path, quote(id, safe='')
   v1-shell <shell.json> <shell|snapshot>      V1-shaped shell or snapshot built from the V2 shell
   v1-thread <bounded.json> <shell.json> <id>  V1-shaped thread detail from /bounded plus the shell
-  active-turn <shell.json> <id>               the V1 activeTurnId, or "null" (exit 5 if absent)
+  own-snapshot <bounded.json> <id>            the V1-shaped snapshot holding that one thread, from
+                                              /bounded alone (own_entry; exit 5 if not a live root)
+  own-thread <bounded.json> <id>              v1-thread from /bounded alone
+  active-turn <bounded.json> <id>             the V1 activeTurnId, or "null" (exit 5 as above)
   thread-for-session <statev2.sqlite> <sid>   Claude session id -> T3 thread id (exit 5 if none)
   verdict <shell.json> <id> <settle|archive> [<bounded.json>]
                                               "<verdict>|<reasons>|<stamp>", verdict idle, busy,
@@ -509,6 +512,11 @@ def v1_shell(shell, now, kind="shell"):
     return out
 
 
+def _run_ordinal(run):
+    o = run.get("ordinal")
+    return o if type(o) is int else -1
+
+
 def derive_run_state(projection):
     """Shell-style run state from /bounded runs[] and runtimeRequests[], for a thread the
     shell does not list (archived or deleted). pendingBackgroundTasks is left out on
@@ -519,11 +527,7 @@ def derive_run_state(projection):
         raise ShapeError("the bounded projection has no runs list")
     runs = [r for r in runs if isinstance(r, dict)]
 
-    def ordinal(run):
-        o = run.get("ordinal")
-        return o if type(o) is int else -1
-
-    latest = max(runs, key=ordinal) if runs else None
+    latest = max(runs, key=_run_ordinal) if runs else None
     interruptible = [r for r in runs if r.get("status") in INTERRUPTIBLE_RUN_STATUSES]
     activity = [r for r in runs if r.get("status") in ACTIVITY_RUN_STATUSES]
     requests = projection.get("runtimeRequests") or []
@@ -534,8 +538,8 @@ def derive_run_state(projection):
     pending = [q for q in requests if isinstance(q, dict) and q.get("status") in (None, "pending")]
     return {
         "status": (latest or {}).get("status") or "idle",
-        "activeRunId": max(interruptible, key=ordinal).get("id") if interruptible else None,
-        "activityRunStatus": max(activity, key=ordinal).get("status") if activity else None,
+        "activeRunId": max(interruptible, key=_run_ordinal).get("id") if interruptible else None,
+        "activityRunStatus": max(activity, key=_run_ordinal).get("status") if activity else None,
         "latestRunId": (latest or {}).get("id"),
         "latestRunRequestedAt": (latest or {}).get("requestedAt"),
         "latestRunStartedAt": (latest or {}).get("startedAt"),
@@ -543,6 +547,63 @@ def derive_run_state(projection):
         "pendingRuntimeRequest": ({"id": pending[-1].get("id"), "kind": pending[-1].get("kind")}
                                   if pending else None),
     }
+
+
+def _unheld_runs(runs):
+    """RUNS without a queue held behind a failed or stopped run. Such runs stay 'queued' and do
+    not start (projection_busy_reasons), and the shell reports the terminal run; without this a
+    thread with a held queue would read busy forever and never compact."""
+    rest = [r for r in runs if r.get("status") != "queued"]
+    newest = max(rest, key=_run_ordinal) if rest else {}
+    return rest if newest.get("status") in ("failed", "interrupted") else runs
+
+
+def own_entry(bounded, thread_id):
+    """One thread's shell-style entry from its /bounded answer alone. Pure.
+
+    WHY (2026-12-29): the shell is every thread the server ever made, helpers and settled ones
+    included. On a host with 16,861 threads it was 49 MB and took 30 to 64 s against 0.5 s for
+    /bounded, so the pause path, which asks about one thread, ran into the 30 s request cap and
+    a fifth of its compaction cycles ended t3-api-error. Checked against the shell on 34 live
+    threads that day: status, active run, latest run and last error agreed on every one.
+
+    pendingBackgroundTasks is absent, as in derive_run_state, so backgroundLiveness reads working
+    and idleVerdict reads busy: use session, latestTurn and runs from this entry, and the
+    shell for a settle verdict. lastError is the newest run's error item when that run failed,
+    which is where the shell's comes from."""
+    projection = _projection(bounded, thread_id)
+    runs = projection.get("runs")
+    if not isinstance(runs, list):
+        raise ShapeError("the bounded projection has no runs list")
+    runs = _unheld_runs([r for r in runs if isinstance(r, dict)])
+    messages = projection.get("messages")
+    if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+        raise ShapeError("the bounded projection messages is not a list of objects")
+    entry = dict(projection["thread"])
+    entry.update(derive_run_state(dict(projection, runs=runs)))
+    stamps = [m.get("createdAt") for m in messages if m.get("role") == "user"]
+    # An unreadable stamp is passed on as it is: _unadopted_message_reason reads it as busy.
+    unreadable = [s for s in stamps if parse_ts(s) == (False, None)]
+    readable = [s for s in stamps if parse_ts(s)[1] is not None]
+    entry["latestUserMessageAt"] = (unreadable[0] if unreadable else
+                                    max(readable, key=lambda s: parse_ts(s)[1]) if readable else None)
+    entry["lastError"] = None
+    if entry["status"] == "failed":
+        texts = [i["failure"].get("message") for i in _turn_items(projection)
+                 if i.get("type") == "error" and i.get("runId") == entry["latestRunId"]
+                 and isinstance(i.get("failure"), dict)]
+        entry["lastError"] = next((t for t in reversed(texts) if t),
+                                  "the latest run failed (its error text is not in the thread read)")
+    return entry
+
+
+def own_root(bounded, thread_id):
+    """own_entry for a thread the shell would list as a root; NotFound for an archived, deleted
+    or subagent thread, which `snapshot` and `active-turn` have never listed."""
+    entry = own_entry(bounded, thread_id)
+    if entry.get("archivedAt") or entry.get("deletedAt") or is_subagent(entry):
+        raise NotFound(thread_id)
+    return entry
 
 
 def v1_thread_detail(bounded, shell, thread_id, now):
@@ -566,10 +627,13 @@ def v1_thread_detail(bounded, shell, thread_id, now):
         raise ShapeError("the bounded projection has no thread")
     if base.get("id") != thread_id:
         raise ShapeError("the bounded answer is for another thread")
-    threads = _shell_threads(shell)
+    threads = _shell_threads(shell) if shell is not None else []
     entry = next((t for t in threads if t["id"] == thread_id), None)
     merged = dict(base)
-    if entry is not None:
+    if shell is None:
+        merged = own_entry(bounded, thread_id)
+        source = "bounded-runs"
+    elif entry is not None:
         merged.update(entry)
         source = "shell"
     else:
@@ -617,11 +681,10 @@ def v1_thread_detail(bounded, shell, thread_id, now):
     }
 
 
-def active_turn(shell, thread_id, now):
-    for t in v1_shell(shell, now)["threads"]:
-        if t["id"] == thread_id:
-            return t["session"]["activeTurnId"]
-    raise NotFound(thread_id)
+def own_snapshot(bounded, thread_id, now):
+    return {"threads": [v1_thread(own_root(bounded, thread_id), now)],
+            "snapshotSequence": bounded.get("snapshotSequence"),
+            "orchestrationProtocolVersion": 2, "t3ApiCompat": "v1-snapshot-of-one-from-v2-bounded"}
 
 
 # ---- session id -> thread id -------------------------------------------------------------------
@@ -1581,7 +1644,7 @@ def main(argv):
     op, args = argv[1], argv[2:]
     now = datetime.datetime.now(datetime.timezone.utc)
     arity = {"check-json": (3,), "protocol": (1,), "quote": (1,), "v1-shell": (2,), "v1-thread": (3,),
-             "active-turn": (2,), "thread-for-session": (2,), "verdict": (3, 4), "text-guard": (1,),
+             "own-snapshot": (2,), "own-thread": (2,), "active-turn": (2,), "thread-for-session": (2,), "verdict": (3, 4), "text-guard": (1,),
              "target-check": (2,), "stop-target": (2,), "compact-status": (3,), "operator-check": (3,),
              "command": (2, 3, 4, 5), "server-busy": (2,), "server-busy-plan": (1,),
              "queued-cancel-plan": (3,), "history-step": (4,), "history-messages": (4,), "bounded-messages": (2,),
@@ -1604,8 +1667,12 @@ def main(argv):
         elif op == "v1-thread":
             print(json.dumps(v1_thread_detail(_load(args[0], "GET thread bounded"),
                                               _load(args[1], "GET /api/orchestration/shell"), args[2], now)))
+        elif op == "own-snapshot":
+            print(json.dumps(own_snapshot(_load(args[0], "GET thread bounded"), args[1], now)))
+        elif op == "own-thread":
+            print(json.dumps(v1_thread_detail(_load(args[0], "GET thread bounded"), None, args[1], now)))
         elif op == "active-turn":
-            atid = active_turn(_load(args[0], "GET /api/orchestration/shell"), args[1], now)
+            atid = active_turn_id(own_root(_load(args[0], "GET thread bounded"), args[1]))
             print(atid if atid is not None else "null")
         elif op == "thread-for-session":
             print(thread_for_session(args[0], args[1]))

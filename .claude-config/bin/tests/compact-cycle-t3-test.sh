@@ -539,6 +539,15 @@ env FAKE_LOG="$rd/fake.log" FAKE_DIR="$rd" FAKE_SENDS="$rd/sends.log" FAKE_THREA
   T3_API="$FAKE" T3_POLL=0.02 CC_CYCLE_RUNDIR="$rd" timeout 60 "$SCRIPT" --worker --target "$TARGET_THREAD" --grace 0 --idle-timeout 20 --timeout 30 --baton "$rd/baton.txt" >/dev/null 2>&1; RC=$?
 [ "$RC" -eq 5 ] && pass || faild "c6 a persistent transport failure on the status read must end ERR_COMPACT (5), got $RC"
 [ "$(grep -c '^compact-status' "$rd/fake.log")" -eq 3 ] && pass || faild "c6 a failing status read must be tried exactly three times, no more" "$(cat "$rd/fake.log")"
+# 2026-12-29: the first two reads (the target, then its session) had no retry, and one slow answer there ended the
+# cycle before it began (13 of 14 t3-api-error cycles that week). Each now rides out two blips and compacts once.
+for sub in active_turn snapshot; do
+  rd="$TMP/mx/retry-$sub"; mkdir -p "$rd"; : > "$rd/fake.log"; : > "$rd/sends.log"; printf 'RETRY_RESUME\n' > "$rd/baton.txt"
+  env FAKE_LOG="$rd/fake.log" FAKE_DIR="$rd" FAKE_SENDS="$rd/sends.log" FAKE_THREAD="$TARGET_THREAD" "FAKE_RC_$sub=4" "FAKE_UNTIL_$sub=2" \
+    T3_API="$FAKE" T3_POLL=0.02 CC_CYCLE_RUNDIR="$rd" timeout 60 "$SCRIPT" --worker --target "$TARGET_THREAD" --grace 0 --idle-timeout 20 --timeout 30 --baton "$rd/baton.txt" >/dev/null 2>&1; RC=$?
+  [ "$RC" -eq 0 ] && [ "$(grep -c . "$rd/sends.log")" -eq 1 ] && [ "$(grep -c '^compact ' "$rd/fake.log")" -eq 1 ] \
+    && pass || faild "c6 two transport blips on the first $sub read must be retried and the cycle must complete (rc=$RC)" "$(cat "$rd/fake.log")"
+done
 
 # An answer the worker does not know ends ERR_COMPACT at once (it used to poll to --timeout).
 mx_run evidence 0 "something-new"
@@ -619,7 +628,7 @@ TOKEN = open(TOKEN_PATH).read().strip()
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 S = json.load(open(STATES_PATH))["states"]
 LOCK = threading.Lock()
-st = {"phase": "pre", "shell_reads": 0, "post_reads": 0, "mid": None, "seq": 600, "dispatches": 0, "seen": set()}
+st = {"phase": "pre", "reads": 0, "post_reads": 0, "mid": None, "seq": 600, "dispatches": 0, "seen": set()}
 
 def fix(obj, mid=None):
     text = json.dumps(obj).replace("@TID@", TID)
@@ -670,12 +679,14 @@ def current():
     if st["phase"] == "pre":
         if MODE.startswith("empty"):
             s = empty_pre()
-        elif st["shell_reads"] <= INIT_BUSY:
+        elif st["reads"] <= INIT_BUSY:
             s = copy.deepcopy(S["running"])
         else:
             s = copy.deepcopy(S["idle"])
         s = fix(s)
-        if MODE == "archived-race":
+        # Archived between the last idle poll and the request: the target and session reads, INIT_BUSY's last busy
+        # poll and two idle ones come first, so only the request's own read sees it.
+        if MODE == "archived-race" and st["reads"] > INIT_BUSY + 2:
             s["bounded"]["projection"]["thread"]["archivedAt"] = "2026-10-17T19:40:00.000Z"
         notice_mode = MODE in ("late-notice", "late-history-owner", "late-history-clean")
         if notice_mode and os.path.isfile(os.environ["STUB_ARM_TRAILER"]):
@@ -760,15 +771,16 @@ class H(http.server.BaseHTTPRequestHandler):
             if self.headers.get("x-t3-orchestration-protocol") != "2":
                 return self._raw(400, "text/plain", "")
             if path == "/api/orchestration/shell":
-                st["shell_reads"] += 1
+                st["reads"] += 1
                 entry, _ = current()
-                return self._json({"schemaVersion": 1, "snapshotSequence": 3000 + st["shell_reads"], "archivedThreads": [],
+                return self._json({"schemaVersion": 1, "snapshotSequence": 3000 + st["reads"], "archivedThreads": [],
                                    "projects": [{"id": "proj-write-lane", "title": "write-lane", "workspaceRoot": "/tmp/wl"}],
                                    "threads": [entry]})
             if path.startswith("/api/orchestration/threads/") and path.endswith("/bounded"):
                 tid = urllib.parse.unquote(path[len("/api/orchestration/threads/"):-len("/bounded")])
                 if tid != TID:
                     return self._json({"code": "not_found", "reason": "thread_not_found"}, 404)
+                st["reads"] += 1
                 if st["phase"] == "compact":
                     st["post_reads"] += 1
                 _, bounded = current()
@@ -878,9 +890,12 @@ v2_check() {  # <label> <exit> <status result> <log must contain, or ->
   [ "$V2_STATUS" = "$3" ] && pass || faild "$1: status result should be '$3', got '$V2_STATUS'" "$V2_LOG_TXT"
   [ "$4" = "-" ] || { grep -qF -- "$4" <<< "$V2_LOG_TXT" && pass || faild "$1: the log must contain '$4'" "$V2_LOG_TXT"; }
   [ "$V2_POSTS" -eq 0 ] && pass || faild "$1: V2 has no HTTP write route and nothing may POST, saw $V2_POSTS"
+  # 2026-12-29: the shell is every thread the server ever made (49 MB, 30 to 64 s with 16,861 threads), past the client's
+  # request cap, so cycles that read it ended t3-api-error. A cycle is about one thread and reads only that one.
+  grep -q '"path": "/api/orchestration/shell' "$V2_WSLOG" && faild "$1: a cycle must never read the whole thread list" "$V2_LOG_TXT" || pass
 }
 
-# 7a. A normal compaction: busy for three shell reads, /compact queues a run that is pending for two reads and then
+# 7a. A normal compaction: busy for three reads, /compact queues a run that is pending for two reads and then
 #     completes with its compaction item; the resume baton goes out once, after the proof, and is consumed.
 v2_case ok
 v2_check "c7a ok" 0 ok "native compaction verified"

@@ -268,6 +268,9 @@ class H(http.server.BaseHTTPRequestHandler):
                 if not hung:
                     raise
         elif self.path.startswith("/api/orchestration/threads/"):
+            if STATE["hang"]:
+                # Keep the thread curl visible to the same timeout check as the shell curl.
+                import time; time.sleep(STATE["hang"])
             self._send({"page": {}, "snapshotSequence": 1, "thread": {"id": "x", "activities": []}})
         else:
             self._send({"error": "not found"}, 404)
@@ -675,19 +678,24 @@ H_ELAPSED=$((SECONDS - H_START))
 printf '%s\n' "$OUT" >> "$ALLOUT"
 [ "$rc" -eq 4 ] && [ "$H_ELAPSED" -le 5 ] && printf '%s' "$OUT" | grep -q 'transport error' \
   && pass || faild "a hung server must fail the call within the cap (rc=$rc, ${H_ELAPSED}s, cap 2s)" "$OUT"
-# The default cap is 30 s (and a connect cap of 5 s): read it off the curl that is running.
+# The default cap is 30 s, and 120 s for the shell, the one answer that holds every thread
+# (2026-12-29: 30 to 64 s with 16,861 threads), with a connect cap of 5 s: read it off the curl that is running.
+for spec in "120 shell" "30 thread thread-aaaa"; do
+cap="${spec%% *}"
 curl -s -X POST "$OPS_T3_BASE/__hang/4" >/dev/null
-"$SCRIPT" shell >/dev/null 2>&1 & HPID=$!
+# shellcheck disable=SC2086  # the spec is a subcommand and its argument
+"$SCRIPT" ${spec#* } >/dev/null 2>&1 & HPID=$!
 CURL_ARGS=""
 for _ in $(seq 1 30); do
-  # Only this run's curl: other suites (and other copies of this one) run curl too.
-  CURL_ARGS="$(ps -eo args 2>/dev/null | grep -F 'curl ' | grep -F -- "127.0.0.1:$PORT/" | grep -v grep | head -1)"
+  # Match this run's orchestration request. Its protocol probe always has a 30 s cap.
+  CURL_ARGS="$(ps -eo args 2>/dev/null | grep -F 'curl ' | grep -F -- "127.0.0.1:$PORT/api/orchestration/" | grep -v grep | head -1)"
   [ -n "$CURL_ARGS" ] && break; sleep 0.1
 done
 wait "$HPID" 2>/dev/null
-printf '%s' "$CURL_ARGS" | grep -q -- '--max-time 30' && printf '%s' "$CURL_ARGS" | grep -q -- '--connect-timeout 5' \
-  && pass || faild "the default curl cap should be --max-time 30 --connect-timeout 5" "$CURL_ARGS"
+printf '%s' "$CURL_ARGS" | grep -q -- "--max-time $cap " && printf '%s' "$CURL_ARGS" | grep -q -- '--connect-timeout 5' \
+  && pass || faild "the default curl cap of ${spec#* } should be --max-time $cap --connect-timeout 5" "$CURL_ARGS"
 if printf '%s' "$CURL_ARGS" | grep -qF "$SENTINEL"; then faild "TOKEN LEAK: sentinel on the curl command line"; else pass; fi
+done
 reset_stub
 
 # A server that rejects the settle does not end the wait or fake a success.
@@ -811,6 +819,13 @@ LOG, PORTF, FX = sys.argv[1:4]
 ENV = json.load(open(FX + "/environment.json"))
 SHELL = json.load(open(FX + "/shell.json"))
 BOUNDED = json.load(open(FX + "/bounded.json"))
+# active-turn reads the thread's own /bounded (2026-12-29): give the shell's other root threads one, holding the
+# run their shell entry names, so the two routes describe the same thread.
+for _t in SHELL["threads"]:
+    if _t["id"] in ("v2-running", "v2-approval", "v2-completed-idle"):
+        BOUNDED[_t["id"]] = {"snapshotSequence": 1, "projection": {
+            "thread": {"id": _t["id"], "lineage": _t.get("lineage")}, "messages": [], "turnItems": [],
+            "runs": [{"id": _t["latestRunId"], "ordinal": 1, "status": _t["status"]}]}}
 NOW_RE = re.compile(r"^@now-(\d+)s@$")
 SPA = "<!doctype html><html><head><title>T3 Code</title></head><body><div id=\"root\"></div></body></html>"
 MODE = {"shell": "json"}
@@ -1015,6 +1030,60 @@ for tid in "$CHILD_ID" no-such-thread; do
   [ "$rc" -eq 5 ] && [ -z "$OUT" ] && pass || faild "V2 active-turn on '$tid' (subagent child or unknown) should exit 5, got rc=$rc" "$OUT"
 done
 
+# One thread's run state from its /bounded alone (2026-12-29, lib/t3_api_v2.py own_entry): active-turn, snapshot
+# <id> and thread --no-shell never ask for the shell, and agree with it.
+BT=v2-completed-bg-subagent
+for spec in "active-turn $BT" "snapshot $BT" "thread $BT --no-shell"; do
+  # shellcheck disable=SC2086  # the spec is a subcommand and its arguments
+  B="$(v2_mark)"; v2 $spec; rc=$?
+  REQS="$(reqs_since "$STUB2_LOG" "$B")"
+  [ "$rc" -eq 0 ] && [ "$REQS" = "$(printf '%s\nGET /api/orchestration/threads/%s/bounded 2' "$ENVREQ" "$BT")" ] \
+    && pass || faild "V2 $spec must read that thread's /bounded and nothing else (rc=$rc)" "$REQS | $ERR"
+done
+for tid in "$CHILD_ID" v2-archived no-such-thread; do
+  v2 snapshot "$tid"; rc=$?
+  [ "$rc" -eq 5 ] && [ -z "$OUT" ] && pass || faild "V2 snapshot '$tid' (not a live root thread) should exit 5, got rc=$rc" "$OUT"
+done
+python3 - "$FX" "$HERE/../lib" <<'PY'
+import copy, datetime, json, os, sys
+fx, lib = sys.argv[1:3]
+sys.dont_write_bytecode = True
+sys.path.insert(0, lib)
+import t3_api_v2 as L
+now = datetime.datetime(2026, 12, 29, 16, 0, tzinfo=datetime.timezone.utc)
+B = json.load(open(os.path.join(fx, "bounded.json")))["v2-completed-bg-subagent"]
+fails = []
+def check(cond, what):
+    if not cond:
+        fails.append(what)
+def own(runs, items=(), messages=()):
+    b = copy.deepcopy(B); p = b["projection"]
+    p.update(runs=[dict(id="r%d" % i, ordinal=i, status=s, requestedAt="2026-12-29T15:00:0%dZ" % i) for i, s in enumerate(runs)],
+             turnItems=list(items), visibleTurnItems=[], messages=list(messages))
+    s = L.own_snapshot(b, "v2-completed-bg-subagent", now)["threads"][0]["session"]
+    return s["status"], s["activeTurnId"], s["lastError"]
+check(own([]) == ("idle", None, None), "no runs is idle")
+check(own(["completed"]) == ("ready", None, None), "a finished run is ready")
+for st in ("preparing", "starting", "running", "waiting"):
+    check(own(["completed", st])[1] == "r1", "a %s run is the active turn" % st)
+check(own(["completed", "queued"])[1] is not None, "a queued run about to start is busy")
+check(own(["completed", "brand-new-status"])[1] is not None, "an unknown run status never reads idle")
+check(own(["failed", "queued"])[1] is None and own(["interrupted", "queued"])[1] is None,
+      "a queue held behind a failed or stopped run does not block, as the shell reads it")
+check(own(["failed", "queued", "running"])[1] == "r2", "a running run is busy whatever is held")
+err = {"type": "error", "runId": "r1", "failure": {"message": "provider said no"}}
+check(own(["completed", "failed"], [err]) == ("error", None, "provider said no"), "lastError is the failed run's error")
+check(own(["completed", "failed"])[2], "a failed run with no error item still carries an error")
+check(own(["completed", "failed", "completed"], [err])[2] is None, "an older run's error is not the thread's")
+fresh = {"role": "user", "createdAt": "2026-12-29T15:59:30Z"}
+check(own(["completed"], messages=[fresh])[0] == "starting", "a message no run has adopted yet is about to start one")
+check(own(["completed"], messages=[dict(fresh, createdAt="garbled")])[0] == "starting", "an unreadable stamp reads busy")
+check(own(["completed"], messages=[dict(fresh, createdAt="2026-12-29T14:00:00Z")])[0] == "ready", "an old message does not")
+if fails:
+    sys.stderr.write("own_entry checks failed:\n  " + "\n  ".join(fails) + "\n"); sys.exit(1)
+PY
+[ $? -eq 0 ] && pass || faild "one thread's run state from /bounded alone (see above)"
+
 # thread: /bounded with a quoted id, the shell laid over it, V1-shaped.
 B="$(v2_mark)"; v2 thread v2-completed-bg-subagent 1; rc=$?
 REQS="$(reqs_since "$STUB2_LOG" "$B")"
@@ -1071,7 +1140,7 @@ PY
 for spec in "html:answered text/html, not JSON" "nothreads:the shell answer has no threads list"; do
   mode="${spec%%:*}"; why="${spec#*:}"
   curl -s -X POST "$V2BASE/__shell/$mode" >/dev/null
-  for sub in shell snapshot "active-turn v2-running"; do
+  for sub in shell snapshot; do
     v2 $sub; rc=$?
     [ "$rc" -eq 6 ] && [ -z "$OUT" ] && [ "$(printf '%s\n' "$ERR" | wc -l)" -eq 1 ] && printf '%s' "$ERR" | grep -qF -- "$why" \
       && pass || faild "V2 $sub with a '$mode' shell must exit 6 naming '$why', got rc=$rc" "out=$OUT err=$ERR"

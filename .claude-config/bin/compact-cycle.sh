@@ -380,6 +380,20 @@ EMPTY_COMPACT_TEXT="Start a conversation before compacting this thread."
 # compaction.
 t3api() { "$T3_API" "$@"; }
 
+# t3_retry <command...>: run a READ, again after a transport blip (exit 4), three tries in all.
+# Every read of this script goes through it. Until 2026-12-29 the first two (the target and its
+# session) did not, and one slow answer there ended the cycle: 13 of the 14 t3-api-error
+# cycles from 2026-12-24 to 12-29. Prints the last answer, returns the last code. Never for a write.
+t3_retry() {
+  local out rc i
+  for i in 1 2 3; do
+    out="$("$@")"; rc=$?
+    [ "$rc" -ne 4 ] && break
+    [ "$i" -lt 3 ] && sleep "$T3_POLL"
+  done
+  printf '%s' "$out"; return "$rc"
+}
+
 # t3_rc_reason <t3-api.sh exit code>: what it means, one phrase (see T3-API EXIT CODES above).
 t3_rc_reason() {
   case "$1" in
@@ -439,22 +453,23 @@ t3_write_fail() {
 t3_resolve() {
   [ -n "$T3_THREAD" ] && return 0
   local rc out
-  t3api active-turn "$TARGET" >/dev/null; rc=$?
+  t3_retry t3api active-turn "$TARGET" >/dev/null; rc=$?
   if [ "$rc" -eq 0 ]; then T3_THREAD="$TARGET"; return 0; fi
   [ "$rc" -eq 5 ] || return "$rc"
-  out="$(t3api thread-for-session "$TARGET")"; rc=$?
+  out="$(t3_retry t3api thread-for-session "$TARGET")"; rc=$?
   [ "$rc" -eq 0 ] || return "$rc"
   [ -n "$out" ] || return 5
   T3_THREAD="$out"
 }
 
 # One snapshot read -> "<activeTurnId/provider-busy/null>\t<lastError-or-empty>\t<session.status>"
-# for T3_THREAD (poll_fields splits it). All fields from a single GET so a poll is one request
+# for T3_THREAD (poll_fields splits it), read for that thread alone (t3-api.sh snapshot <id>).
+# All fields from a single GET so a poll is one request
 # (keeps the completion error-check and the idle detection on the same snapshot). Exit 5 if the
 # thread has left the snapshot.
 t3_poll() {
   local snap rc
-  snap="$(t3api snapshot)"; rc=$?
+  snap="$(t3api snapshot "$T3_THREAD")"; rc=$?
   [ "$rc" -eq 0 ] || return "$rc"
   printf '%s' "$snap" | python3 -c '
 import json, sys
@@ -477,15 +492,7 @@ sys.exit(5)' "$T3_THREAD"; rc=$?
 
 # Retry a transient poll blip (t3_poll rc 4 = HTTP/transport) a few times before it
 # aborts a cycle; rc 0 and rc 5 (thread genuinely absent) pass straight through.
-t3_poll_retry() {
-  local out rc i
-  for i in 1 2 3; do
-    out="$(t3_poll)"; rc=$?
-    [ "$rc" -ne 4 ] && { printf '%s' "$out"; return "$rc"; }
-    sleep "$T3_POLL"
-  done
-  printf '%s' "$out"; return "$rc"
-}
+t3_poll_retry() { t3_retry t3_poll; }
 
 # t3_session_present: prints yes or no, whether the thread has a live provider session
 # (session != null). Refuse to dispatch into a thread with no session: a turn.start there
@@ -495,7 +502,7 @@ t3_poll_retry() {
 # V2's "no conversation yet" case is the nothing-to-compact answer.
 t3_session_present() {
   local snap rc
-  snap="$(t3api snapshot)"; rc=$?
+  snap="$(t3_retry t3api snapshot "$T3_THREAD")"; rc=$?
   [ "$rc" -eq 0 ] || return "$rc"
   printf '%s' "$snap" | python3 -c '
 import json, sys
@@ -512,15 +519,7 @@ sys.exit(5)' "$T3_THREAD"; rc=$?
 # t3_status_retry <message-id>: compact-status, retrying a transport blip (exit 4) three
 # times like t3_poll_retry: the read is idempotent, and one lost read must not abandon a
 # compaction that is already running.
-t3_status_retry() {
-  local out rc i
-  for i in 1 2 3; do
-    out="$(t3api compact-status "$T3_THREAD" "$1")"; rc=$?
-    [ "$rc" -ne 4 ] && { printf '%s' "$out"; return "$rc"; }
-    sleep "$T3_POLL"
-  done
-  printf '%s' "$out"; return "$rc"
-}
+t3_status_retry() { t3_retry t3api compact-status "$T3_THREAD" "$1"; }
 
 # poll_fields <t3_poll line>: split it into P_ATID, P_LERR and P_STATUS (tab separated; t3_poll
 # flattens lastError to one line with no tab) and stamp P_AT. Call it in this shell, never in a
@@ -541,7 +540,7 @@ t3_diag() {
   local out rc
   [ "${T3_DIAG:-1}" = 0 ] && return 0
   [ -n "$T3_THREAD" ] || return 0
-  out="$(timeout 20 "$T3_API" thread "$T3_THREAD" 1 2>&1)"; rc=$?
+  out="$(timeout 20 "$T3_API" thread "$T3_THREAD" 1 --no-shell 2>&1)"; rc=$?
   if [ "$rc" -ne 0 ]; then log "diag: thread read failed: t3-api.sh exit $rc"; return 0; fi
   log "diag: $(printf '%s' "$out" | python3 -c '
 import json, sys
@@ -981,15 +980,7 @@ arm_py() { python3 -I -B -c "$ARM_PY" "$SELF_DIR/lib" "$@"; }
 
 # t3_thread_retry: t3-api.sh thread for T3_THREAD, retrying a transport blip (exit 4) three
 # times like t3_poll_retry: the read is idempotent.
-t3_thread_retry() {
-  local out rc i
-  for i in 1 2 3; do
-    out="$(t3api thread "$T3_THREAD")"; rc=$?
-    [ "$rc" -ne 4 ] && { printf '%s' "$out"; return "$rc"; }
-    sleep "$T3_POLL"
-  done
-  printf '%s' "$out"; return "$rc"
-}
+t3_thread_retry() { t3_retry t3api thread "$T3_THREAD" --no-shell; }
 
 # arm_stand_down <result> <reason> [<label>]: nothing is sent. The baton goes back to the draft path
 # (or beside it when a newer draft is there, never over it), the record and any trailer go, and the
