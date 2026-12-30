@@ -38,7 +38,7 @@ silent() { if [ "$RC" -eq 0 ] && [ -z "$OUT" ] && [ ! -s "$T/err" ]; then pass "
 context() { # <label> <event>: one additionalContext line for that event, carrying the message
   if [ "$RC" -eq 0 ] && [ "$(printf '%s\n' "$OUT" | wc -l | tr -d ' ')" = 1 ] \
      && [ "$(jq -r .hookSpecificOutput.hookEventName <<<"$OUT" 2>/dev/null)" = "$2" ] \
-     && jq -e '.hookSpecificOutput.additionalContext | test("not record a decision as declined") and test("Re-ask once") and test("stated default") and test("unless they say they declined")' <<<"$OUT" >/dev/null 2>&1; then pass "$1"
+     && jq -e '.hookSpecificOutput.additionalContext | test("not record a decision as declined") and test("ask once more through the question tool") and test("go ahead with your recommendation") and test("unless they say they declined")' <<<"$OUT" >/dev/null 2>&1; then pass "$1"
   else fail "$1" "rc=$RC out='${OUT:0:200}'"; fi
 }
 blocked() { # <label>

@@ -66,8 +66,8 @@ MESSAGE = (
     "Your AskUserQuestion was rejected before the Operator answered. In T3 Code a message or notification "
     "that arrives while a question is pending cancels it, and the tool result then reads as if the user "
     "declined. Treat it as no answer unless they say they declined: do not record a decision as declined "
-    "and do not tell the Operator they declined. Re-ask once (numbered prose, with your recommendation and what "
-    "happens if they say nothing), or proceed on the stated default when the work is reversible. If the "
+    "and do not tell the Operator they declined. If the work is reversible, go ahead with your "
+    "recommendation and say so. Otherwise ask once more through the question tool. If the "
     "message that just arrived settles the question, use that."
 )
 

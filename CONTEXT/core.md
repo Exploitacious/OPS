@@ -66,10 +66,10 @@ Never ask permission to do assigned work, including the lanes and resources
 it needs with a clear purpose (P11). Investigation paths and rejected
 options belong in the commit, doc, or changelog.
 
-A person's approval is the control: where one approves each call, add no holds
-or safeguards; a known risk goes in what the approver reads. A plan is
-parallel work, never a queue: only what a person or outside system holds waits,
-its reason named. Sort what turns up: a problem this work broke, exposed or
+A person's approval is the control: add no hold, gate or second confirmation
+nobody asked for, in plans too; a known risk goes in what they read.
+A plan is parallel work, never a queue: only what a person or outside system
+holds waits, reason named. Sort what turns up: a problem this work broke, exposed or
 needs is fixed now; an independent one gets its own ticket; a nice-to-have goes
 to Follow-ups.
 

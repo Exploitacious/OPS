@@ -41,7 +41,10 @@ The intake and plan-tracking contract is in
 [foreman: Intake and reporting](foreman.md#intake-and-reporting). Track
 progress against a visible list.
 
-Close loops now; do not schedule them. Scope to what the assignment needs and
+Close loops now; do not schedule them. When a date looks needed, ask what you
+can do to make it possible sooner: there is always a reason to wait, so "why
+not now" finds one, and this question finds the way. Scope to what the
+assignment needs and
 finish it in the session: reversible, low-impact work with a read-back and an
 instant rollback beats a multi-day audit, a next-day verification, or a
 recurring retry. A wait or gate needs a named external blocker and a risk that
