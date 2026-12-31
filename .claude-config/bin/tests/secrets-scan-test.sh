@@ -95,6 +95,20 @@ out="$(printf 'see the vault %s password: long-enough\n' "$long" | "$SCAN" --std
 [ "$rc" = 0 ] && [ -z "$out" ] && ok "a pointer word at the start of a 200 KB line still makes it a pointer" \
   || bad "pointer on a long line" "exit $rc: ${out:0:200}"
 
+# One grep per pattern for a text, however long: one per line made a scan of long files take over 15 minutes.
+mkdir "$T/bin"; real="$(command -v grep)"
+printf '#!/bin/sh\necho x >> "%s"\nexec "%s" "$@"\n' "$T/greps" "$real" > "$T/bin/grep"; chmod +x "$T/bin/grep"
+{ for ((i = 0; i < 400; i++)); do echo "a plain line, number $i"; done; printf '%s\n' "${tokens[1]}"; } > "$T/many"
+out="$(PATH="$T/bin:$PATH" "$SCAN" --stdin t < "$T/many")"; rc=$?; n="$(wc -l < "$T/greps")"
+[ "$rc" = 1 ] && [ "$out" = "t:401: github-token" ] && [ "$n" -lt 40 ] && ok "a long text is read once per pattern ($n greps for 401 lines)" \
+  || bad "greps for a long text" "exit $rc, $n greps: ${out:0:200}"
+printf '#!/bin/sh\ncat >/dev/null\nexit 2\n' > "$T/bin/grep"
+out="$(PATH="$T/bin:$PATH" "$SCAN" --stdin t < "$T/tokens" 2>/dev/null)"; rc=$?
+[ "$rc" = 2 ] && [ -z "$out" ] && ok "a grep that cannot run is exit 2, never a clean text" || bad "failing grep" "exit $rc: $out"
+out="$(printf 'one\0two\n\n%s\r\nsee the vault: password: long-enough\npassword: long-enough\n' "${tokens[1]}" | "$SCAN" --stdin t 2>&1)"; rc=$?
+[ "$rc" = 1 ] && [ "$out" = $'t:3: github-token\nt:5: password-assignment' ] && ok "NUL bytes, empty lines and CRLF keep the line numbers right" \
+  || bad "odd bytes" "exit $rc: $out"
+
 echo
 echo "secrets-scan-test: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

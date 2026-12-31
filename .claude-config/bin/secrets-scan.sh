@@ -57,51 +57,64 @@ SOFT_PATTERNS=(
 # Lines that are pointers or docs-about-secrets, not secrets.
 POINTER_RE='(sops|vault|1password|1Password|\.env|redacted|REDACTED|<[a-z-]+>|placeholder|example|pointer|see )'
 
+# The whole text goes through grep once per pattern, not once per line: a line at a time
+# started 22 greps for each line, and one box's lessons files took over 15 minutes.
+#
 # grep exits 0 on a match, 1 on no match, and 2 or more on an error (a pattern
 # this grep cannot compile, an engine limit, a broken pipe). An error is not "no
-# match": the line was not scanned. The old `if grep -q` read every grep error as
-# a clean line, so a scanner that could not run passed everything; now a line
-# grep could not read makes the result exit 2, and secrets-guard blocks the write.
-# A found credential (exit 1) still wins, because it is the more useful answer.
-# `grep -q` is safe here, unlike in hooks/git-guard.sh (where a match in line 1 of a long
-# text was lost to SIGPIPE): each call gets one line, and grep answers only at its end.
-scan_stream() { # $1 = label for output
-  local label="$1" rc=0 err=0 lineno=0 line entry name re st
-  while IFS= read -r line || [ -n "$line" ]; do
-    lineno=$((lineno + 1))
-    for entry in "${HARD_PATTERNS[@]}"; do
-      name="${entry%%|*}"; re="${entry#*|}"
-      printf '%s' "$line" | grep -qE -- "$re"; st=$?
-      if [ "$st" -eq 0 ]; then
-        echo "${label}:${lineno}: ${name}"
-        rc=1
-      elif [ "$st" -ne 1 ]; then
-        echo "secrets-scan: ${label}:${lineno}: grep failed on ${name} (exit ${st}); line not scanned" >&2
-        err=1
-      fi
-    done
-    # A failed pointer test must not exempt the line: scan it as a non-pointer.
-    printf '%s' "$line" | grep -qiE -- "$POINTER_RE"; st=$?
+# match": the text was not scanned for that pattern. So it makes the result exit 2,
+# and secrets-guard blocks the write. A found credential (exit 1) still wins, because
+# it is the more useful answer.
+
+# The numbers of the lines of $TEXT that match, one a line. grep's own exit status, or 2
+# when a part of the pipe failed. No here-string: where bash cannot write its temporary
+# file, grep never runs and the 1 that comes back would read as clean.
+matching_lines() { # $1 = grep flags, $2 = pattern
+  local st
+  printf '%s\n' "$TEXT" | grep "$1" -- "$2" | cut -d: -f1
+  st=("${PIPESTATUS[@]}")
+  [ "${st[1]}" -le 1 ] || return "${st[1]}"
+  [ "${st[0]}" -eq 0 ] && [ "${st[2]}" -eq 0 ] || return 2
+  return "${st[1]}"
+}
+
+scan_stream() { # $1 = label for output; the text on stdin
+  local label="$1" hits="" pointers="" err=0 i=0 entry name lines n st TEXT
+  # Without NUL bytes, which bash drops with a warning and which make grep call a text binary.
+  if ! TEXT="$(LC_ALL=C tr -d '\000')"; then
+    echo "secrets-scan: ${label}: could not read the text; not scanned" >&2
+    return 2
+  fi
+  for entry in "${HARD_PATTERNS[@]}"; do
+    i=$((i + 1)); name="${entry%%|*}"
+    lines="$(matching_lines -anE "${entry#*|}")"; st=$?
     if [ "$st" -gt 1 ]; then
-      echo "secrets-scan: ${label}:${lineno}: grep failed on the pointer check (exit ${st}); scanning as a non-pointer" >&2
-      err=1
+      echo "secrets-scan: ${label}: grep failed on ${name} (exit ${st}); not scanned for it" >&2; err=1
     fi
-    if [ "$st" -ne 0 ]; then
-      for entry in "${SOFT_PATTERNS[@]}"; do
-        name="${entry%%|*}"; re="${entry#*|}"
-        printf '%s' "$line" | grep -qiE -- "$re"; st=$?
-        if [ "$st" -eq 0 ]; then
-          echo "${label}:${lineno}: ${name}"
-          rc=1
-        elif [ "$st" -ne 1 ]; then
-          echo "secrets-scan: ${label}:${lineno}: grep failed on ${name} (exit ${st}); line not scanned" >&2
-          err=1
-        fi
-      done
-    fi
+    for n in $lines; do hits+="$n $i $name"$'\n'; done
   done
-  [ "$rc" -eq 1 ] && return 1
-  [ "$err" -eq 1 ] && return 2
+  # A failed pointer test must not exempt a line: with no answer, no line is a pointer.
+  pointers="$(matching_lines -aniE "$POINTER_RE")"; st=$?
+  if [ "$st" -gt 1 ]; then
+    echo "secrets-scan: ${label}: grep failed on the pointer check (exit ${st}); scanning every line as a non-pointer" >&2
+    err=1; pointers=""
+  fi
+  pointers=" ${pointers//$'\n'/ } "
+  for entry in "${SOFT_PATTERNS[@]}"; do
+    i=$((i + 1)); name="${entry%%|*}"
+    lines="$(matching_lines -aniE "${entry#*|}")"; st=$?
+    if [ "$st" -gt 1 ]; then
+      echo "secrets-scan: ${label}: grep failed on ${name} (exit ${st}); not scanned for it" >&2; err=1
+    fi
+    for n in $lines; do
+      case "$pointers" in *" $n "*) ;; *) hits+="$n $i $name"$'\n' ;; esac
+    done
+  done
+  if [ -n "$hits" ]; then  # in the order of the lines, then of the lists
+    printf '%s' "$hits" | sort -n -k1,1 -k2,2 | while read -r n i name; do echo "${label}:${n}: ${name}"; done
+    return 1
+  fi
+  [ "$err" -eq 0 ] || return 2
   return 0
 }
 

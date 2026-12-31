@@ -4,6 +4,17 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2026-12-31: the secrets scan takes seconds, not minutes
+
+### Fixed
+
+- **`bin/secrets-scan.sh` reads a text once per pattern, not once per line.** It started 22 greps
+  for every line, so a copy with long lessons files waited over 15 minutes for `verify-ops.sh`, past
+  the limit of whatever ran it, and a large write to a memory file could outlast its guard. This
+  template now scans in 11 seconds instead of almost 15 minutes. What it finds has not changed: old
+  and new gave the same answer on 800 generated lines with about 950 findings between them. An
+  error message names the text and the pattern now, no longer the line.
+
 ## 2026-12-31: guards that read to the end, a sandboxed browser, a surer desktop
 
 **Do this on each copy after the update.** The guard, scanner, briefing and `adesk` changes are
