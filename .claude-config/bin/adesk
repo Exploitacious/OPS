@@ -35,6 +35,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -61,7 +62,11 @@ VERSION = "2.5.1+umb2"
 
 
 class NotNow(RuntimeError):
-    """Not this thread's turn. Nothing was done."""
+    """Not this thread's turn. Nothing was done. `kind` is the class of reason, all of it that goes to the journal."""
+
+    def __init__(self, why, kind):
+        super().__init__(why)
+        self.kind = kind
 
 
 class SteppedIn(RuntimeError):
@@ -232,7 +237,7 @@ def show_mine(watching):
     if now == mine:
         return
     if watching and any(w["workspace"] == now for w in windows()):
-        raise NotNow(f"the owner is watching '{now}'. Ask them to switch to your tab: adesk ask \"...\"")
+        raise NotNow(f"the owner is watching '{now}'. Ask them to switch to your tab: adesk ask \"...\"", "owner-watching")
     sway("workspace", quoted(mine))
     if visible() != mine:
         raise RuntimeError(f"Sway did not bring up your workspace '{mine}', so nothing was done")
@@ -241,15 +246,15 @@ def show_mine(watching):
 # ---- turns ---------------------------------------------------------------------------------------------------
 
 def owner_busy():
-    """(why agents must keep their hands off now or None, is anyone watching). Call it with the state lock held."""
+    """(why agents must keep their hands off now, as a NotNow, or None; is anyone watching). Call it with the state lock held."""
     try:
         watching, ago = viewer()
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, http.client.HTTPException) as exc:
-        return f"cannot tell whether the owner is using the desktop, so hands off: {exc}", True
+        return NotNow(f"cannot tell whether the owner is using the desktop, so hands off: {exc}", "cannot-tell"), True
     if hold(ago):
-        return "the owner is driving (\"I'm driving\" is on). It ends when they press Hand back; adesk ask \"...\" reaches them", watching
+        return NotNow("the owner is driving (\"I'm driving\" is on). It ends when they press Hand back; adesk ask \"...\" reaches them", "owner-driving"), watching
     if ago is not None and ago < QUIET:
-        return f"the owner is using the desktop; try again in {int(QUIET - ago) + 1} s", watching
+        return NotNow(f"the owner is using the desktop; try again in {int(QUIET - ago) + 1} s", "owner-input"), watching
     return None, watching
 
 
@@ -279,15 +284,15 @@ def turn(view=True, keep=True):
     try:
         acting.__enter__()
     except BlockingIOError:
-        raise NotNow("another action on the desktop is still running; look at the screen again before you repeat this one") from None
+        raise NotNow("another action on the desktop is still running; look at the screen again before you repeat this one", "action-running") from None
     try:
         with lock():
             busy, watching = owner_busy()
             if busy:
-                raise NotNow(busy)
+                raise busy
             held = load("turn")
             if held and held["thread"] != who and held["until"] > time.time():
-                raise NotNow(f"'{title(held['thread'])}' has the desktop for up to {int(held['until'] - time.time()) + 1} s more")
+                raise NotNow(f"'{title(held['thread'])}' has the desktop for up to {int(held['until'] - time.time()) + 1} s more", "other-thread")
             if view:
                 show_mine(watching)
             if keep:
@@ -337,7 +342,8 @@ def start(argv, extra=(), who=None):
     env = desktop_env()
     # A session bus of its own: Chrome and Electron ask systemd over the bus for a scope outside our slice, which
     # would take them out from under its limits, and the owner's keyring answers on the shared one.
-    command = ["systemd-run", "--user", "--quiet", "--collect", f"--slice={SLICE}", f"--unit={unit}",
+    # --expand-environment=no: systemd would expand ${VAR} in the program's own arguments, to nothing if it lacks VAR.
+    command = ["systemd-run", "--user", "--quiet", "--collect", "--expand-environment=no", f"--slice={SLICE}", f"--unit={unit}",
                f"--working-directory={Path.home() if who else os.getcwd()}", *extra]
     command += [f"--setenv={k}={env[k]}" for k in ("WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "PATH") if env.get(k)]
     subprocess.run([*command, "--", "dbus-run-session", "--", program, *argv[1:]], check=True, timeout=15)
@@ -383,8 +389,10 @@ def chrome(argv):
     # systemd removes a unit's runtime directory when it ends, so the profile goes with the browser.
     name = f"adesk-profile-{time.time_ns() // 10**6}"
     profile = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / name
+    # --password-store=basic: with a keyring on the box and none unlocked on this private bus, Chrome opens a password
+    # window over the page. The profile is thrown away, so nothing is worth a keyring.
     return ([str(builds[-1]), f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check", "--disable-gpu",
-             "--disable-infobars", "--ozone-platform=wayland", argv[0] if argv else "about:blank"],
+             "--disable-infobars", "--ozone-platform=wayland", "--password-store=basic", argv[0] if argv else "about:blank"],
             (f"--property=RuntimeDirectory={name}", "--property=RuntimeDirectoryMode=0700"))
 
 
@@ -523,8 +531,10 @@ def cmd_drag(argv):
     with turn(), Mouse() as mouse:
         point(x2, y2)  # refuses an end outside the screen before anything is held
         point(x1, y1)
-        button("press")
+        # Python skips `finally` on SIGTERM, which would leave the button down under the owner's hands.
+        before = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
         try:
+            button("press")  # inside, so a signal that lands during the press lets go too
             at = (x1, y1)
             for n in range(1, steps + 1):
                 if n > 1:
@@ -532,13 +542,24 @@ def cmd_drag(argv):
                 to = (x1 + (x2 - x1) * n // steps, y1 + (y2 - y1) * n // steps)
                 mouse.move(to[0] - at[0], to[1] - at[1])
                 at = to
+            # A drop target ignores a release that comes right behind the pointer's arrival: without these, 9 of 25
+            # drops onto a web page were lost, each with exit 0. They end where asked, so near the left edge, where the
+            # screen would swallow a step to the left, they start to the right.
+            for dx in (2, -1, -1) if x2 < 2 else (-2, 1, 1):
+                time.sleep(0.03)
+                stop_if_busy(f"dragging to {x2},{y2} and letting go there")
+                mouse.move(dx, 0)
+            time.sleep(0.03)
         finally:
             button("release")  # never leave a button down under the owner's hands
+            signal.signal(signal.SIGTERM, before)
     return 0
 
 
 def wtype(*args, text=None):
-    subprocess.run(["wtype", *args], env=desktop_env(), input=text, text=True, check=True, timeout=60)
+    # wtype reads its input by the locale: under LANG=C, or one the box does not have, it stops at the first accented
+    # letter and still exits 0. C.UTF-8 is built into glibc; the programs typed into keep the session's locale.
+    subprocess.run(["wtype", *args], env=dict(desktop_env(), LC_ALL="C.UTF-8"), input=text, encoding="utf-8", check=True, timeout=60)
 
 
 def argument(argv):
@@ -546,7 +567,7 @@ def argument(argv):
 
 
 def cmd_type(argv):
-    text = argument(argv)
+    text = argument(argv).replace("\r\n", "\n")  # wtype presses Return for each of CR and LF, so a form could submit twice
     with turn():
         window = keyboard()
         for at in range(0, len(text), BURST):
@@ -672,7 +693,8 @@ if ffmpeg -v error -y -i "$tmp/raw.mp4" -c copy -bsf:v h264_metadata=video_full_
 else
     [ ! -e "$1" ] && mv -T "$tmp/raw.mp4" "$1"
 fi"""
-    subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--slice={SLICE}", f"--unit={unit}", "--property=KillSignal=SIGINT",
+    # --expand-environment=no here too: the script's ${...} and a path holding one belong to bash, not to systemd.
+    subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--expand-environment=no", f"--slice={SLICE}", f"--unit={unit}", "--property=KillSignal=SIGINT",
                     *(f"--setenv={k}={env[k]}" for k in ("WAYLAND_DISPLAY", "PATH")), "--", "bash", "-c", script, "record", str(target), str(seconds), OUTPUT],
                    check=True, timeout=15)
     print(f"recording {seconds} s to {target}; adesk record stop ends it early. The file is there when it has ended")
@@ -972,6 +994,15 @@ COMMANDS = {  # name: (function, fewest arguments, most)
 }
 
 
+def note_refusal(kind):
+    """One journal line for each action refused, so the waits can be counted (journalctl -t adesk). The class of reason
+    only: no thread, window title or text."""
+    try:
+        subprocess.run(["logger", "-t", "adesk", "--", f"refused: {kind}"], check=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as exc:  # the refusal stands; the count misses one, and says so
+        print(f"adesk: could not write the refusal to the journal ({type(exc).__name__})", file=sys.stderr)
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(__doc__.strip())
@@ -984,6 +1015,7 @@ def main(argv):
         return function(argv[1:])
     except NotNow as exc:
         print(f"adesk: {exc}", file=sys.stderr)
+        note_refusal(exc.kind)
         return 4
     except SteppedIn as exc:
         print(f"adesk: {exc}", file=sys.stderr)

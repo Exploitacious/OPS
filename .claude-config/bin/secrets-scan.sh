@@ -17,17 +17,27 @@
 #   SOFT: assignment-style (password:, api_key=); skipped when the line
 #          already reads as a pointer (sops/vault/1password/.env/redacted),
 #          because pointers are exactly what we WANT written.
+#
+# The HARD shapes follow the issuer's real format, so a name in prose ("a gho_ token",
+# "tskey-auth") passes. Two that are not obvious: every Tailscale key id ends in CNTRL
+# (a made-up key without it passes), and ASIA is exactly 16 more characters, so a word in
+# capitals passes. GitHub's long ghs_ tokens (ghs_APPID_JWT, 2026) are caught as "jwt".
+# lib/secret_shapes.py (bin/card) holds the same list: change both together.
 set -uo pipefail
 
 HARD_PATTERNS=(
-  'github-token|ghp_[A-Za-z0-9]{20,}'
+  'github-token|ghp_[A-Za-z0-9]{20,}|gh[ousr]_[A-Za-z0-9]{36,}'
   'github-pat|github_pat_[A-Za-z0-9_]{20,}'
   'openai-anthropic-key|(^|[^A-Za-z0-9/_-])sk-[A-Za-z0-9_-]{20,}'
   'anthropic-key|sk-ant-[A-Za-z0-9_-]{20,}'
-  'slack-token|xox[baprs]-[A-Za-z0-9-]{10,}'
-  'aws-access-key|AKIA[0-9A-Z]{16}'
+  'slack-token|xox[baprs]-[A-Za-z0-9-]{10,}|xapp-[0-9]-[A-Z0-9]{8,}-[0-9]{8,}-[A-Za-z0-9]{32,}'
+  'aws-access-key|AKIA[0-9A-Z]{16}|ASIA[A-Z2-7]{16}([^A-Za-z0-9]|$)'
   'google-api-key|AIza[0-9A-Za-z_-]{30,}'
   'gitlab-pat|glpat-[A-Za-z0-9_-]{20,}'
+  'tailscale-key|tskey-[a-z]+-[0-9A-Za-z]+CNTRL-[0-9A-Za-z]{16,}'
+  'npm-token|npm_[A-Za-z0-9]{36,}'
+  'huggingface-token|(^|[^A-Za-z0-9]|\\[nrt])hf_[A-Za-z0-9]{34,}'
+  'stripe-live-key|[sr]k_live_[A-Za-z0-9]{24,}'
   'private-key-block|-----BEGIN [A-Z ]*PRIVATE KEY-----'
   'jwt|eyJ[A-Za-z0-9_-]{15,}\.eyJ[A-Za-z0-9_-]{10,}'
   'age-secret-key|AGE-SECRET-KEY-(PQ-)?1[A-Z0-9]{20,}'
@@ -53,6 +63,8 @@ POINTER_RE='(sops|vault|1password|1Password|\.env|redacted|REDACTED|<[a-z-]+>|pl
 # a clean line, so a scanner that could not run passed everything; now a line
 # grep could not read makes the result exit 2, and secrets-guard blocks the write.
 # A found credential (exit 1) still wins, because it is the more useful answer.
+# `grep -q` is safe here, unlike in hooks/git-guard.sh (where a match in line 1 of a long
+# text was lost to SIGPIPE): each call gets one line, and grep answers only at its end.
 scan_stream() { # $1 = label for output
   local label="$1" rc=0 err=0 lineno=0 line entry name re st
   while IFS= read -r line || [ -n "$line" ]; do

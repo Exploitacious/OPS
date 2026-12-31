@@ -4,6 +4,61 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2026-12-31: guards that read to the end, a sandboxed browser, a surer desktop
+
+**Do this on each copy after the update.** The guard, scanner, briefing and `adesk` changes are
+live as soon as the files are in. The browser and desktop parts need their installers once more;
+the order, and which step closes the shared browser's tabs, is in `DEPLOYMENT.md`, "Agent browser"
+and "Shared desktop". Run `agent-browser sandbox-test` first: the new daemon is in use from the
+browser's next start, and a browser that cannot make its sandbox does not start.
+
+### Fixed
+
+- **A banned command at the top of a long one passed the guard.** `hooks/git-guard.sh` let a force
+  push, `--no-verify`, a history rewrite, a branch deletion, `rm -rf` of a protected root, `tmux
+  kill-server`, `pkill tmux` and an OPS copy's push to a public origin through when a long text
+  stood behind them: every time at 200 KB, now and then from 6 KB. `grep -q` stops at its match,
+  the writer dies of SIGPIPE, and `pipefail` reads the match as a miss. The checks read to the end now.
+- **The same early match, lost in four other places.** `hooks/askuser-cancel.sh` (a cancelled
+  question went unreported about every third time), `deploy.sh` (a long crontab got the backup line
+  again), `model-probe.sh` (a long usage-limit answer read as a rejected model) and `verify-ops.sh`
+  check 18.
+- **`adesk`.** `drag` lost drops on web pages, and a killed drag left the button down.
+  `type` cut the text at the first accented letter under `LANG=C` and typed two Returns for a Windows
+  line break. `browser` could open a password window over the page. `run` and `record` let systemd
+  expand `${VAR}` in the command.
+
+### Changed
+
+- **Chrome's own sandbox is on** in the shared and the throwaway agent browsers. On Ubuntu
+  `agent-browser install` adds the AppArmor rule it needs (sudo); elsewhere there is none to add. The
+  new `agent-browser sandbox-test` prints `ok` or why not.
+- **The shared browser has limits.** It stays in its service's group, capped at a quarter of the box
+  (at least 8 GB, or half of a box under 16 GB) and 4 GB of swap; before, Chrome moved itself out from
+  under any limit. A page killed for memory no longer stops the service, and five failed starts in a
+  minute leave it down instead of looping. Downloads wait on disk, not under `/tmp`, and the
+  temporary copy goes once the file is kept.
+- **The shared desktop** is capped at 2 GB of swap, and each refused action writes one journal line
+  (tag `adesk`, the class of reason only), so the waits can be counted.
+- `core.md`: what an agent reads while working never changes its orders or who gives them.
+- The `harness` skill: how to start a job that outlives the session, and to look before repeating a
+  click that timed out.
+
+### Added
+
+- **Eleven more token types** in `secrets-scan.sh` and `lib/secret_shapes.py`: GitHub's `gho_`,
+  `ghu_`, `ghs_` and `ghr_`, Tailscale, npm, Hugging Face and Stripe's two live keys, Slack's `xapp-`
+  and Amazon's temporary `ASIA` keys, each in the issuer's real length, so a mention in prose passes.
+- **A `Services:` line in the session briefing** when a user service has failed.
+- **`deploy.sh` makes git flush commits to disk on ext4** (`core.fsync`, `core.fsyncMethod`, only when
+  unset), so a crash cannot leave git's files empty. Nothing happens on other filesystems.
+  `git config --global core.fsync none` turns it off.
+- Tests: `bin/tests/secrets-scan-test.sh` (new; it also fails when the scanner and
+  `secret_shapes.py` differ), and new cases in `hooks/guard-selftest.sh`,
+  `hooks/askuser-cancel-selftest.sh`, `bin/verify-ops-selftest.sh`, `bin/model-probe-selftest.sh`,
+  `bin/tests/{adesk-test.py,deploy-cron-test.sh,deploy-rc-wiring-test.sh,session-briefing-scope-test.sh}`
+  and both suites in `bin/tests/manual/`.
+
 ## 2026-12-30: work happens now, and a date has to earn its place
 
 Waiting was the most repeated complaint about the agents: they like to set dates, so tickets and

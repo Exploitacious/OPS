@@ -15,6 +15,9 @@
 #     symlinked pool, an EMPTY pool, a "-tmp*" project and a T3 "No project" scratch
 #     thread (cwd under ~/.t3/scratch/, spelled with the dot kept or turned into "-")
 #     are not named.
+#   Services line (failed user services), with a stub systemctl: the failed ones on one
+#     line; nothing when none failed or there is no user manager to ask; a hung call says
+#     so and does not hold the boot.
 #
 # Every path is under a temp dir; HOME and the profile are fixtures. The briefing
 # starts no scan here (the fixture has no session stamp). The suite still refuses to
@@ -153,6 +156,30 @@ case "$(hyg)" in *unadopted*) bad "a T3 scratch pool was named: $(hyg)" ;; *) ok
 mkdir -p "$PROJ/-work-real/memory"; printf 'x\n' > "$PROJ/-work-real/memory/note.md"
 run_in "$T/plain"
 case "$(hyg)" in *"unadopted memory pool (-work-real): run .claude-config/bin/memory-init"*) ok "a real pool with content is named with its project key and the fix" ;; *) bad "real pool line: '$(hyg)'" ;; esac
+
+# --- failed user services ----------------------------------------------------------------
+services() { printf '%s\n' "$out" | grep '^ Services:' || true; }
+mkdir -p "$T/svcbin"
+svc() { printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s"\n%s\n' "$T/svc.args" "$1" > "$T/svcbin/systemctl"; chmod +x "$T/svcbin/systemctl"; }
+svcrun() { : > "$T/svc.args"; run_in "$T/plain" PATH="$T/svcbin:$PATH"; }
+svc 'printf "%s\n" "example-recorder.service loaded failed failed A recorder" "keepalive.service        loaded failed failed Another"'
+svcrun
+[ "$(services)" = ' Services: failed: example-recorder.service, keepalive.service (systemctl --user status <name>)' ] \
+  && ok "failed user services are named on one line" || bad "services line: '$(services)'"
+grep -qxF -- '--user list-units --state=failed --type=service --plain --no-legend' "$T/svc.args" \
+  && ok "only failed services are asked for (a failed scope is mostly a test run)" || bad "systemctl was asked: $(cat "$T/svc.args")"
+svc 'exit 0'; svcrun
+[ -z "$(services)" ] && [ -s "$T/svc.args" ] && ok "nothing failed: no line" || bad "a line with nothing failed: '$(services)'"
+svc 'echo "Failed to connect to bus: No medium found" >&2; exit 1'; svcrun
+[ -z "$(services)" ] && [ -s "$T/svc.args" ] && ! grep -qi 'bus' "$T/err" \
+  && ok "no user manager to ask: silent" || bad "noise with no user manager: '$(services)' $(cat "$T/err")"
+if command -v timeout >/dev/null 2>&1 || command -v gnutimeout >/dev/null 2>&1; then
+  svc 'sleep 30'; start=$SECONDS; svcrun; el=$((SECONDS - start))
+  [ "$(services)" = ' Services: systemctl --user did not answer in 2 s; failed services unchecked' ] && [ "$el" -le 12 ] \
+    && ok "a hung user manager says so and does not hold the boot (${el}s)" || bad "hung user manager: '$(services)' (${el}s)"
+else
+  echo "SKIP: no timeout binary (a hung systemctl is not bounded)"
+fi
 
 echo "session-briefing-scope-test: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

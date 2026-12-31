@@ -1,6 +1,9 @@
 [Unit]
 Description=Agent browser: the shared extension browser (owner's sessions, every thread's tabs)
-StartLimitIntervalSec=0
+# Five starts in a minute, then it stays failed and shows as DOWN: with no limit a browser that could not start (no
+# sandbox, a bad build) looped for ever.
+StartLimitIntervalSec=60
+StartLimitBurst=5
 BindsTo=agent-browser-display.service
 After=agent-browser-display.service
 
@@ -13,6 +16,13 @@ KillMode=mixed
 TimeoutStopSec=30
 Restart=always
 RestartSec=2
+# A page process killed for memory costs that page, not the service and every tab with it.
+OOMPolicy=continue
+# Chrome stays in this unit's group (pkb.js gives it no session bus), so this caps the shared browser at a quarter of the
+# box. `agent-browser-view install` writes a number instead in a container, where systemd would take the percentage of the
+# host's memory, and on a box where a quarter is under 8 GB.
+MemoryMax=25%
+MemorySwapMax=4G
 
 [Install]
 WantedBy=default.target

@@ -198,6 +198,10 @@ new_case heavy-on-resume
 set_settings '.hooks.SessionStart[1].hooks += [{"type":"command","command":"\"$H/.claude-config/hooks/memory-index.sh\""}]'
 run check_sessionstart_matchers
 chk "memory-index on resume|compact -> WARN" "$([ "$WARNS" = 1 ]; echo $?)"
+new_case heavy-above-a-long-list
+set_settings '.hooks.SessionStart[1].hooks = [{"type":"command","command":"\"$H/.claude-config/hooks/memory-index.sh\""}] + [range(4000) | {"type":"command","command":"\"$H/.claude-config/hooks/session-work-init.sh\" # \(.)"}]'
+run check_sessionstart_matchers
+chk "memory-index above a long command list -> WARN" "$([ "$WARNS" = 1 ]; echo $?)"
 
 # Equivalent YAML/JS pin spellings and JSON escapes must not evade the gate.
 for spelling in '"model": "claude-sonnet-5"' 'model : claude-sonnet-5' 'model: `claude-sonnet-5`'; do

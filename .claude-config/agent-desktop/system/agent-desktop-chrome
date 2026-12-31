@@ -1,7 +1,9 @@
-# Lets Playwright's Chrome build keep its own sandbox (Ubuntu blocks user namespaces for programs without a profile).
+# Lets Playwright's two Chrome builds, the full one and the headless shell, keep their own sandbox (Ubuntu blocks user
+# namespaces for programs without a profile). `adesk install` and `agent-browser install` both write this one file: two
+# profiles whose paths match the same program conflict, and the kernel then applies neither.
 abi <abi/4.0>,
 include <tunables/global>
 
-profile agent-desktop-chrome @HOME@/.cache/ms-playwright/chromium-*/chrome-linux64/chrome flags=(unconfined) {
+profile agent-desktop-chrome @HOME@/.cache/ms-playwright/{chromium-*/chrome-linux64/chrome,chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell} flags=(unconfined) {
   userns,
 }

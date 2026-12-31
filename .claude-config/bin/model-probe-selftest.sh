@@ -43,7 +43,7 @@ done
 printf '%s\n' "$model" >> "${MOCK_RECORD:?}"
 [ -n "${MOCK_SLEEP:-}" ] && sleep "$MOCK_SLEEP"
 case " ${MOCK_REJECT:-} " in *" $model "*) echo "API Error: model not found: $model"; exit 1;; esac
-case " ${MOCK_QUOTA:-} " in *" $model "*) echo "API Error: usage limit reached"; exit 1;; esac
+case " ${MOCK_QUOTA:-} " in *" $model "*) echo "API Error: usage limit reached"; [ -z "${MOCK_LONG:-}" ] || yes 'more of the error page' | head -c 200000; exit 1;; esac
 echo "ok"
 MOCKEOF
 chmod +x "$MOCK"
@@ -115,6 +115,9 @@ reset
 MOCK_QUOTA="claude-haiku-5-5" probe
 chk "usage-limit refusal -> UNSURE"      "$(printf '%s' "$OUT" | grep -qF 'UNSURE  claude-haiku-5-5'; echo $?)"
 chk "usage-limit refusal -> exit 1"      "$([ "$RC" = 1 ]; echo $?)"
+reset
+MOCK_LONG=1 MOCK_QUOTA="claude-haiku-5-5" probe
+chk "usage-limit refusal above 200 KB of text -> UNSURE" "$(printf '%s' "$OUT" | grep -qF 'UNSURE  claude-haiku-5-5'; echo $?)"
 reset
 MOCK_SLEEP=3 OPS_MODEL_PROBE_TIMEOUT=1 probe
 chk "timeout -> UNSURE"                  "$(printf '%s' "$OUT" | grep -q 'UNSURE.*rc=124'; echo $?)"

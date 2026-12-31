@@ -48,7 +48,9 @@ case "$EVENT" in
     TP="$(printf '%s' "$PAYLOAD" | hook_field transcript_path 2>/dev/null || true)"
     TP="$(hook_pathnorm "$TP")"
     [ -n "$TP" ] && [ -f "$TP" ] || exit 0
-    tail -c 262144 "$TP" 2>/dev/null | grep -qE "doesn't want to proceed with this tool use|Tool permission request aborted" || exit 0
+    # Not grep -q: it stops at its match, a tail that is still writing then dies of SIGPIPE, and
+    # pipefail turns the match into "nothing to say" (about every third time on a full tail).
+    tail -c 262144 "$TP" 2>/dev/null | grep -E "doesn't want to proceed with this tool use|Tool permission request aborted" >/dev/null || exit 0
     ;;
 esac
 

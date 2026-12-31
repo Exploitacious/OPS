@@ -258,6 +258,7 @@ def setUpModule():
     wr(os.path.join(stubs, "systemctl"), SYSTEMCTL.format(python=sys.executable, log=log, state=os.path.join(TMP, "units.json")), 0o755)
     for tool in ("sudo", "logger", "journalctl"):
         wr(os.path.join(stubs, tool), f"#!/bin/sh\necho \"{tool} $*\" >> {log}\n", 0o755)
+    wr(os.path.join(stubs, "systemd-detect-virt"), "#!/bin/sh\nexit 1\n", 0o755)    # no container, whatever box the suite runs on
     set_units()
     run_dir = os.path.join(TMP, "run")
     os.mkdir(run_dir, 0o700)
@@ -843,6 +844,40 @@ class OwnersOptIn(unittest.TestCase):
         result = run([VIEW, "install"], env={**env, "XDG_CONFIG_HOME": config, "AGENT_BROWSER_NODE": sys.executable,
                                              "AGENT_BROWSER_HOME": state})
         return config, result, state
+
+    @staticmethod
+    def directives(config, part):
+        lines = rd(os.path.join(config, f"systemd/user/agent-browser-{part}.service")).splitlines()
+        return [line for line in lines if "=" in line and not line.startswith("#")]
+
+    def test_the_installed_browser_unit_stops_after_failed_starts_and_has_a_memory_limit(self):
+        meminfo = os.path.join(TMP, "meminfo-limits")
+        wr(meminfo, "MemTotal:       197132288 kB\n")
+        config, r, _ = self.install(self.env("NeedsLogin", AGENT_BROWSER_MEMINFO=meminfo), "cfg-limits")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        ext = self.directives(config, "ext")
+        for line in ("StartLimitIntervalSec=60", "StartLimitBurst=5", "OOMPolicy=continue", "MemoryMax=25%", "MemorySwapMax=4G"):
+            self.assertIn(line, ext)
+        display = self.directives(config, "display")
+        # Upholds starts a failed unit again once its start limit has passed, so the limit above would only slow the loop.
+        self.assertIn("Wants=agent-browser-ext.service", display)
+        self.assertEqual([line for line in display if line.startswith("Upholds=")], [])
+
+    def test_the_browser_limit_is_a_number_in_a_container_and_on_a_small_box(self):
+        stubs = os.path.join(TMP, "container-stubs")
+        os.makedirs(stubs, exist_ok=True)
+        wr(os.path.join(stubs, "systemd-detect-virt"), "#!/bin/sh\nexit 0\n", 0o755)
+        inside = stubs + ":" + ENV["PATH"]
+        gb = 1024 * 1024
+        for name, total, path, want in (("container", 188 * gb, inside, f"{47 * gb}K"), ("mid", 18 * gb, inside, f"{8 * gb}K"),
+                                        ("least", 12 * gb, inside, f"{6 * gb}K"), ("small-vm", 24 * gb, ENV["PATH"], f"{8 * gb}K"),
+                                        ("big-vm", 188 * gb, ENV["PATH"], "25%")):
+            with self.subTest(name):
+                meminfo = os.path.join(TMP, f"meminfo-{name}")
+                wr(meminfo, f"MemTotal:       {total} kB\n")
+                config, r, _ = self.install(self.env("NeedsLogin", PATH=path, AGENT_BROWSER_MEMINFO=meminfo), f"cfg-{name}")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual([x for x in self.directives(config, "ext") if x.startswith("MemoryMax=")], [f"MemoryMax={want}"])
 
     def test_install_without_a_session_installs_and_starts_the_services_and_publishes_nothing(self):
         set_units(display="inactive", ext="inactive", vnc="inactive", web="inactive", api="inactive")

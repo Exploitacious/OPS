@@ -1652,7 +1652,8 @@ things are done in this thread, and who set each hold.
   `compact-cycle.sh` uses. No key: every command exits 5. Every write is locked
   (fcntl on a sibling `.lock`), atomic (temp file, fsync, rename), stamped from the
   tool's clock, and refused when the text matches a secret shape (`lib/secret_shapes.py`,
-  the patterns of `secrets-scan.sh`, mirrored).
+  the patterns of `secrets-scan.sh`, mirrored; `tests/secrets-scan-test.sh` fails when
+  the two differ).
 - Main thread only. A write exits 7 when `lane-class --self` names a lane; an
   in-process helper (a hook payload with `agent_id`) shares its main thread's thread
   id, so `hooks/git-guard.sh` blocks its `card` writes and every `rest-stop` there.
@@ -1934,6 +1935,11 @@ thread gets the foreman boot. So the rules ride in what fires.
   one line, control characters stripped, 400 characters at most. This hook has no resume
   short form, so a resume or compact prints it with the rest of the briefing. The
   matching ruling for the thread such an ask opens is in `CONTEXT/standing-orders.md`.
+- The `Services:` line (`session-briefing.sh`, `failed_units_line`): names this user's
+  failed systemd services, because a service that fails stays failed without a word.
+  Services only (a failed scope is mostly an agent's own test run). Quiet when nothing
+  failed and where there is no user manager; a call that hangs is cut at 2 s and says so.
+  Test: `tests/session-briefing-scope-test.sh`.
 - The briefing's `effort` (`session-briefing.sh`) is resolved in Claude Code's own
   order (the env `CLAUDE_CODE_EFFORT_LEVEL`, the launch `--effort`, the saved
   `modelSettings.<model>.effortLevel` in the active profile, the model default) and
@@ -2189,7 +2195,7 @@ Xvfb).
 - Source: `.claude-config/agent-browser/` (`pkb.js` the daemon, `sock.js` the
   instance-to-socket rules the daemon and `pkc` share, `package.json` and its
   lockfile, and the view's page, API and lights). Commands: `agent-browser`
-  (start, stop, status, install), `pkc` (the client), `agent-browser-view`
+  (start, stop, status, install, sandbox-test), `pkc` (the client), `agent-browser-view`
   (the shared view). `deploy.sh` links the three into `~/.local/bin` (step 12;
   a file or link of your own at one of those paths is left alone); the browser
   itself comes from `agent-browser install` (DEPLOYMENT.md, "Agent browser").
@@ -2220,7 +2226,8 @@ Xvfb).
   live with its pid, or stale), `install [--no-browsers]` (npm ci from the
   lockfile into the state directory, Playwright's `chromium` and
   `chromium-headless-shell`, then it prints the apt packages the view needs and
-  the `install-deps` line; it never runs sudo). `pkc <cmd> [args]`: `goto`,
+  the `install-deps` line; it runs sudo only on Ubuntu, for the AppArmor rule
+  below), `sandbox-test [mode]` (below). `pkc <cmd> [args]`: `goto`,
   `fill`, `type`, `click`, `press`, `text`, `ui`, `shot`, `eval`, `wait`,
   `waitfor`, `pages`, `use`, `newpage`, `closepage`, `frames`, `fclick`,
   `ffill`, `ftext`, `mouse X Y`, `show`, `ask`, `unask`, `hold`, `state`,
@@ -2233,6 +2240,18 @@ Xvfb).
   an unsafe socket or a failed connection or reply. Commands that read stdin
   suppress browser error details because those details can contain the
   submitted value.
+- Chrome's own sandbox is on in all three modes. Why: the shared browser holds
+  the owner's sign-ins, under an account that may have passwordless sudo.
+  `agent-browser sandbox-test` (`ext` and `plain`; `sandbox-test virtual` for the
+  headless shell) launches one throwaway browser and prints `ok`, or `failed:`
+  and why with exit 1: run it before a restart, because a browser that cannot
+  make its sandbox does not start. The sandbox needs unprivileged user
+  namespaces. Ubuntu gives them only to a program with an AppArmor rule, which
+  `agent-browser install` puts in place for this user's Playwright builds (the
+  same file `adesk install` writes); a kernel without that restriction (Debian)
+  needs no rule and install does nothing about it. Never answer a failure with
+  `--no-sandbox`. `AGENT_BROWSER_NO_SANDBOX=1` is for suites inside
+  `sandbox-run`, which allows no user namespace.
 - Each T3 thread gets its own tab with nothing set. With no
   `AGENT_BROWSER_TAB`, `T3CODE_THREAD_ID` set and the mode `ext` (the default),
   `pkc` names the tab `t-` plus the first 10 hex characters of the SHA-256 of
@@ -2297,6 +2316,15 @@ Xvfb).
   clipboard and the remote browser's in step. Chromium is an X client of the
   display, so only a display or browser restart closes tabs; `vnc` and `web`
   restart freely.
+  - The shared browser is capped at a quarter of the box, at least 8 GB (half of
+    a box under 16 GB), and 4 GB of swap (`agent-browser-ext.service`). At the
+    limit the kernel ends one of its processes, normally a page's, and the
+    service goes on. In a container and on a small box `install` writes a
+    number, so run it again after the box is resized.
+  - Five failed starts in a minute leave the browser DOWN in `status` instead of
+    looping. Read why with `journalctl --user -u agent-browser-ext`, fix it, then
+    `systemctl --user reset-failed agent-browser-ext.service` and
+    `agent-browser-view start`.
   - Who gets in: devices named in `~/.config/agent-browser/view-devices`
     (`<tailnet stable node id> <name>`), checked by
     `agent-browser/view_auth.py` on every page and on the stream. `tailscale
@@ -2360,7 +2388,10 @@ Xvfb).
     - Files: what the owner drops on the page lands in
       `~/agent-browser-files/in` (`pkc upload SELECTOR NAME` puts one into a
       file input); what the browser downloads lands in
-      `~/agent-browser-files/out`. `AGENT_BROWSER_FILES` moves the folder.
+      `~/agent-browser-files/out`. `AGENT_BROWSER_FILES` moves the folder. A
+      download on its way sits in `.downloading` beside them, on disk, and is
+      removed once kept; a crash can leave one there, safe to delete while the
+      browser is down.
     - Size: `pkc viewsize [W H]` (800x600 to 2400x1300, default 1280x900).
   - Needs `xvfb xauth x11vnc novnc websockify` to install; publishing needs
     Tailscale signed in with HTTPS certificates on, and sudo once.
@@ -2427,16 +2458,23 @@ Xvfb).
   port 5900 unless `-rfbportv6 0` is given, even with `-rfbport 0`.
   websockify's auth plugin covers only the stream unless `--web-auth` is given.
   Playwright's pages all report themselves visible, so which tab is on top
-  comes from an extension's `chrome.tabs`.
+  comes from an extension's `chrome.tabs`. `pkb.js` gives Chrome a session bus
+  address that leads nowhere: with a bus, Chrome moves itself into a scope of its
+  own, out from under the unit's memory limit. The display unit brings the
+  browser back with `Wants=`: `Upholds=` started a failed browser again every
+  minute, whatever its start limit said.
 - Tests: `tests/manual/agent-browser-test.py` (commands against a local page,
   the stdin argument, the disconnect with its red proof, socket modes, named
   sockets and tabs, a virtual-authenticator passkey created, exported, cleared
   and loaded back, ext mode with two unpacked extensions and a persistent
-  profile, the defaults with no variable set, install, and a service browser
+  profile, kept downloads, the sandbox asked for in every mode, the defaults
+  with no variable set, install and its AppArmor rule, and a service browser
   refusing `quit`) and `tests/manual/agent-browser-view-test.py` (the real
   Xvfb, x11vnc and websockify on display `:97` with tailscale and systemctl
   stubbed: who is admitted and refused, no TCP listener, `stop` refused,
-  `start` never restarting, cutover, and a box with no Tailscale session). Both
+  `start` never restarting, the browser's limits, cutover, and a box with no
+  Tailscale session). A launch that succeeds with the sandbox on is checked by
+  hand, with `agent-browser sandbox-test`. Both
   run every instance in their own `mktemp -d` runtime and state directory with
   no `DISPLAY`, and end each by pid. They are manual suites (`tests/`, above).
   Run them in `sandbox-run` with the checkout, Node and the Chromium builds
@@ -2475,6 +2513,8 @@ browser -> tailscale serve :7443 -> adesk-gate (user) -> /run/adesk-relay.sock (
 - **Whose turn.** An agent's action is refused (exit 4, nothing done, nothing queued) for 8 s after the owner's last
   input, while "I'm driving" is on (ends by itself after 30 min without them), and while another thread has the turn (2
   min, renewed by each action). Someone who only watches blocks nobody. If it cannot tell, it refuses.
+  Each refusal writes one journal line with the class of reason and nothing else, so the waits can be counted:
+  `journalctl -t adesk -o cat | sort | uniq -c`.
   Typing goes out in bursts of 40 characters with the same check before each; a takeover drops the rest (exit 5).
 - **Asks.** One per thread on the bar, each with a Done button; Done also ends "I'm driving". The bar shows the two oldest.
 - **The menu** on the bar is the owner's, for a phone with no keyboard: Terminal, Files, Browser (throwaway), Close window
@@ -2485,7 +2525,7 @@ browser -> tailscale serve :7443 -> adesk-gate (user) -> /run/adesk-relay.sock (
   are not promoted in the issues. `adesk status` tells of a newer
   release; nothing installs one. The official build crashes the desktop on a diagonal scroll.
 - **Limits.** One viewer at a time, the newest wins. No sound. All of it together gets a quarter of the box: 2 to 8 cores, 3 to 16
-  GB. Idle it holds about 200 MB. A crash of Sway closes every program on it; it is back in about a second.
+  GB, and 2 GB of swap. Idle it holds about 200 MB. A crash of Sway closes every program on it; it is back in about a second.
 
 Keep when editing:
 
@@ -2505,4 +2545,4 @@ of Sway, a reboot. Runs on Ubuntu 26.04 and on Debian 13, also in an unprivilege
 
 Remove: `adesk unpublish`, `systemctl --user disable --now agent-desktop adesk-gate tailremote-host`, `sudo systemctl
 disable --now adesk-relay.socket`, then the packages, `/etc/systemd/system/adesk-relay.*` and
-`/etc/apparmor.d/agent-desktop-chrome`.
+`/etc/apparmor.d/agent-desktop-chrome` (keep that one where the agent browser stays: its sandbox needs it).

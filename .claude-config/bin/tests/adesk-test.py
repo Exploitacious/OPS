@@ -12,6 +12,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import signal
 import socket
 import subprocess
 import sys
@@ -351,6 +352,7 @@ class TurnTest(unittest.TestCase):
                 mock.patch.object(adesk.subprocess, "run") as run:
             adesk.cmd_record([str(target)])
         command = run.call_args.args[0]
+        self.assertIn("--expand-environment=no", command[:command.index("--")])
         shell = command[command.index("bash"):]
         # Log the paths instead of deleting anything, and fail before the first frame.
         shell[2] = """rm() { printf '%s\\n' "$@"; }
@@ -507,6 +509,125 @@ timeout() { return 1; }
         self.assertEqual(self.did[-1], ("release", "button1"))
         self.assertEqual(len([d for d in self.did if d[0] == "move"]), 3)
 
+    def test_a_drag_lets_go_when_the_owner_steps_in_over_the_target(self):
+        for after in (20, 21, 22):  # the 20 steps there, then the small moves over the target
+            with self.subTest(after):
+                self.setUp()
+                with self.assertRaisesRegex(adesk.SteppedIn, "dragging to 500,100 and letting go there"):
+                    self.mouse(lambda: adesk.cmd_drag(["100", "100", "500", "100"]), after, lambda: self.session(50))
+                self.assertEqual(self.did[-1], ("release", "button1"))
+                self.assertEqual(len([d for d in self.did if d[0] == "move"]), after)
+
+    def test_a_drag_to_the_left_edge_ends_there(self):
+        for x in (0, 1, 2):
+            with self.subTest(x):
+                self.setUp()
+                self.mouse(lambda: adesk.cmd_drag(["100", "100", str(x), "100"]))
+                at = 100
+                for dx in [d[1] for d in self.did if d[0] == "move"]:
+                    at = max(0, at + dx)  # the screen stops the pointer at its edge
+                self.assertEqual(at, x)
+
+    def test_a_drag_killed_during_the_press_lets_go(self):
+        press = adesk.button
+
+        def button(action, which="button1"):
+            press(action, which)
+            if action == "press":
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        with mock.patch.object(adesk, "button", button), self.assertRaises(SystemExit):
+            self.mouse(lambda: adesk.cmd_drag(["100", "100", "500", "100"]))
+        self.assertEqual([d for d in self.did if d[0] in ("press", "release")], [("press", "button1"), ("release", "button1")])
+
+    def test_a_drag_keeps_moving_over_the_target_before_letting_go(self):
+        # A drop target ignores a release that comes right behind the pointer's arrival: the drop is lost, exit 0.
+        self.mouse(lambda: adesk.cmd_drag(["100", "100", "307", "51"]))
+        self.assertEqual(self.did[-4:], [("move", -2, 0), ("move", 1, 0), ("move", 1, 0), ("release", "button1")])
+
+    def test_a_killed_drag_lets_go_of_the_button(self):
+        # Python skips `finally` on SIGTERM. The suite's own handler stands in for that: it only notes the signal.
+        noted = []
+        mine = signal.signal(signal.SIGTERM, lambda *_: noted.append(True))
+        try:
+            with self.assertRaises(SystemExit):
+                self.mouse(lambda: adesk.cmd_drag(["100", "100", "500", "100"]), 3, lambda: os.kill(os.getpid(), signal.SIGTERM))
+            self.assertEqual(self.did[-1], ("release", "button1"))
+            self.assertEqual(len([d for d in self.did if d[0] == "move"]), 3)
+            self.assertEqual(noted, [], "the drag must take the signal itself")
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.assertEqual(noted, [True], "the handler from before the drag is back")
+        finally:
+            signal.signal(signal.SIGTERM, mine)
+
+    def test_typing_reaches_wtype_in_utf_8_whatever_the_callers_locale(self):
+        stubs = BASE / "wtype-stub"
+        stubs.mkdir(exist_ok=True)
+        (stubs / "wtype").write_text(f'#!/bin/sh\necho "$LC_ALL" > {stubs}/locale\ncat > {stubs}/typed\n')
+        (stubs / "wtype").chmod(0o755)
+        env = {"PATH": f"{stubs}:{os.environ['PATH']}", "LC_ALL": "C", "LANG": "C"}
+        with mock.patch.object(adesk, "desktop_env", return_value=env):
+            adesk.wtype("-", text="café Ж 中")
+        self.assertEqual((stubs / "locale").read_text().strip(), "C.UTF-8")
+        self.assertEqual((stubs / "typed").read_bytes(), "café Ж 中".encode())
+
+    def test_a_windows_line_break_is_typed_as_one_return(self):
+        self.typing(0, None, lambda: adesk.cmd_type(["a\r\nb\nc"]))
+        self.assertEqual("".join(self.sent), "a\nb\nc")
+
+    def test_the_throwaway_browser_asks_for_no_keyring(self):
+        build = BASE / "home/.cache/ms-playwright/chromium-9/chrome-linux64"
+        build.mkdir(parents=True, exist_ok=True)
+        (build / "chrome").touch()
+        with mock.patch.object(adesk.Path, "home", return_value=BASE / "home"):
+            command, _ = adesk.chrome(["https://example.com"])
+        self.assertIn("--password-store=basic", command)
+        self.assertEqual(command[-1], "https://example.com")
+
+    def test_a_program_keeps_the_variables_in_its_own_arguments(self):
+        # systemd-run expands ${VAR} in the command it is given unless told not to, to nothing when it lacks the variable.
+        with mock.patch.object(adesk, "desktop_env", return_value={}), mock.patch.object(adesk.subprocess, "run") as run:
+            adesk.start(["sh", "-c", "x=1; echo ${x}"])
+        command = run.call_args.args[0]
+        self.assertIn("--expand-environment=no", command[:command.index("--")])
+        self.assertEqual(command[-1], "x=1; echo ${x}")
+
+    def refusal(self, argv):
+        """(exit status, what was sent to the journal) of one command as the shell runs it."""
+        logged = []
+        with mock.patch.object(adesk.subprocess, "run", lambda command, **_: logged.append(command)), \
+                contextlib.redirect_stderr(io.StringIO()):
+            status = adesk.main(argv)
+        return status, [c for c in logged if c[0] == "logger"]
+
+    def test_each_refused_action_is_one_journal_line_with_the_class_of_reason_alone(self):
+        def driving():
+            adesk.cmd_hold(["on"])
+
+        def other_thread():
+            self.act("t-two")
+            os.environ["ADESK_THREAD"] = "t-one"
+
+        def watched():
+            self.session(-1)
+            self.screen.update(visible="Secret title", windows=[{"workspace": "Secret title"}])
+
+        def unreadable():
+            TailRemote.status = ["?"]
+
+        for kind, arrange in (("owner-input", lambda: self.session(50)), ("owner-driving", driving), ("other-thread", other_thread),
+                              ("owner-watching", watched), ("cannot-tell", unreadable)):
+            with self.subTest(kind):
+                self.setUp()
+                arrange()
+                self.assertEqual(self.refusal(["move", "1", "1"]),
+                                 (4, [["logger", "-t", "adesk", "--", f"refused: {kind}"]]))
+        with self.subTest("action-running"):
+            self.setUp()
+            with adesk.turn():
+                self.assertEqual(self.refusal(["move", "1", "1"]),
+                                 (4, [["logger", "-t", "adesk", "--", "refused: action-running"]]))
+
     def test_a_drag_off_the_screen_presses_nothing(self):
         with self.assertRaisesRegex(ValueError, "outside"):
             self.mouse(lambda: adesk.cmd_drag(["100", "100", "1600", "100"]))
@@ -564,6 +685,37 @@ timeout() { return 1; }
             adesk.subprocess.run = real
             os.environ.pop("T3CODE_THREAD_ID")
         self.assertRegex(name, r"^[A-Za-z0-9 ._-]{1,32}$")
+
+
+class DesktopLimitsTest(unittest.TestCase):
+    """What `adesk install` writes for the desktop's slice. The installer runs whole, with every program that would
+    change the box replaced by a stub."""
+
+    def test_the_slice_caps_swap_as_well_as_memory(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            box = Path(tmp)
+            stubs, config, runtime = box / "stubs", box / "config", box / "runtime"
+            for folder in (stubs, config, runtime / "adesk", runtime / "adesk-gate"):
+                folder.mkdir(parents=True)
+            (runtime / "adesk/env").write_text("")
+            answers = {"dpkg-query": 'case "$*" in *Version*) echo 1 ;; *) echo "install ok installed" ;; esac', "dpkg-deb": "echo 1",
+                       "sudo": "exit 0", "systemctl": 'case "$*" in *MainPID*) echo 1 ;; esac', "swaymsg": "exit 0", "ss": "exit 0",
+                       "tailscale": "exit 1"}
+            for name, body in answers.items():
+                (stubs / name).write_text(f"#!/bin/sh\n{body}\n")
+                (stubs / name).chmod(0o755)
+            with socket.socket() as host, socket.socket(socket.AF_UNIX) as gate_listener:
+                host.bind(("127.0.0.1", 0))
+                host.listen(16)
+                gate_listener.bind(str(runtime / "adesk-gate/gate.sock"))
+                gate_listener.listen(16)
+                env = {**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}", "XDG_CONFIG_HOME": str(config), "XDG_RUNTIME_DIR": str(runtime),
+                       "ADESK_RUN": str(runtime / "adesk"), "ADESK_HOST_PORT": str(host.getsockname()[1]), "ADESK_FROM_WORKTREE": "1"}
+                done = subprocess.run(["bash", str(ROOT / "agent-desktop/install.sh")], env=env, capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            limits = (config / "systemd/user/agent-desktop.slice").read_text().splitlines()
+            self.assertIn("MemorySwapMax=2G", limits)
+            self.assertTrue(any(line.startswith("MemoryMax=") for line in limits), limits)
 
 
 class BoxTest(unittest.TestCase):

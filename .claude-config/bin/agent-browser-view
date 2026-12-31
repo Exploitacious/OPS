@@ -493,6 +493,21 @@ def extension_warning():
             "profile; the owner's own password manager extension, unpacked there, loads at the next browser start")
 
 
+def unit_text(part):
+    text = (UNIT_SRC / UNITS[part]).read_text().replace("@BIN@", str(HERE / "agent-browser-view"))
+    if "MemoryMax=25%" not in text:
+        return text
+    # A number in place of the percentage in two cases. In an unprivileged container systemd takes a percentage of the
+    # host's memory, more than the whole box; /proc/meminfo is the container's own there. And a quarter of a small box
+    # is too little: a busy shared browser alone has needed close to 7 GB. So 8 GB, or half of a box under 16.
+    total = int(re.search(r"(?m)^MemTotal:\s+(\d+) kB", Path(os.environ.get("AGENT_BROWSER_MEMINFO", "/proc/meminfo")).read_text()).group(1))
+    container = subprocess.run(["systemd-detect-virt", "--container", "--quiet"], check=False, timeout=10).returncode == 0
+    floor = min(8 * 1024 * 1024, total // 2)
+    if container or total // 4 < floor:
+        text = text.replace("MemoryMax=25%", f"MemoryMax={max(total // 4, floor)}K")
+    return text
+
+
 def cmd_install(cfg):
     # Tailscale is not needed here: the services run on any box, and publishing is the owner's later opt-in.
     missing = [name for name in ("Xvfb", "xauth", "x11vnc", "websockify") if not shutil.which(name)]
@@ -506,8 +521,7 @@ def cmd_install(cfg):
     dest = CONFIG / "systemd/user"
     dest.mkdir(parents=True, exist_ok=True)
     for part in PARTS:
-        text = (UNIT_SRC / UNITS[part]).read_text().replace("@BIN@", str(HERE / "agent-browser-view"))
-        (dest / UNITS[part]).write_text(text)
+        (dest / UNITS[part]).write_text(unit_text(part))
     systemctl("daemon-reload")
     systemctl("enable", *UNITS.values())
     private_dir(cfg["run"])

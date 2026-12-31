@@ -49,6 +49,13 @@
 #   - names every failure; adds the "sessions boot without CONTEXT/core.md"
 #     note only when core-rule is among them, never for git-identity alone
 #
+# ensure_git_fsync (git flushes loose objects, the index and refs):
+#   - sets both global keys where the checkout is on ext4, once
+#   - on another filesystem changes nothing and says nothing; one it cannot
+#     identify is a warning
+#   - leaves a value the owner set; a config git cannot read fails the deploy
+#     and is not written
+#
 # Run:  bash ~/OPS/.claude-config/bin/tests/deploy-rc-wiring-test.sh
 # Exit: 0 = all pass; non-zero on first failure.
 set -uo pipefail
@@ -676,5 +683,54 @@ printf '%s' "$out" | grep -qF 'core-rule means sessions boot without CONTEXT/cor
 out="$(deploy_failure_lines " memory-init")"
 if printf '%s' "$out" | grep -q 'core.md'; then fail "memory-init alone printed the core-rule note: $out"; fi
 pass "failure summary adds the core-rule note only when core-rule failed"
+
+# --- ensure_git_fsync: a scratch global config, findmnt stubbed. ----------------
+load extract_fn ensure_git_fsync
+mkdir -p "$TDIR/fsync" && cd "$TDIR/fsync" || fail "cannot enter $TDIR/fsync"
+OPS_ROOT="$TDIR/fsync" DEPLOY_FAILED=""
+export GIT_CONFIG_GLOBAL="$TDIR/fsync/gitconfig" GIT_CONFIG_NOSYSTEM=1
+uname() { echo "${FAKE_OS:-Linux}"; }
+findmnt() { [ -n "${FAKE_FS:-}" ] && printf '%s\n' "$FAKE_FS"; }
+gget() { git config --global --get "$1" 2>/dev/null || true; }
+
+for FAKE_FS in zfs btrfs; do
+  : > "$GIT_CONFIG_GLOBAL"; : > "$LOG"
+  ensure_git_fsync
+  [ ! -s "$GIT_CONFIG_GLOBAL" ] && [ ! -s "$LOG" ] || fail "git fsync on $FAKE_FS is not a silent no-op: $(cat "$GIT_CONFIG_GLOBAL" "$LOG")"
+done
+FAKE_OS=Darwin FAKE_FS=ext4 ensure_git_fsync
+[ ! -s "$GIT_CONFIG_GLOBAL" ] && [ ! -s "$LOG" ] || fail "git fsync ran off Linux: $(cat "$GIT_CONFIG_GLOBAL" "$LOG")"
+pass "git fsync: another filesystem or system is a silent no-op"
+
+FAKE_FS=''; ensure_git_fsync
+[ ! -s "$GIT_CONFIG_GLOBAL" ] && grep -q '^WARN git fsync: cannot tell' "$LOG" || fail "an unknown filesystem was not named: $(cat "$LOG")"
+pass "git fsync: a filesystem it cannot identify is a warning"
+
+FAKE_FS=ext4; : > "$GIT_CONFIG_GLOBAL"; : > "$LOG"
+ensure_git_fsync
+[ "$(gget core.fsync)" = added,reference ] && [ "$(gget core.fsyncMethod)" = batch ] \
+  || fail "git fsync not set on ext4: $(cat "$GIT_CONFIG_GLOBAL" "$LOG")"
+cp "$GIT_CONFIG_GLOBAL" "$TDIR/fsync/first"; : > "$LOG"
+ensure_git_fsync
+cmp -s "$GIT_CONFIG_GLOBAL" "$TDIR/fsync/first" || fail "git fsync rerun changed the config"
+[ "$(grep -c '^OK git core.*already' "$LOG")" -eq 2 ] || fail "git fsync rerun did not report already set: $(cat "$LOG")"
+git init -q "$TDIR/fsync/repo" && git -C "$TDIR/fsync/repo" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m x \
+  || fail "git cannot commit with the values deploy sets"
+pass "git fsync: set once on ext4, and git accepts the values"
+
+git config --global core.fsync none; : > "$LOG"
+ensure_git_fsync
+[ "$(gget core.fsync)" = none ] && grep -q "^OK git core.fsync is 'none', your own setting" "$LOG" \
+  || fail "an owner's core.fsync was replaced: $(cat "$GIT_CONFIG_GLOBAL" "$LOG")"
+[ -z "$DEPLOY_FAILED" ] || fail "git fsync marked a clean run as failed: $DEPLOY_FAILED"
+pass "git fsync: a value the owner set stays"
+
+printf '[core\n' > "$GIT_CONFIG_GLOBAL"; : > "$LOG"
+ensure_git_fsync 2>/dev/null  # git's own "bad config line"
+grep -q '^BAD git fsync: could not read' "$LOG" && [[ "$DEPLOY_FAILED" == *git-fsync* ]] || fail "a broken git config was not reported: $(cat "$LOG")"
+[ "$(cat "$GIT_CONFIG_GLOBAL")" = '[core' ] || fail "a broken git config was written to"
+pass "git fsync: a config git cannot read fails the deploy and is not written"
+unset -f findmnt gget uname
+unset GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
 
 echo "ALL PASS"

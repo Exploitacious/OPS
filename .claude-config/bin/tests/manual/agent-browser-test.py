@@ -12,6 +12,8 @@ Every instance lives in its own mktemp -d: its own XDG_RUNTIME_DIR (so its socke
 /run/user/UID), its own AGENT_BROWSER_HOME, and no DISPLAY (so nothing draws on the shared view's :77).
 `agent-browser-view` has its own suite, agent-browser-view-test.py.
 Every browser the suite starts is stopped by a recorded pid. See bin/README.md for the sandbox-run command.
+Chrome's sandbox is off here (AGENT_BROWSER_NO_SANDBOX=1) because sandbox-run makes no user namespace; the Sandbox cases
+take the variable out and see the browser refuse to start, which is the sign that it asked for one.
 
 A manual suite (bin/tests/manual/): CI and the contributing loop run every bin/tests/*-test.py and fail a suite that
 did not run, and this one needs browser builds and an npm registry a CI runner does not have.
@@ -169,8 +171,10 @@ def setUpModule():
     # T3CODE_THREAD_ID is dropped: with the mode unset, pkc derives a tab from it, and a suite run inside a T3 thread would
     # otherwise put the ext cases in a tab the case did not ask for.
     ENV = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_BROWSER") and k not in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "T3CODE_THREAD_ID")}
+    userns = os.path.join(TMP, "userns-off")
+    wr(userns, "0\n")    # "not Ubuntu", so the install below never reaches for sudo whatever box the suite runs on
     ENV.update(XDG_RUNTIME_DIR=run_dir, AGENT_BROWSER_HOME=os.path.join(TMP, "state"), PATH=stubs + ":" + os.environ["PATH"],
-               AGENT_BROWSER_MODE="virtual")
+               AGENT_BROWSER_MODE="virtual", AGENT_BROWSER_NO_SANDBOX="1", AGENT_BROWSER_USERNS_SYSCTL=userns)
     # The two guards that keep this suite off the live browsers: a private socket directory, and no display.
     assert os.path.realpath(ENV["XDG_RUNTIME_DIR"]).startswith(os.path.realpath(tempfile.gettempdir()))
     assert "DISPLAY" not in ENV
@@ -1163,6 +1167,50 @@ class ExtensionMode(unittest.TestCase):
             self.assertEqual(rd(target), payload)
         self.assertEqual(rd(os.path.join(files, "out", "report.txt")), "first")
 
+    def test_a_kept_download_leaves_no_copy_behind(self):
+        # The shared browser runs for weeks, and what Playwright holds until it closes sat under /tmp, which can be memory.
+        files, tmpdir = os.path.join(TMP, "ext-keep-files"), os.path.join(TMP, "ext-keep-tmp")
+        os.makedirs(tmpdir)
+        env = {**self.env, "AGENT_BROWSER_MODE": "ext", "AGENT_BROWSER_FILES": files, "TMPDIR": tmpdir}
+        started = run([AB, "start", "ext"], env=env)
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.assertEqual(run([PKC, "goto", url("/downloads")], env=env).returncode, 0)
+        payload = "keep-" + os.urandom(8).hex()
+        action = f"Object.assign(document.createElement('a'), {{ href: 'data:text/plain,{payload}', download: 'kept.txt' }}).click()"
+        self.assertEqual(run([PKC, "eval", action], env=env).returncode, 0)
+        target = os.path.join(files, "out", "kept.txt")
+        self.assertTrue(until(lambda: os.path.isfile(target)))
+        self.assertEqual(rd(target), payload)
+        waiting = os.path.join(files, ".downloading")
+        self.assertTrue(until(lambda: os.path.isdir(waiting) and not os.listdir(waiting)), "the copy stayed after the file was kept")
+        copies = [f for f in glob.glob(f"{tmpdir}/**", recursive=True)
+                  if os.path.isfile(f) and not os.path.islink(f) and os.path.getsize(f) == len(payload) and rd(f) == payload]
+        self.assertEqual(copies, [], "the download passed through TMPDIR")
+
+    def test_chrome_gets_no_session_bus_so_it_stays_in_the_callers_cgroup(self):
+        # With a bus, Chrome asks systemd for a scope of its own, outside the service's memory limit. Chrome writes over its
+        # own /proc environ, so a stand-in notes the address it was started with and then becomes the real browser.
+        real = os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or os.path.expanduser("~/.cache/ms-playwright")
+        root, note = os.path.join(TMP, "noting-browsers"), os.path.join(TMP, "bus-address")
+        for folder, exe in (("chromium", "chrome-linux64/chrome"), ("chromium_headless_shell", "chrome-headless-shell-linux64/chrome-headless-shell")):
+            actual = max(glob.glob(f"{real}/{folder}-*/{exe}"))
+            stand_in = os.path.join(root, f"{folder}-1", exe)
+            os.makedirs(os.path.dirname(stand_in), exist_ok=True)
+            wr(stand_in, f'#!/bin/sh\necho "$DBUS_SESSION_BUS_ADDRESS" > {note}\nexec {actual} "$@"\n')
+            os.chmod(stand_in, 0o755)
+        for mode in ("ext", "plain", "virtual"):
+            with self.subTest(mode):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(note)
+                env = {**self.env, "AGENT_BROWSER_MODE": mode, "PLAYWRIGHT_BROWSERS_PATH": root,
+                       "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/0/bus"}
+                started = run([AB, "start", mode], env=env)
+                try:
+                    self.assertEqual(started.returncode, 0, started.stderr)
+                    self.assertEqual(rd(note).strip(), "unix:path=/nonexistent/agent-browser-no-bus")
+                finally:
+                    run([AB, "stop", mode], env=env)
+
     def test_client_cannot_end_a_service_browser(self):
         env = {**self.env, "AGENT_BROWSER_MODE": "ext"}
         r = run([AB, "start", "ext"], env={**env, "AGENT_BROWSER_SERVICE": "agent-browser-ext.service"})
@@ -1193,6 +1241,86 @@ class ExtensionMode(unittest.TestCase):
             if is_daemon(pid):
                 os.kill(pid, signal.SIGTERM)    # the unit's own stop: the daemon closes its browser
             self.assertEqual(wait_gone([pid], 15), [])
+
+
+class Sandbox(unittest.TestCase):
+    """Chrome's own sandbox is on unless a suite says otherwise. sandbox-run refuses the user namespace it needs, so a launch
+    that asks for the sandbox fails here: that is how these see the switch. A launch that succeeds with it is checked by hand
+    (`agent-browser sandbox-test` on a box)."""
+
+    def test_every_mode_asks_chrome_for_its_sandbox(self):
+        env = {k: v for k, v in ENV.items() if k != "AGENT_BROWSER_NO_SANDBOX"}
+        for mode in ("ext", "plain", "virtual"):
+            with self.subTest(mode):
+                r = run([AB, "start", mode], env=env)
+                try:
+                    self.assertNotEqual(r.returncode, 0, "the browser started with its sandbox off")
+                    self.assertIn("FATAL No usable sandbox!", r.stderr, "the reason must be on the line start shows")
+                finally:
+                    run([AB, "stop", mode], env=env)
+
+    def test_sandbox_test_launches_with_the_sandbox_on_whatever_the_environment_says(self):
+        before = sorted(os.listdir(ENV["XDG_RUNTIME_DIR"]))
+        for mode in ("ext", "virtual"):
+            with self.subTest(mode):
+                r = run([AB, "sandbox-test", mode])    # ENV has AGENT_BROWSER_NO_SANDBOX=1
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertRegex(r.stdout, r"^failed: No usable sandbox!")
+        self.assertEqual(sorted(os.listdir(ENV["XDG_RUNTIME_DIR"])), before, "the check must start no daemon")
+        r = run([AB, "sandbox-test"], env={**ENV, "PLAYWRIGHT_BROWSERS_PATH": os.path.join(TMP, "no-builds")})
+        self.assertEqual(r.returncode, 1)
+        self.assertRegex(r.stdout, r"^failed: no chromium build under ")
+
+
+class AppArmorRule(unittest.TestCase):
+    """`agent-browser install` on a box that restricts user namespaces (Ubuntu) puts the rule Chrome's sandbox needs. The
+    sysctl file and the rules folder are the suite's own, and sudo is a stub that records and copies."""
+
+    def install(self, name, restrict="1", sudo_fails=False):
+        box = os.path.join(TMP, "aa-" + name)
+        etc, stubs, log = (os.path.join(box, d) for d in ("etc", "stubs", "sudo.log"))
+        if not os.path.isdir(box):
+            os.makedirs(etc)
+            os.makedirs(stubs)
+        if restrict is not None:
+            wr(os.path.join(box, "userns"), restrict + "\n")
+        wr(os.path.join(stubs, "sudo"), f"#!/bin/sh\necho \"$*\" >> {log}\n" + ("exit 1\n" if sudo_fails else '[ "$1" != install ] || cp "$4" "$5"\n'))
+        os.chmod(os.path.join(stubs, "sudo"), 0o755)
+        env = {**ENV, "AGENT_BROWSER_HOME": os.path.join(box, "state"), "AGENT_BROWSER_USERNS_SYSCTL": os.path.join(box, "userns"),
+               "AGENT_BROWSER_APPARMOR_DIR": etc, "PATH": stubs + ":" + ENV["PATH"]}
+        r = run([AB, "install", "--no-browsers"], env=env, timeout=180)
+        calls = rd(log).splitlines() if os.path.exists(log) else []
+        return r, os.path.join(etc, "agent-desktop-chrome"), calls
+
+    def test_the_rule_covers_both_builds_in_this_home_and_is_written_once(self):
+        r, rule, calls = self.install("on")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        text = rd(rule)
+        self.assertNotIn("@HOME@", text)
+        attach = next(line for line in text.splitlines() if line.startswith("profile "))
+        self.assertIn(f" {ENV['HOME']}/.cache/ms-playwright/{{chromium-*/chrome-linux64/chrome,"
+                      "chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell} ", attach)
+        self.assertEqual([c.split()[0] for c in calls], ["apparmor_parser", "install"], "load first, then write")
+        if shutil.which("apparmor_parser"):    # parsed, never loaded
+            parsed = run(["apparmor_parser", "-Q", "-K", rule])
+            self.assertEqual(parsed.returncode, 0, parsed.stderr)
+        again, _, after = self.install("on")
+        self.assertIn("in place", again.stdout)
+        self.assertEqual(after, calls, "a second run must not ask for sudo")
+
+    def test_a_box_that_does_not_restrict_user_namespaces_is_left_alone(self):
+        for name, restrict in (("off", "0"), ("debian", None)):    # None: the kernel has no such setting (Debian)
+            with self.subTest(name):
+                r, rule, calls = self.install(name, restrict=restrict)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual((calls, os.path.exists(rule)), ([], False))
+                self.assertNotIn("AppArmor", r.stdout + r.stderr)
+
+    def test_a_refused_sudo_fails_the_install_and_leaves_no_rule(self):
+        r, rule, _ = self.install("refused", sudo_fails=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("By hand:", r.stderr)
+        self.assertFalse(os.path.exists(rule), "a rule that was not loaded must not look installed")
 
 
 class InstallCommand(unittest.TestCase):

@@ -3,7 +3,8 @@
 #   agent-browser start [mode] [name]   mode ext (default), virtual or plain; name (plain only) gives a parallel instance its own socket
 #   agent-browser stop  [mode] [name]   quit the instance, wait for its socket to go (ext is a service where the view is installed: refused)
 #   agent-browser status                every agent-browser socket in the private runtime directory, live or stale
-#   agent-browser install [--no-browsers]   node dependencies, the two Chromium builds, and the apt packages the shared view needs (printed, never installed)
+#   agent-browser install [--no-browsers]   node dependencies, the two Chromium builds, on Ubuntu the AppArmor rule their sandbox needs (sudo), and the apt packages the shared view needs (printed, never installed)
+#   agent-browser sandbox-test [mode]   one throwaway launch with Chrome's sandbox on: prints ok or why not. Run it before a restart
 # Environment: AGENT_BROWSER_HOME (state: profiles, ext/*, logs, node_modules; default ~/.local/share/agent-browser),
 # XDG_RUNTIME_DIR (sockets), DISPLAY (draw the full builds there instead of running headless).
 set -euo pipefail
@@ -14,7 +15,7 @@ SRC="$HERE/../agent-browser"
 STATE="${AGENT_BROWSER_HOME:-$HOME/.local/share/agent-browser}"
 
 die() { echo "agent-browser: $1" >&2; exit "${2:-1}"; }
-usage() { sed -n '2,8p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,9p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 need_node() { command -v node >/dev/null || die "node is not installed"; }
 
 # select MODE [NAME]: validate and export the instance the daemon and pkc read; prints nothing.
@@ -216,6 +217,34 @@ cmd_status() {
   [ "$any" = 1 ] || echo "no agent browser sockets under $run_dir"
 }
 
+cmd_sandbox_test() {
+  [ "$#" -le 1 ] || usage
+  select_instance "${1:-ext}"
+  [ -d "$STATE/node_modules/playwright-core" ] || die "playwright-core is not installed under $STATE (run: agent-browser install)"
+  exec node "$SRC/pkb.js" --sandbox-test
+}
+
+# Ubuntu stops a program with no AppArmor profile from making the user namespace Chrome's sandbox needs. The rule is the
+# one `adesk install` writes: one profile for both Playwright builds, in this user's home. The two variables are the
+# suite's, so that it needs neither an Ubuntu box nor root.
+apparmor_rule() {
+  local sysctl="${AGENT_BROWSER_USERNS_SYSCTL:-/proc/sys/kernel/apparmor_restrict_unprivileged_userns}"
+  [ "$(cat "$sysctl" 2>/dev/null || echo 0)" = 1 ] || return 0
+  local src="$SRC/../agent-desktop/system/agent-desktop-chrome" dest="${AGENT_BROWSER_APPARMOR_DIR:-/etc/apparmor.d}/agent-desktop-chrome" tmp
+  tmp="$(mktemp)"
+  sed "s|@HOME@|$HOME|g" "$src" >"$tmp"
+  if cmp -s "$tmp" "$dest"; then
+    echo "AppArmor rule for Chrome's sandbox: in place ($dest)"
+  # Loaded first: a rule that does not load must not be left looking installed to the next run.
+  elif sudo apparmor_parser -r -K "$tmp" && sudo install -m 644 "$tmp" "$dest"; then
+    echo "AppArmor rule for Chrome's sandbox: installed ($dest)"
+  else
+    rm -f "$tmp"
+    die "could not install the AppArmor rule, so Chrome cannot make its sandbox here. By hand: sed \"s|@HOME@|\$HOME|g\" $src | sudo tee $dest >/dev/null && sudo apparmor_parser -r $dest"
+  fi
+  rm -f "$tmp"
+}
+
 cmd_install() {
   [ "$#" -le 1 ] || usage
   local browsers=1
@@ -250,6 +279,7 @@ cmd_install() {
     echo "the shared view's packages (xvfb xauth x11vnc novnc websockify) are present"
   fi
   echo "if Chromium will not start for a missing system library, run by hand: sudo node $STATE/node_modules/playwright-core/cli.js install-deps chromium"
+  apparmor_rule
 }
 
 case "${1:-}" in
@@ -257,5 +287,6 @@ case "${1:-}" in
   stop) shift; cmd_stop "$@" ;;
   status) shift; cmd_status "$@" ;;
   install) shift; cmd_install "$@" ;;
+  sandbox-test) shift; cmd_sandbox_test "$@" ;;
   *) usage ;;
 esac
