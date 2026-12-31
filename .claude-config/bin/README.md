@@ -1059,9 +1059,9 @@ unrelated staged, dirty and untracked work intact, the stale and guardrail
 refusals, undo restoring bytes, refusing over later edits and running twice.
 CI runs it by glob, in `sandbox-run`.
 
-## `memory-hint.sh`, `report-lint.sh`, `askuser-cancel.sh`, `model-fallback-watch.sh`, `foreman-context.sh`: prompt, stop and boot hooks
+## `memory-hint.sh`, `report-lint.sh`, `askuser-cancel.sh`, `timer-note.sh`, `model-fallback-watch.sh`, `foreman-context.sh`: prompt, tool, stop and boot hooks
 
-Five fail-open hooks (exit 0 always, nothing printed when there is nothing to
+Six fail-open hooks (exit 0 always, nothing printed when there is nothing to
 say, an interpreter or a crash never reaches the session). The Stage-1
 settings register each one behind a `test -x` guard, so it runs once this
 checkout ships it; `deploy.sh` never writes `~/.claude/settings.json`. Each
@@ -1098,9 +1098,18 @@ header says which event.
   message that arrives while a question card is pending cancels the question,
   and the stock rejection reads like a refusal by the Operator. This adds the
   missing fact once per question (it was cancelled, it is no answer; do not
-  record it as declined; re-ask once or proceed on the stated default). The
+  record it as declined; go ahead with your recommendation when the work is
+  reversible, else ask once more). The
   common case, nothing cancelled, costs a `grep` over the transcript tail and no
   Python. `ASKUSER_CANCEL=0` turns it off. Test: `hooks/askuser-cancel-selftest.sh`.
+- `hooks/timer-note.sh` (PostToolUse on T3's `schedule_task` and
+  `delete_scheduled_task`): when a main thread sets or moves a one-time timer to
+  a day or more ahead, it asks the agent what it can do to make that possible
+  sooner. Where an organization's own tooling installed
+  `~/.local/lib/team-ask/team_ask/booking-note.json` (keys `new`, `moved`,
+  `deleted`), it also prints those words, for work that others need to see on a
+  calendar. It never blocks. `TIMER_NOTE=0` turns it off, `TIMER_NOTE_MIN_MIN`
+  moves the day. Test: `bin/tests/timer-note-test.sh`.
 - `hooks/model-fallback-watch.sh` (Stop; the work is in `model-fallback-watch.py`):
   when Claude Code answers a refused request on a fallback model, the only trace is a
   `type:"system"` record in a transcript. The hook reads the session transcript and

@@ -4,6 +4,25 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2026-12-30: work happens now, and a date has to earn its place
+
+Waiting was the most repeated complaint about the agents: they like to set dates, so tickets and
+threads sit around and work gets bloated.
+
+- **One question at the moment a date is set.** `hooks/timer-note.sh`: when a main thread sets a
+  one-time timer a day or more ahead, it asks what the agent can do to make that possible sooner.
+  It never blocks. `TIMER_NOTE=0` turns it off. An organization can add its own words on booking
+  work others need to see (`bin/README.md`).
+- **The rules behind it.** `foreman.md`: our own work happens now, no invented soak, warning week,
+  waves or prerequisite, a later check never holds an item open, and a client, vendor or teammate
+  hears from an agent only when they must. `core.md`: no gate, restriction or second confirmation
+  the Operator did not ask for, in plans too. The `harness` skill says when a schedule is right.
+- **Questions.** Early, in one batch, through the question tool. After a cancelled question card an
+  agent goes ahead with its recommendation when the work is reversible (`askuser-cancel.py`).
+- **The second mind** is the agent's to call: before the Operator sees a new plan, a design or a
+  finished piece of substance. One full look, a second only after "not good" (`model-roles.md`).
+- Tests: `bin/tests/timer-note-test.sh`. Needs the Stage-1 settings entry of the same day.
+
 ## 2026-12-29: a pause reads its own thread, not every thread
 
 - **Threads failed to compact with "T3 unreachable" on a host with a long history.** The compactor
