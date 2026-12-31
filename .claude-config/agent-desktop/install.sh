@@ -44,7 +44,8 @@ mem=$(($(awk '/^MemTotal/{print $2}' /proc/meminfo) / 1048576 / 4)); [ $mem -ge 
 rate=60; [ "$cores" -gt 8 ] || rate=30
 mkdir -p "$CONFIG/agent-desktop" "$UNITS/tailremote-host.service.d"
 echo "output HEADLESS-1 mode 1600x1000@${rate}Hz scale 1" > "$CONFIG/agent-desktop/box.conf"
-printf '# Written by adesk install: the most the desktop and every program on it may use together.\n[Slice]\nCPUQuota=%d00%%\nMemoryMax=%dG\n' "$quota" "$mem" > "$UNITS/agent-desktop.slice"
+# The swap limit too: without it a browser at MemoryMax carries on in swap and slows the whole box instead of ending.
+printf '# Written by adesk install: the most the desktop and every program on it may use together.\n[Slice]\nCPUQuota=%d00%%\nMemoryMax=%dG\nMemorySwapMax=2G\n' "$quota" "$mem" > "$UNITS/agent-desktop.slice"
 fill "$SRC/sway.conf" > "$CONFIG/agent-desktop/sway.conf"
 for u in agent-desktop.service adesk-gate.service; do fill "$SRC/../systemd/$u" > "$UNITS/$u"; done
 dropin="$UNITS/tailremote-host.service.d/agent-desktop.conf"

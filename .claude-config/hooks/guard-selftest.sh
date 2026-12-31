@@ -198,6 +198,20 @@ for form in "rtk git status" "rtk git log --oneline -5" "rtk git branch -d merge
   probe "git-guard allows behind rtk: $form" 0 git-guard.sh <<< "$(cmdj "$form")"
 done
 probe "git-guard allows a plain push from a project repo (fixture check)" 0 git-guard.sh <<< "$(cmdj "git push origin main")"
+# A long command: the line under test, then 200 KB of text and an open quote (so the parser
+# gives up and the raw-text rules decide). A match in line 1 must hold although all the rest
+# is still being written; grep -q lost it every time. The text goes to jq on stdin, because
+# Linux takes no single argument of this size.
+LONG_TEXT="$(head -c 200000 /dev/zero | tr '\0' x | fold -w 90 | sed 's/^/echo /')"
+longj() { printf '%s\n%s\necho '"'"'open' "$2" "$LONG_TEXT" | jq -Rsc --arg d "$1" '{tool_name:"Bash",cwd:$d,tool_input:{command:.}}'; }
+for form in "git commit --no-verify -m x" "git push --force origin main" "git filter-repo --invert-paths" \
+            "git push origin --delete feature" "git branch -D feature" 'rm -rf $HOME/OPS' \
+            "tmux kill-server" "pkill tmux"; do
+  probe "git-guard blocks above a long text: $form" 2 git-guard.sh <<< "$(longj "$RTKREPO" "$form")"
+done
+for form in "git status" "tmux -S /tmp/sock kill-server"; do
+  probe "git-guard allows above a long text: $form" 0 git-guard.sh <<< "$(longj "$RTKREPO" "$form")"
+done
 rm -rf "$RTKREPO"
 # secrets-guard fails closed: a payload it cannot read (no file_path) is not
 # empty content, so the pre scan blocks it rather than pass an unscanned write.
@@ -379,6 +393,9 @@ pc "a worktree of the template copy without the gate file is still gated" 2 "$PG
 nested="git -C $T push"; for _ in 1 2 3 4 5 6 7 8 9 10; do nested="bash -c $(printf '%q' "$nested")"; done
 pc "a push nested past the parse limit is still blocked" 2 "$PG/proj" "$nested"
 pc "an untokenizable command naming the copy is still blocked" 2 "$PG/proj" "git -C $T push 'unterminated"
+for form in "git push origin main" "git p"; do
+  probe "a push above a long text it cannot read is still blocked: $form" 2 git-guard.sh <<< "$(longj "$T" "$form")"
+done
 
 # No false blocks: mentions, other repos, and plain non-push git.
 pc "a commit message mentioning push is not a push" 0 "$T" "git commit -qm 'push the fix later'"
@@ -466,9 +483,9 @@ mkm r5 && conflict > "$PG/mk-r5/conflicted.md" && git -C "$PG/mk-r5" add conflic
 mkm r6 && printf 'not an index\n' > "$PG/mk-r6/bad-index" || mk_ok=0
 [ "$mk_ok" = 1 ] || { printf '  FAIL  conflict-marker fixtures (could not build the temp repos)\n'; fails=$((fails + 1)); }
 R1="$PG/mk-r1" R2="$PG/mk-r2"
-pcm() {  # pcm <label> warn|uninspectable|quiet <cwd> <command>
-  local label="${1//$'\n'/\\n}" want="$2" out rc got
-  out="$(payload "$3" "$4" | "$DIR/git-guard.sh" 2>/dev/null)"; rc=$?
+pcm() {  # pcm <label> warn|uninspectable|quiet <cwd> <command> [the payload builder: longj]
+  local label="${1//$'\n'/\\n}" want="$2" out rc got make="${5:-payload}"
+  out="$("$make" "$3" "$4" | "$DIR/git-guard.sh" 2>/dev/null)"; rc=$?
   case "$out" in
     '') got=quiet ;;
     *'WARNING (conflict markers): cannot inspect'*) got=uninspectable ;;
@@ -504,6 +521,7 @@ pcm "markers: an amend cannot carry markers its commit had" warn "$PG/mk-r5" "gi
 pcm "markers: a plain commit on top of that HEAD records nothing new" quiet "$PG/mk-r5" "git commit --allow-empty -qm z"
 pcm "markers: an index git cannot read warns that it could not inspect" uninspectable "$PG/mk-r6" "GIT_INDEX_FILE=$PG/mk-r6/bad-index git commit -qm x"
 pcm "markers: a commit the parser cannot read falls back to the staged diff" warn "$R2" "git commit -qm 'unterminated"
+pcm "markers: a commit above a long text it cannot read falls back too" warn "$R2" "git commit -qm x" longj
 pcm "markers: unreadable text with no commit is not checked" quiet "$R2" "git status; echo 'unterminated"
 # The warning is PreToolUse JSON Claude reads (additionalContext, with a
 # systemMessage for the Operator), names the file and line, and says to split

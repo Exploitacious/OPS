@@ -117,8 +117,9 @@ while IFS=$'\t' read -r id keys; do
   one_line="$(printf '%s' "$out" | tr '\n\t' '  ' | cut -c1-300)"
   if [ "$rc" -eq 0 ]; then
     log "ok      $id  ($keys)"
-  elif [ "$rc" -eq 124 ] || printf '%s' "$out" | grep -qiE 'rate|limit|usage|quota|overloaded|exceeded|capacity'; then
-    # A timeout or a quota-shaped refusal says nothing about entitlement.
+  elif [ "$rc" -eq 124 ] || printf '%s' "$out" | grep -iE 'rate|limit|usage|quota|overloaded|exceeded|capacity' >/dev/null; then
+    # A timeout or a quota-shaped refusal says nothing about entitlement. (Not grep -q above: it
+    # stops at its match, and pipefail then reads a long answer as no match.)
     log "UNSURE  $id  ($keys): rc=$rc, timeout or usage limit; re-run later: $one_line"
     bad=1
   else

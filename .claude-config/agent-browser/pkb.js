@@ -19,6 +19,7 @@
 // sock.js): it runs on that tab's own page, so agents can share one instance. The daemon takes the name as given and
 // checks its shape on every request; which name a client uses is the client's business. Requests without one use the
 // shared page, as before. State (profile, extensions, logs, node_modules) is $AGENT_BROWSER_HOME, default ~/.local/share/agent-browser.
+// `pkb.js --sandbox-test` (`agent-browser sandbox-test`) starts no daemon: one throwaway launch of the mode's build.
 const net = require('net'), fs = require('fs'), path = require('path');
 const { spawnSync } = require('child_process');
 const { randomUUID } = require('crypto');
@@ -34,6 +35,18 @@ let chromium;
 try { ({ chromium } = require(require.resolve('playwright-core', { paths: [STATE, __dirname] }))); }
 catch { console.error(`FATAL playwright-core not found under ${STATE} (run: agent-browser install)`); process.exit(1); }
 const HOME = process.env.HOME;
+// The owner's files: what they drop on the view (in), what the shared browser downloads (out).
+const FILES = process.env.AGENT_BROWSER_FILES || path.join(HOME, 'agent-browser-files');
+// Chrome's own sandbox is on in every browser started here (2026-12-31): Playwright adds --no-sandbox unless asked, and
+// the shared browser holds the owner's sign-ins under an account that may have passwordless sudo. Only a suite that runs
+// inside sandbox-run sets the variable, because no user namespace can be made there.
+const SANDBOX = process.env.AGENT_BROWSER_NO_SANDBOX !== '1';
+// Chrome asks systemd over the session bus for a scope of its own, which takes it out of the caller's cgroup and so out
+// from under the service's memory limit. A bus address that leads nowhere keeps it there. Sign-ins do not depend on that
+// bus: Playwright passes --password-store=basic, so no keyring behind it holds the profile's key.
+const CHROME_ENV = { ...process.env, DBUS_SESSION_BUS_ADDRESS: 'unix:path=/nonexistent/agent-browser-no-bus' };
+// Chrome says why it died in its own log, which Playwright buries under a "browser has been closed" line.
+const chromeFatal = e => (String(e.message).match(/:FATAL:\S+\] (.+)/) || [])[1];
 // Playwright keeps each Chromium build in a numbered directory, and which numbers a box has depends on when it
 // last installed. Take the build playwright-core wants (browsers.json) when present, else the newest one there
 // is, so a newer install is picked up and an older one keeps working (before 2026-11-24 the build numbers were
@@ -52,6 +65,27 @@ function build(dirPrefix, wantName, exeRel) {
   if (!found.length) throw new Error(`no ${dirPrefix} build under ${root} (run: agent-browser install)`);
   return found[0].exe;
 }
+// What every launch shares: the mode's build, the sandbox and the environment that keeps Chrome in our cgroup.
+const launchOptions = () => ({
+  executablePath: MODE === 'virtual' ? build('chromium_headless_shell', 'chromium-headless-shell', 'chrome-headless-shell-linux64/chrome-headless-shell')
+    : build('chromium', 'chromium', 'chrome-linux64/chrome'),
+  chromiumSandbox: SANDBOX, env: CHROME_ENV });
+// One throwaway launch with the sandbox on, whatever the environment says: no profile, no socket, no window. To be run
+// before a restart, because a browser that cannot make its sandbox exits at once.
+async function sandboxTest() {
+  let b;
+  try {
+    const full = MODE !== 'virtual';
+    b = await chromium.launch({ ...launchOptions(), chromiumSandbox: true, headless: !full, args: full ? ['--headless=new'] : [] });
+    await (await b.newPage()).evaluate(() => 1);
+    console.log('ok');
+  } catch (e) {
+    console.log('failed:', chromeFatal(e) || String(e.message).split('\n')[0]);
+    process.exitCode = 1;
+  } finally {
+    if (b) await b.close();
+  }
+}
 // Extension mode loads every unpacked extension in ext/: a directory with a manifest.json (a downloaded .crx or
 // other stray file there is not one).
 function extensions() {
@@ -63,6 +97,7 @@ function extensions() {
 }
 let browser;
 (async () => {
+  if (process.argv[2] === '--sandbox-test') return sandboxTest();
   let context;
   // flock acts on the open file description shared with the child. Keep our descriptor
   // open until exit so even two direct daemon launches cannot both remove and bind a socket.
@@ -81,17 +116,21 @@ let browser;
   if (MODE === 'ext') {
     const EXTS = extensions().join(',');
     const EXT_ARGS = EXTS ? [`--disable-extensions-except=${EXTS}`, `--load-extension=${EXTS}`] : [];
-    context = await chromium.launchPersistentContext(path.join(STATE, 'profile-ext'), { executablePath: build('chromium', 'chromium', 'chrome-linux64/chrome'), headless: false,
+    // Downloads wait here, on disk, until saveDownload has kept them. Playwright's own place is under /tmp, which is
+    // memory on a box with a tmpfs /tmp, and it keeps each file until the browser closes: weeks, for this one.
+    const downloadsPath = path.join(FILES, '.downloading');
+    fs.mkdirSync(downloadsPath, { recursive: true, mode: 0o700 });
+    context = await chromium.launchPersistentContext(path.join(STATE, 'profile-ext'), { ...launchOptions(), downloadsPath, headless: false,
       viewport: { width: 1280, height: 900 }, locale: 'en-US', timezoneId: 'America/New_York',
       userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36',
       args: [...(process.env.DISPLAY ? [] : ['--headless=new']), ...EXT_ARGS, '--disable-blink-features=AutomationControlled', '--hide-crash-restore-bubble'] });
     browser = { close: () => context.close() };
   } else if (MODE === 'plain') {
-    browser = await chromium.launch({ executablePath: build('chromium', 'chromium', 'chrome-linux64/chrome'), headless: false, args: [...(process.env.DISPLAY ? [] : ['--headless=new']), '--disable-blink-features=AutomationControlled'] });
+    browser = await chromium.launch({ ...launchOptions(), headless: false, args: [...(process.env.DISPLAY ? [] : ['--headless=new']), '--disable-blink-features=AutomationControlled'] });
     context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: 'en-US', timezoneId: 'America/New_York',
       userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36' });
   } else {
-    browser = await chromium.launch({ executablePath: build('chromium_headless_shell', 'chromium-headless-shell', 'chrome-headless-shell-linux64/chrome-headless-shell'), args: ['--disable-blink-features=AutomationControlled'] });
+    browser = await chromium.launch({ ...launchOptions(), args: ['--disable-blink-features=AutomationControlled'] });
     const version = browser.version().split('.')[0];
     context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: 'en-US', timezoneId: 'America/New_York',
       userAgent: `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version}.0.0.0 Safari/537.36` });
@@ -244,7 +283,6 @@ let browser;
     });
   });
   // The owner's view: asks, the hold, the view size and the files folder (see the handlers below).
-  const FILES = process.env.AGENT_BROWSER_FILES || path.join(process.env.HOME, 'agent-browser-files');
   const pageIds = new WeakMap();
   const asks = new Map();              // tab name -> its open ask
   let askSeq = 0;
@@ -313,7 +351,7 @@ let browser;
       let target = name;
       const { name: stem, ext } = path.parse(name);
       for (let n = 1; ; n++) {
-        try { await fs.promises.link(file, path.join(folder, target)); return; }
+        try { await fs.promises.link(file, path.join(folder, target)); break; }
         catch (e) {
           if (e.code !== 'EEXIST') throw e;
           target = `${stem}-${n}${ext}`;
@@ -323,6 +361,8 @@ let browser;
     } finally {
       await fs.promises.rm(pending, { recursive: true });
     }
+    // Kept: drop Playwright's copy. A download that could not be kept stays until the browser closes.
+    await d.delete().catch(e => console.error('WARNING temporary copy of a download not removed:', e.message));
   }
   const keepDownloads = q => q.on('download', d => saveDownload(d).catch(e => console.error('WARNING download not kept:', e.message)));
   // A page opened after a resize takes the current size; a closed tab takes its ask with it.
@@ -574,7 +614,8 @@ let browser;
   else browser.once('disconnected', shutdown);
   console.log('listening', SOCK);
 })().catch(async e => {
-  console.error('FATAL', e.message);
+  // `agent-browser start` shows only the first FATAL line, so Chrome's own reason goes on it.
+  console.error('FATAL', chromeFatal(e) ? `${chromeFatal(e)}\n${e.message}` : e.message);
   try { if (browser) await browser.close(); } catch (err) { console.error('FATAL closing browser:', err.message); }
   process.exit(1);
 });

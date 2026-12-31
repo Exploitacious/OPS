@@ -1,9 +1,10 @@
 [Unit]
 Description=Agent browser view: the display the shared browser draws on (Xvfb)
 # Installed by `agent-browser-view install`, which fills in the command path. Chromium is an X client of this
-# display, so a restart here ends the browser and every tab; Upholds brings the browser back after one.
+# display, so a restart here ends the browser and every tab; Wants brings the browser back with it. Not Upholds: that
+# started a failed browser again every minute, past the browser unit's start limit.
 StartLimitIntervalSec=0
-Upholds=agent-browser-ext.service
+Wants=agent-browser-ext.service
 
 [Service]
 Type=simple

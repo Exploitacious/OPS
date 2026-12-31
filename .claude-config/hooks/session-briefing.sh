@@ -5,7 +5,8 @@
 # tier, the config posture (compaction / effort / model), the project-lessons
 # pointer, the last pre-compact snapshot for this project, plus reminders,
 # the asks waiting on this owner (only where a team-ask router is installed),
-# a memory-health nudge, and the last nightly backup's problems, if any.
+# failed user services, a memory-health nudge, and the last nightly backup's
+# problems, if any.
 #
 # COMPLEMENTARY to handoff-check.sh: that hook prints the pending-handoff
 # banner (project-keyed); this one does NOT repeat it. Together they are the
@@ -477,6 +478,29 @@ desktop_line() {
   return 0
 }
 desktop_line
+
+# --- failed user services (quiet-when-clean) ---
+# A user service that fails stays failed without a word, and nobody is told: the scheduled job it
+# ran has simply stopped. Services only: a failed scope is mostly an agent's own test run. One call
+# to the user manager, capped at 2 s (-k 1). Quiet when nothing failed and when there is no user
+# manager to ask (no systemctl, or it exits non-zero: macOS, Git Bash, a container without one). A
+# call that hangs says so: silence would read as all healthy.
+failed_units_line() {
+  local to out rc=0 names
+  local -a ask=(systemctl --user list-units --state=failed --type=service --plain --no-legend)
+  command -v systemctl >/dev/null 2>&1 || return 0
+  if to="$(hook_timeout)"; then out="$("$to" -k 1 2 "${ask[@]}" 2>/dev/null)" || rc=$?
+  else out="$("${ask[@]}" 2>/dev/null)" || rc=$?; fi
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    printf ' Services: systemctl --user did not answer in 2 s; failed services unchecked\n'
+    return 0
+  fi
+  [ "$rc" -eq 0 ] && [ -n "$out" ] || return 0
+  names="$(printf '%s\n' "$out" | awk 'NF {printf "%s%s", sep, $1; sep = ", "}' | tr -d '\000-\037\177' | cut -c1-400)"
+  [ -z "$names" ] || printf ' Services: failed: %s (systemctl --user status <name>)\n' "$names"
+  return 0
+}
+failed_units_line
 
 # --- memory health (two-tier: soft flush budget, hard platform ceiling) ---
 # Charter § Eviction: routine drainage happens at every closeout, by the thread

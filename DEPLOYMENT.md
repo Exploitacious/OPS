@@ -189,7 +189,11 @@ In order:
    FQDN to build an email from), and then every commit fails: memory-init's,
    the daily backup's, and every agent's. Without one, deploy prints the two
    `git config --global user.name` / `user.email` commands and finishes with
-   a failure (`git-identity`). Then it runs
+   a failure (`git-identity`). Where the checkout is on ext4 it then sets git's
+   global `core.fsync=added,reference` and `core.fsyncMethod=batch`, each only
+   when unset, so a crash or a power cut cannot leave git's files empty; commits
+   get a little slower. `git config --global core.fsync none` turns it off for
+   good. On any other filesystem (ZFS, btrfs, Windows) it does nothing. Then it runs
    `.claude-config/bin/memory-init --auto-commit`, which walks Claude's encoded
    cwd subdirs under `~/.claude/projects/` and symlinks each `memory/` into
    `.claude-memory/<host>-<encoded>/` so per-session memory survives in this
@@ -339,7 +343,13 @@ box that wants it runs, once:
 
 ```bash
 agent-browser install        # npm ci from the lockfile, then Playwright's chromium and chromium-headless-shell
+agent-browser sandbox-test && agent-browser sandbox-test virtual   # expect: ok, ok
 ```
+
+Chrome runs in its own sandbox. On Ubuntu that needs an AppArmor rule, which
+`agent-browser install` puts in place (asks for sudo); Debian needs none, and a
+container has what its host allows. If `sandbox-test` prints `failed:`, the
+browser will not start: fix that first, never with `--no-sandbox`.
 
 It needs node 20 or newer with npm, and Python 3.9 or newer with Linux pidfd
 support to stop a live browser. The state directory is
@@ -368,6 +378,18 @@ allow <device>`. If either route already serves something else or the port
 uses Tailscale Funnel, install leaves that configuration alone. Choose an
 unused port with `AGENT_BROWSER_VIEW_PORT` to publish the view.
 
+**After an update, on a box that already has the browser.** The new daemon is in
+use from the browser's next start, whoever causes it, so check the sandbox as
+soon as the update is in. In this order:
+
+```bash
+agent-browser install                      # on Ubuntu, the AppArmor rule (sudo); restarts nothing
+agent-browser sandbox-test && agent-browser sandbox-test virtual   # ok, ok: stop here if not
+systemctl --user show -p NeedDaemonReload --value t3code.service   # T3 Code hosts: must say no (the next step reloads)
+agent-browser-view install                 # writes the units and their limits; restarts nothing
+systemctl --user restart agent-browser-ext.service   # closes every tab of the shared browser: ask its owner
+```
+
 An optional third step, the idle tab sweep, closes the shared browser's tabs
 that nobody has used for 24 hours: every T3 thread gets a tab of its own and
 few close theirs. Nothing installs it, deploy and `agent-browser-view install`
@@ -381,10 +403,12 @@ sweep is on). If you published the view, check `tailscale serve
 status` for the `/api` and `/` routes that point to its sockets. Append `off`
 to the original Serve command for each of those routes. Then run
 `agent-browser stop` for each remaining instance
-(`agent-browser status` lists them), and delete the state directory and the
-three links in `~/.local/bin`. A rerun of `deploy.sh` makes the links again;
-move a file of your own to each path to keep them out. The sign-in guard
-needs no step: with no live browser it allows everything.
+(`agent-browser status` lists them), and delete the state directory, the
+three links in `~/.local/bin` and, on Ubuntu where the shared desktop is not
+installed either, `/etc/apparmor.d/agent-desktop-chrome`. A rerun of
+`deploy.sh` makes the links again; move a file of your own to each path to
+keep them out. The sign-in guard needs no step: with no live browser it allows
+everything.
 
 ### Shared desktop (Linux x86_64, one step per box)
 
@@ -392,7 +416,9 @@ A Linux desktop that agents drive with `adesk` and the owner can open in a
 browser: for a native or multi-window program, for motion and layout judged
 live, and for short clips an agent puts in its reply
 (`.claude-config/bin/README.md`, section `adesk`). Deploy only links the
-command (step 12). A box that wants it runs, once and again after an update:
+command (step 12). A box that wants it runs, once and again after an update
+(programs and windows on it stay; an owner watching it may have to reload the
+page):
 
 ```bash
 adesk install                # about 80 MB of apt packages, three user services and one root socket; asks for sudo

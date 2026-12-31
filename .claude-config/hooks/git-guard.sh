@@ -55,6 +55,10 @@ if ! TOOL="$(printf '%s' "$RAW_INPUT" | hook_field tool_name)"; then
   exit 2
 fi
 [ "$TOOL" = "Bash" ] || exit 0
+# The text checks below pipe the command to `grep ... >/dev/null`, never to `grep -q`.
+# grep -q stops at its match; on a long command the printf before it then dies of SIGPIPE,
+# and pipefail turns the match into a miss: a banned command in line 1 passed whenever the
+# text behind it was long (now and then from 6 KB, every time at 200 KB).
 CMD="$(printf '%s' "$RAW_INPUT" | hook_field tool_input.command)"
 [ -n "$CMD" ] || exit 0
 
@@ -193,27 +197,27 @@ GITPOS='(^|[|;&][|&]?)[[:space:]]*([A-Z_]+=[^[:space:]]*[[:space:]]+)*(command[[
 CMD_RAW="$CMD"
 CMD="$(printf '%s' "$CMD" | sed -e "s/'[^']*'//g" -e 's/"[^"]*"//g')"
 
-if printf '%s' "$CMD" | grep -qE "${GITPOS}[^|;&]*(--no-verify|--no-gpg-sign)"; then
+if printf '%s' "$CMD" | grep -E "${GITPOS}[^|;&]*(--no-verify|--no-gpg-sign)" >/dev/null; then
   deny "commit-hook bypass (--no-verify/--no-gpg-sign) is banned (P6 named ban)."
 fi
 
-if printf '%s' "$CMD" | grep -qE "${GITPOS}[^|;&]*push[^|;&]*(--force(-with-lease)?([[:space:]]|$|=)|[[:space:]]-f([[:space:]]|$))"; then
+if printf '%s' "$CMD" | grep -E "${GITPOS}[^|;&]*push[^|;&]*(--force(-with-lease)?([[:space:]]|$|=)|[[:space:]]-f([[:space:]]|$))" >/dev/null; then
   deny "force push detected: history overwrite is operator-gated (P3)."
 fi
 
-if printf '%s' "$CMD" | grep -qE "${GITPOS}[^|;&]*(filter-branch|filter-repo)"; then
+if printf '%s' "$CMD" | grep -E "${GITPOS}[^|;&]*(filter-branch|filter-repo)" >/dev/null; then
   deny "history rewrite (filter-branch/filter-repo) is operator-gated (P3)."
 fi
 
-if printf '%s' "$CMD" | grep -qE "${GITPOS}[^|;&]*push[^|;&]*(--delete|[[:space:]]:[^[:space:]])" \
-   || printf '%s' "$CMD" | grep -qE "${GITPOS}[^|;&]*branch[^|;&]*[[:space:]]-D([[:space:]]|$)"; then
+if printf '%s' "$CMD" | grep -E "${GITPOS}[^|;&]*push[^|;&]*(--delete|[[:space:]]:[^[:space:]])" >/dev/null \
+   || printf '%s' "$CMD" | grep -E "${GITPOS}[^|;&]*branch[^|;&]*[[:space:]]-D([[:space:]]|$)" >/dev/null; then
   deny "branch deletion (-D / push --delete) may destroy unmerged work: operator-gated (P3). Lowercase -d (merged-only) is allowed."
 fi
 
 # Protected-root rm: the home prefix may be $HOME, ~, a Linux /home/<user>, or
 # a Git Bash /<drive>/Users/<user> form: Windows sessions must not slip past
 # a pattern that only knows /home.
-if printf '%s' "$CMD_RAW" | grep -qE '(^|[|;&][[:space:]]*)'"$RTKPRE"'rm[[:space:]]+(-[a-zA-Z]*[rf][a-zA-Z]*[[:space:]]+)+("?\$HOME"?|~|/home/[a-z]+|/[a-zA-Z]/[Uu]sers/[^/]+)/?(OPS|linuxploitacious|\.claude)?("|/)?([[:space:]]|$)'; then
+if printf '%s' "$CMD_RAW" | grep -E '(^|[|;&][[:space:]]*)'"$RTKPRE"'rm[[:space:]]+(-[a-zA-Z]*[rf][a-zA-Z]*[[:space:]]+)+("?\$HOME"?|~|/home/[a-z]+|/[a-zA-Z]/[Uu]sers/[^/]+)/?(OPS|linuxploitacious|\.claude)?("|/)?([[:space:]]|$)' >/dev/null; then
   deny "recursive/forced rm aimed at a protected root tree (OPS / linuxploitacious / .claude): operator-gated."
 fi
 
@@ -224,11 +228,11 @@ fi
 # `tmux -L <name> kill-server`); an env var set in an earlier Bash call does
 # NOT persist and silently retargets the default socket. Explicit -S/-L forms
 # pass; the bare form and tmux-wide pkill/killall are blocked.
-if printf '%s' "$CMD" | grep -qE '(^|[|;&][[:space:]]*)'"$RTKPRE"'tmux[[:space:]]+((-f|-c)[[:space:]]+[^[:space:]]+[[:space:]]+)*kill-server' \
-   && ! printf '%s' "$CMD" | grep -qE '(^|[|;&][[:space:]]*)'"$RTKPRE"'tmux[[:space:]]+[^|;&]*-(S|L)[[:space:]]*[^[:space:]]+[^|;&]*kill-server'; then
+if printf '%s' "$CMD" | grep -E '(^|[|;&][[:space:]]*)'"$RTKPRE"'tmux[[:space:]]+((-f|-c)[[:space:]]+[^[:space:]]+[[:space:]]+)*kill-server' >/dev/null \
+   && ! printf '%s' "$CMD" | grep -E '(^|[|;&][[:space:]]*)'"$RTKPRE"'tmux[[:space:]]+[^|;&]*-(S|L)[[:space:]]*[^[:space:]]+[^|;&]*kill-server' >/dev/null; then
   deny "bare 'tmux kill-server' kills EVERY session on the box. Target your sandbox explicitly: tmux -S <socket> kill-server."
 fi
-if printf '%s' "$CMD_RAW" | grep -qE '(^|[|;&][[:space:]]*)'"$RTKPRE"'(pkill|killall)[[:space:]][^|;&]*tmux'; then
+if printf '%s' "$CMD_RAW" | grep -E '(^|[|;&][[:space:]]*)'"$RTKPRE"'(pkill|killall)[[:space:]][^|;&]*tmux' >/dev/null; then
   deny "pkill/killall tmux kills every session on the box: kill your own server via tmux -S <socket> kill-server."
 fi
 
@@ -1015,7 +1019,7 @@ toplevel_of() {
 COARSE_OVERRIDE=""
 coarse_check() {
   local trigger=0 tok w b c d root gate found=$'\n' gates=() bases=("$PUSH_CWD") line name value cands
-  printf '%s' "$CMD_RAW" | grep -qE '(^|[^[:alnum:]_.-])(push|send-pack|http-push)([^[:alnum:]_-]|$)' && trigger=1
+  printf '%s' "$CMD_RAW" | grep -E '(^|[^[:alnum:]_.-])(push|send-pack|http-push)([^[:alnum:]_-]|$)' >/dev/null && trigger=1
   # Words: each quoted span whole (a path with spaces), then every piece of the
   # command split at whitespace, quotes, backslashes and shell punctuation, in
   # order, so a path inside a quoted or escaped bash -c body is seen too.
@@ -1044,7 +1048,7 @@ coarse_check() {
       while IFS= read -r line; do
         name="${line%% *}"; name="${name#alias.}"; value="${line#* }"
         case "$value" in *push*|*send-pack*) ;; *) continue ;; esac
-        printf '%s' "$CMD_RAW" | grep -qE "(^|[^[:alnum:]_.-])$name([^[:alnum:]_-]|\$)" && trigger=1
+        printf '%s' "$CMD_RAW" | grep -E "(^|[^[:alnum:]_.-])$name([^[:alnum:]_-]|\$)" >/dev/null && trigger=1
       done < <(git -C "$root" config --get-regexp '^alias\.' 2>/dev/null)
     fi
   done <<< "$found"
@@ -1695,7 +1699,7 @@ mk_warn_uninspectable() {  # <reason>
 # mk_names_commit: the raw command names a commit or a --continue as a word
 # (the parse fallback's trigger; see the header above).
 mk_names_commit() {
-  printf '%s' "$CMD_RAW" | grep -qE '(^|[^[:alnum:]_.-])(commit|--continue)([^[:alnum:]_-]|$)'
+  printf '%s' "$CMD_RAW" | grep -E '(^|[^[:alnum:]_.-])(commit|--continue)([^[:alnum:]_-]|$)' >/dev/null
 }
 
 conflict_marker_gate() {

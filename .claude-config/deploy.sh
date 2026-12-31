@@ -17,7 +17,8 @@
 #   5. Wire claude-root-wrapper.sh into root's shellrcs (root permission mode
 #      + shared-host lock); needs passwordless sudo
 #   6. Write the ultracode-only claude() shim to ~/.<shell>rc.local
-#   7. Check the git identity, then initialize Claude Code auto-memory git-sync
+#   7. Check the git identity, make git flush commits to disk where this
+#      checkout is on ext4, then initialize Claude Code auto-memory git-sync
 #      (bin/memory-init)
 #   8. Schedule the daily backup cron entry (on every copy: one with no
 #      `origin` remote commits locally and still runs the other stages)
@@ -53,7 +54,7 @@ NO_SYSTEM="${OPS_DEPLOY_NO_SYSTEM:-0}"
 for arg in "$@"; do
   case "$arg" in
     --no-system) NO_SYSTEM=1 ;;
-    -h|--help) sed -n '2,45p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help) sed -n '2,46p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "deploy.sh: unknown argument: $arg (try --help)" >&2; exit 2 ;;
   esac
 done
@@ -556,6 +557,42 @@ else
   DEPLOY_FAILED="$DEPLOY_FAILED git-identity"
 fi
 
+# --- git: flush commits to disk (ext4 only) ---
+# git's default leaves loose objects, the index and refs in the page cache, so on
+# ext4 a crash or a power cut can leave empty files that break the repository and
+# lose its newest commits. added,reference flushes those too; batch keeps the cost to
+# about one flush per command. ext4 only: ZFS and btrfs write in order in whole
+# groups, so there is nothing to set and nothing to say there. An owner's own value
+# is left alone, so `git config --global core.fsync none` turns it off for good.
+# Not in deploy.ps1: it is about ext4, and Windows is NTFS.
+ensure_git_fsync() {
+  local fs pair key want have rc
+  [[ "$(uname -s)" == Linux ]] || return 0
+  if ! fs="$(findmnt -n -o FSTYPE -T "$OPS_ROOT" 2>/dev/null)" || [[ -z "$fs" ]]; then
+    msg_warn "git fsync: cannot tell which filesystem holds $OPS_ROOT; left as it is"
+    return 0
+  fi
+  [[ "$fs" == ext4 ]] || return 0
+  for pair in core.fsync=added,reference core.fsyncMethod=batch; do
+    key="${pair%%=*}"; want="${pair#*=}"; rc=0
+    # -C: in a folder whose own .git is broken, even a --global call fails.
+    have="$(git -C "$OPS_ROOT" config --global --get "$key")" || rc=$?
+    # git config --get exits 1 for an unset key; anything else is a config it cannot read.
+    if [[ "$rc" -eq 1 ]]; then
+      if git -C "$OPS_ROOT" config --global "$key" "$want"; then msg_ok "git config --global $key $want (a crash cannot leave git's files empty)"
+      else msg_bad "Could not set git config --global $key $want"; DEPLOY_FAILED="$DEPLOY_FAILED git-fsync"; fi
+    elif [[ "$rc" -ne 0 ]]; then
+      msg_bad "git fsync: could not read git config --global $key (exit $rc); not set"
+      DEPLOY_FAILED="$DEPLOY_FAILED git-fsync"
+    elif [[ "$have" == "$want" ]]; then
+      msg_ok "git $key already $want"
+    else
+      msg_ok "git $key is '$have', your own setting; left as it is"
+    fi
+  done
+}
+ensure_git_fsync
+
 # --- Claude Code auto-memory git-sync ---
 # bin/memory-init walks Claude's encoded cwd subdirs and symlinks each into
 # .claude-memory/<host>-<encoded>/ so per-session memory survives in this
@@ -603,7 +640,9 @@ elif [[ ! -f "$BACKUP_SCRIPT" ]]; then
 else
   chmod +x "$BACKUP_SCRIPT"
 
-  if crontab -l 2>/dev/null | grep -qF "$CRON_TAG"; then
+  # Not grep -q: it stops at the line, crontab dies of SIGPIPE on what follows, and pipefail
+  # reads that as "not installed", so a long crontab got the line again on every deploy.
+  if crontab -l 2>/dev/null | grep -F "$CRON_TAG" >/dev/null; then
     msg_ok "Cron job already installed."
   else
     if (crontab -l 2>/dev/null; echo "$CRON_LINE") | crontab -; then

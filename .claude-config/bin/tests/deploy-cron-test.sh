@@ -41,11 +41,13 @@ pass() { echo "PASS: $*"; }
 export HOME="$WORK/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 mkdir -p "$HOME" "$WORK/bin"
 
-# A per-user crontab kept in $CRONTAB_FILE; every write is counted.
+# A per-user crontab kept in $CRONTAB_FILE; every write is counted. It lists with bash's own
+# printf, not cat: like the real crontab, printf dies when its reader has gone, and uutils' cat
+# (Ubuntu's since 25.10) ends quietly with exit 0.
 cat > "$WORK/bin/crontab" <<'STUB'
 #!/usr/bin/env bash
 case "${1:-}" in
-  -l) [ -f "$CRONTAB_FILE" ] || { echo "no crontab for test" >&2; exit 1; }; cat "$CRONTAB_FILE" ;;
+  -l) [ -f "$CRONTAB_FILE" ] || { echo "no crontab for test" >&2; exit 1; }; printf '%s\n' "$(< "$CRONTAB_FILE")" ;;
   -)  cat > "$CRONTAB_FILE.new" && mv "$CRONTAB_FILE.new" "$CRONTAB_FILE" && echo write >> "$CRONTAB_FILE.writes" ;;
   *)  echo "fake crontab: unexpected arguments: $*" >&2; exit 2 ;;
 esac
@@ -160,7 +162,12 @@ for case in with-origin bare-init; do
   grep -q '^OK Cron job already installed\.$' "$OUT" || fail "no 'already installed' message ($case)"
   ! grep -q -e '^WARN' -e 'no git remote' "$OUT" || fail "an existing cron line drew a warning ($case)"
 done
-pass "an existing cron line is left alone with and without an origin (no write, nothing removed, no warning)"
+# The line found while the rest of a long crontab is still being written.
+new_crontab 3-long
+{ printf '%s\n' "$EXISTING"; for i in $(seq 1 4000); do echo "# note $i in a long crontab, well past one pipe buffer"; done; } > "$CRONTAB_FILE"
+run_block "$WORK/with-origin"
+[ "$(cron_writes)" = 0 ] && [ "$(cron_count)" = 1 ] || fail "the cron line at the top of a long crontab was not seen (lines $(cron_count), writes $(cron_writes))"
+pass "an existing cron line is left alone with and without an origin (no write, nothing removed, no warning), in a long crontab too"
 
 # --- 4. --no-system touches no crontab, with or without an origin --------------
 for case in with-origin bare-init; do

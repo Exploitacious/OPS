@@ -32,7 +32,9 @@ ago() { date -u -d "$1 seconds ago" +%Y-%m-%dT%H:%M:%S.000Z; }
 
 run() { # <payload json> [NAME=VALUE ...]: stdout in $OUT, exit in $RC
   local json="$1"; shift
-  OUT="$(printf '%s' "$json" | env HOME="$T/home" OPS_STATE_DIR="$T/state" "$@" bash "${HOOKSH:-$HOOK}" 2>"$T/err")"; RC=$?
+  # A here-string: the hook may exit without reading it, and under pipefail a printf that dies
+  # of SIGPIPE then reads as the hook's exit code (141, now and then on a busy box).
+  OUT="$(env HOME="$T/home" OPS_STATE_DIR="$T/state" "$@" bash "${HOOKSH:-$HOOK}" 2>"$T/err" <<< "$json")"; RC=$?
 }
 silent() { if [ "$RC" -eq 0 ] && [ -z "$OUT" ] && [ ! -s "$T/err" ]; then pass "$1"; else fail "$1" "rc=$RC out='${OUT:0:140}' err='$(head -c 100 "$T/err")'"; fi; }
 context() { # <label> <event>: one additionalContext line for that event, carrying the message
@@ -118,6 +120,13 @@ run "$(event Stop s-3 "$T/cancelled.jsonl")"
 silent "  and only once"
 run "$(event Stop s-4 "$T/cancelled.jsonl" | jq -c '.stop_hook_active = true')"
 silent "Stop: a stop that is already a continuation (stop_hook_active) is never blocked"
+
+# The match must hold while the rest of the transcript is still being written: with grep -q it
+# was lost about every third time. This tail pauses behind the rejection.
+mkdir -p "$T/slow"
+printf '#!/usr/bin/env bash\nsed 3q "${@: -1}"; sleep 0.3; sed 1,3d "${@: -1}"\n' > "$T/slow/tail"; chmod +x "$T/slow/tail"
+run "$(event UserPromptSubmit s-slow "$T/cancelled.jsonl")" PATH="$T/slow:$PATH"
+context "UserPromptSubmit: a rejection is found while the transcript behind it is still coming" UserPromptSubmit
 
 mk "$T/stale.jsonl" "$(rec_ask toolu_B "$(ago 7300)")" "$(rec_reject toolu_B "$(ago 7200)")" "$(rec_text 'a later message' "$(ago 7100)")"
 run "$(event UserPromptSubmit s-5 "$T/stale.jsonl")"

@@ -806,7 +806,8 @@ check_sessionstart_matchers() {
     esac
     [ "$m" = 1 ] || continue
     case "$matcher" in *compact*|*resume*) dedicated=1 ;; esac
-    printf '%s\n' "$cmds" | grep -qE "$heavy" && heavy_on_compact=1
+    # Not grep -q: it stops at its match, and pipefail then reads a long list as no match.
+    printf '%s\n' "$cmds" | grep -E "$heavy" >/dev/null && heavy_on_compact=1
   done
   if [ "$dedicated" = 1 ] && [ "$heavy_on_compact" = 0 ]; then
     ok "SessionStart resume|compact matcher excludes the heavy startup hooks"
