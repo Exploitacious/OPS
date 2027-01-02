@@ -647,7 +647,7 @@ Three pieces of OPS machinery ship in the repo but are **not** wired by the
 Stage 2 deploy scripts.
 
 - **Hooks:** the scripts in `.claude-config/hooks/` (SessionStart briefing,
-  foreman-context, lane-rules, pre-compact snapshot, the thread card print,
+  foreman-context, lane-rules, standard-search, pre-compact snapshot, the thread card print,
   post-compact resume with the deferred-tool re-select list, handoff-check, memory-index, memory-digest,
   memory-hint, report-lint, askuser-cancel, unarmed-pause-stop, model-fallback-watch, the rest stop notice, the context-watch ladder and
   readout, the secrets/git guards, and the browser guard) are registered
@@ -700,7 +700,7 @@ Stage 2 deploy scripts.
 so a resume or compact does not re-pay the full boot: a `"startup|clear"` group
 for the full set and a `"resume|compact"` group for the light continuity hooks
 (thread-card first, then post-compact-resume, handoff-check, session-briefing,
-memory-digest, foreman-context, lane-rules, session-work-init).
+memory-digest, foreman-context, lane-rules, standard-search, session-work-init).
 `session-work-init.sh` belongs in both groups: a revived session fires
 `source=resume` for its whole life. `verify-ops.sh` checks the split (check 18)
 and the stdout budget of every SessionStart payload (check 19).
