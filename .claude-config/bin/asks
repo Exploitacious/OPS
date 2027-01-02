@@ -26,9 +26,9 @@ lane's asks land on the thread the Operator actually reads). Files are mode
 0600 in a 0700 directory: an ask can name a client.
 
 Kinds. `decision` (default) is a question with a recommendation; `action` is
-something only the Operator can click or send; `console` is a step that only a
-person can take in a vendor's own web console because the vendor offers no
-write API for it. Console asks carry their steps and the full paste text, so
+something only the Operator can click or send; `console` is a console step the
+agent browser cannot make (it needs their hands), not one that merely lacks an
+API. Console asks carry their steps and the full paste text, so
 the Operator can do every console step in one sitting instead of one script per
 chat message.
 

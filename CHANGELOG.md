@@ -4,6 +4,17 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2027-01-01: a question of fact carries no pick
+
+### Changed
+
+- **Questions.** A choice carries your agent's pick; a question of fact (sent, paid) does not, and the check a yes
+  would start runs first.
+- **Reports.** "None" and "never" say where the agent looked, on a thread card too, and a draft for a client says what
+  was read and what was inferred.
+- **Rest stop.** `rest-stop prep` no longer prints a line to paste into the reply. `card show --line` stays.
+- **`asks`.** A console ask is a step the agent browser cannot make, not one that only lacks an API.
+
 ## 2026-12-31: the secrets scan takes seconds, not minutes
 
 ### Fixed

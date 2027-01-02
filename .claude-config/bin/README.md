@@ -1735,8 +1735,7 @@ messages since the review cursor under "Does any of these change the mission, th
 finish line, the list or a hold?", writes the draft baton
 `~/.claude-compact-cycle/baton-draft-<key>.txt` (header
 `# baton draft <UTC> thread <id>`; MISSION and CARD filled from the card, NOW, EXPECT
-and IN FLIGHT left as `<fill>`), and prints `card show --line` for the reply to the
-Operator. It never touches `resume-<key>.txt`. When an earlier armed cycle on this
+and IN FLIGHT left as `<fill>`). It never touches `resume-<key>.txt`. When an earlier armed cycle on this
 thread stood down without compacting, `prep` first prints its stand-down notice (the
 `compact-cycle.sh` stand-down record, which it consumes) so the agent tells the
 Operator the pause did not happen; when an armed cycle is still waiting to re-fire
