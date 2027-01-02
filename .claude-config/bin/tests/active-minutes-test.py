@@ -681,7 +681,7 @@ class ActiveMinutesTest(unittest.TestCase):
         self.assertNotIn("gaps over", proc.stdout)
 
     def test_the_gap_threshold_option_still_moves_the_classification_line(self):
-        records = [assistant("11-06 10:00"), human("11-06 10:20", "ok"), assistant("11-06 10:21")]
+        records = [assistant("11-06 10:00"), human("11-06 10:20", "next"), assistant("11-06 10:21")]
         self.assertEqual(self.gaps_of(self.run_records(records)), [])
         self.assertEqual([g[0] for g in self.gaps_of(self.run_records(records, "--gap", "600"))], ["COUNTED"])
 
@@ -895,6 +895,48 @@ class ActiveMinutesTest(unittest.TestCase):
         # With no zone given at all the window reads in UTC (TZ=UTC): 21:50 is after 18:00.
         self.assertEqual(self.one_gap(start, end)[1][0], "EXCLUDED")
 
+    # --- a wait for a bare go never counts, whatever its length ------------------
+
+    def answered(self, text, at, *args):
+        # The agent is done at 10:03 on a Friday morning (work hours) and waits for an answer.
+        records = [human("11-06 10:00", "check the alert"), assistant("11-06 10:03", "Done. Shall I log it?"),
+                   human(f"11-06 {at}", text), assistant(f"11-06 {at}", "Logged.")]
+        return self.run_records(records, *args)
+
+    def test_a_wait_that_ends_in_a_bare_go_never_counts(self):
+        for at, mins in (("10:15", "12.0"), ("10:48", "45.0")):
+            with self.subTest(minutes=mins):
+                proc = self.answered("log it, close it", at)
+                [(verdict, length, _, _, key, cause)] = self.gaps_of(proc)
+                self.assertEqual((verdict, length, self.active_minutes(proc)), ("EXCLUDED", mins, 3.0))
+                self.assertTrue(cause.startswith('waited for a go: "log it, close it"'), cause)
+                kept = self.answered("log it, close it", at, "--keep", key)     # worked the ticket after all
+                self.assertEqual([g[0] for g in self.gaps_of(kept)], ["COUNTED"])
+                self.assertEqual(self.active_minutes(kept), 3.0 + float(mins))
+
+    def test_a_short_wait_that_ends_in_an_instruction_still_counts(self):
+        proc = self.answered("log it, and put the switch on the site list", "10:15")
+        self.assertEqual((self.gaps_of(proc), self.active_minutes(proc)), ([], 15.0))
+
+    def test_a_go_while_a_helper_works_still_counts_but_an_approval_waiter_is_no_helper(self):
+        def run(call, *after):
+            started = {"timestamp": iso("11-06 10:03"), "type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_H", **call}]}}
+            return self.run_records([human("11-06 10:00", "run the sweep"), started, human("11-06 10:15", "approved"), *after])
+        helper = run({"name": "Agent", "input": {}}, queued("11-06 10:20", notice("toolu_H")))
+        self.assertEqual((self.gaps_of(helper), self.active_minutes(helper)), ([], 20.0))
+        result = {"timestamp": iso("11-06 10:16"), "type": "user", "toolUseResult": {},
+                  "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_H", "content": "approved"}]}}
+        waiter = run({"name": "Bash", "input": {"command": "await-approval --file x"}}, result)
+        self.assertEqual([g[:2] for g in self.gaps_of(waiter)], [("EXCLUDED", "12.0")])
+        check = run({"name": "Bash", "input": {"command": "pytest"}}, result)       # the agent was still at work
+        self.assertEqual((self.gaps_of(check), self.active_minutes(check)), ([], 16.0))
+
+    def test_what_reads_as_a_bare_go(self):
+        for text, bare in (("approved", True), ("Yes, go ahead!", True), ("ok, log time and send it. thanks", True), ("perfect, close up", True),
+                           ("done", False), ("sent", False), ("thanks", False), ("ok?", False), ("yes to 1", False), ("yes, but not the server", False)):
+            with self.subTest(text=text):
+                self.assertEqual([g[0] for g in self.gaps_of(self.answered(text, "10:15"))], ["EXCLUDED"] if bare else [])
+
     # --- hook mode: --since-last-entry --brief ---------------------------------
 
     def test_brief_reports_unlogged_minutes_since_the_last_time_create(self):
@@ -1035,7 +1077,7 @@ class ActiveMinutesTest(unittest.TestCase):
         text = SCRIPT.read_text()
         doc = " ".join(text.split('"""')[1].split())
         for needle in ("30 minutes or less", "Unattended agent time counts like attended time", "usage-limit hold",
-                       "--keep", "--also", "--strict", "work hours", "--work-hours", "inside work hours"):
+                       "--keep", "--also", "--strict", "work hours", "--work-hours", "inside work hours", "waited for a go"):
             self.assertIn(needle, doc, needle)
         self.assertNotIn(chr(0x2014), text)    # no em or en dashes
         self.assertNotIn(chr(0x2013), text)

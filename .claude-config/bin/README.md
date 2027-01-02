@@ -296,16 +296,15 @@ Test: `tests/asks-test.py` (unittest, runs in the sandbox against a throwaway
 `active-minutes <transcript.jsonl>` measures a thread's working time from its Claude Code
 transcript, before that time is billed to a ticket. Python standard library only.
 
-- **The rule.** A silent stretch of 30 minutes or less between events is working time. A longer
-  gap is classified from its evidence and printed with its cause, COUNTED or EXCLUDED: an
+- **The rule.** A wait that ends in a bare go ("log it", "approved") never counts, unless the
+  agent or a helper worked through it. Any other silent stretch of 30 minutes or less is working
+  time. A longer gap is classified from its evidence and printed with its cause, COUNTED or EXCLUDED: an
   attended pause (the Operator typed next) counts when it lies wholly inside work hours
   (Monday to Friday 07:00 to 18:00 in the display zone, start and end on the same date, both
   ends inclusive) and lasts no longer than `--attended-max` hours (default 4), and is assumed
   idle when any part falls outside them (a weekend, before or after the window, across
-  midnight). A session transcript cannot tell a person working the task outside the chat from
-  an agent parked on an approval, so the hour of day only sets the default: the agent decides
-  from what the pause was waiting on and overturns it with `--keep` or `--drop`, and each
-  printed cause names the flag. Unattended agent time (a background task that ran through the
+  midnight). The hour of day only sets the default: the agent overturns it with `--keep` or
+  `--drop` from what the pause was waiting on, and each printed cause names the flag. Unattended agent time (a background task that ran through the
   gap) counts to the same `--attended-max` limit; a usage-limit or provider-error hold, a
   stated break, a wait ended by a harness message (scheduled check, context handoff, resume
   message, `/compact`), a gap with no prompt evidence and a gap past the limit are excluded
@@ -1059,9 +1058,9 @@ unrelated staged, dirty and untracked work intact, the stale and guardrail
 refusals, undo restoring bytes, refusing over later edits and running twice.
 CI runs it by glob, in `sandbox-run`.
 
-## `memory-hint.sh`, `report-lint.sh`, `askuser-cancel.sh`, `timer-note.sh`, `model-fallback-watch.sh`, `foreman-context.sh`: prompt, tool, stop and boot hooks
+## `memory-hint.sh`, `report-lint.sh`, `askuser-cancel.sh`, `timer-note.sh`, `model-fallback-watch.sh`, `foreman-context.sh`, `standard-search.sh`: prompt, tool, stop and boot hooks
 
-Six fail-open hooks (exit 0 always, nothing printed when there is nothing to
+Seven fail-open hooks (exit 0 always, nothing printed when there is nothing to
 say, an interpreter or a crash never reaches the session). The Stage-1
 settings register each one behind a `test -x` guard, so it runs once this
 checkout ships it; `deploy.sh` never writes `~/.claude/settings.json`. Each
@@ -1110,6 +1109,12 @@ header says which event.
   `deleted`), it also prints those words, for work that others need to see on a
   calendar. It never blocks. `TIMER_NOTE=0` turns it off, `TIMER_NOTE_MIN_MIN`
   moves the day. Test: `bin/tests/timer-note-test.sh`.
+- `hooks/standard-search.sh` (SessionStart, both groups): gives every Bash call,
+  a helper's too, the machine's own `grep` and `find`. Claude Code covers both with
+  shell functions that run its own search programs, and a refused search reads as
+  "nothing found"; the header says how. The real `grep` also reads `.git` and binary
+  files: `grep --exclude-dir=.git -I`. Off: remove its two Stage-1 entries.
+  Test: `bin/tests/standard-search-test.sh`.
 - `hooks/model-fallback-watch.sh` (Stop; the work is in `model-fallback-watch.py`):
   when Claude Code answers a refused request on a fallback model, the only trace is a
   `type:"system"` record in a transcript. The hook reads the session transcript and
@@ -2313,7 +2318,8 @@ Xvfb).
   `https://<box>.<tailnet>.ts.net:8443/`, tailnet only. The front page
   (`agent-browser/view.html`, copied over noVNC's files as `index.html`)
   connects and reconnects by itself and, over HTTPS, keeps the owner's
-  clipboard and the remote browser's in step. Chromium is an X client of the
+  clipboard and the remote browser's in step; its type box sends text to the
+  selected remote field from a phone. Chromium is an X client of the
   display, so only a display or browser restart closes tabs; `vnc` and `web`
   restart freely.
   - The shared browser is capped at a quarter of the box, at least 8 GB (half of
