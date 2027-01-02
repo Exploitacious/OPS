@@ -45,6 +45,7 @@
   #filesbox h4 { margin: 8px 0 4px; font-size: 12px; color: var(--dim); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
   #filesbox a { color: var(--accent); text-decoration: none; } #filesbox div.f { display: flex; justify-content: space-between; gap: 10px; padding: 2px 0; }
   #filesbox code { color: var(--dim); font-size: 12px; }
+  #type { width: 190px; font-size: 16px; } @media (max-width: 800px) { #bar { flex-wrap: wrap; } }   /* under 16px an iPhone zooms in */
   #toast { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); background: #000c; padding: 6px 14px; border-radius: 6px; display: none; z-index: 7; }
 </style>
 </head>
@@ -56,6 +57,7 @@
   <select id="size" title="Size of the remote browser. A size that fits your window is sharpest."></select>
   <button id="shot" title="Save the current screen as a PNG on this computer">Screenshot</button>
   <button id="filesbtn" title="Files: drop a file anywhere on the page to hand it to the remote browser">Files</button>
+  <form id="typeform"><input id="type" type="password" autocomplete="off" placeholder="Type or paste, then Go" title="Sends this to the field selected in the remote browser"></form>
 </div>
 <div id="asks"></div>
 <div id="screen">
@@ -126,6 +128,13 @@ window.addEventListener('focus', () => pushLocal());
 screen.addEventListener('mouseenter', () => pushLocal());
 // Ctrl or Cmd going down is the last moment before a paste: hand over the clipboard now, ahead of the V.
 window.addEventListener('keydown', e => { if (e.key === 'Control' || e.key === 'Meta') pushLocal(); }, true);
+// A phone has no keyboard for the picture: this box sends what is typed or pasted to it, key by key.
+$('typeform').onsubmit = e => {
+  e.preventDefault();
+  if (!rfb) return;
+  for (const ch of $('type').value) { const c = ch.codePointAt(0); rfb.sendKey(c < 256 ? c : 0x01000000 + c); }
+  $('type').value = '';
+};
 function connect() {
   show('connecting');
   rfb = new RFB(screen, socketUrl.href);

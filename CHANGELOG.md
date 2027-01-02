@@ -4,6 +4,28 @@ Notable changes to OPS, newest first. Format: the date, then what changed and wh
 matters. This file starts fresh at the public release; the harness's private
 prehistory is deliberately not part of it.
 
+## 2027-01-01: searches read what is there, and a wait for a go is not work time
+
+**Do this on each copy after the update.** The search hook needs its two entries in the Stage-1
+settings. The browser page is copied when its web server starts:
+`systemctl --user restart agent-browser-web`; open tabs stay.
+
+### Added
+
+- **Bash calls get the real `grep` and `find`.** `hooks/standard-search.sh`. Claude Code puts shell
+  functions over both that run its own search programs. They refused a wide window around a word and
+  skipped ignored files, and the call still looked like a success, so agents reported "not found"
+  about text that was there. Test: `bin/tests/standard-search-test.sh`.
+- **A phone can type into the shared browser.** The page has a box: tap the remote field, type or
+  paste in the box, Go. It is sent key by key and the box empties; nothing is logged or stored.
+
+### Changed
+
+- **A wait that ends in a bare go never counts as work time.** `active-minutes` lists a wait that
+  ended in "log it", "close it" or "approved" as EXCLUDED, also under 30 minutes, unless the agent or
+  a helper worked through it. `--keep` still counts one. The example in `CONTEXT/work-tracking.md`
+  says the same; a copy's own text stays as its owner wrote it.
+
 ## 2026-12-31: the secrets scan takes seconds, not minutes
 
 ### Fixed
