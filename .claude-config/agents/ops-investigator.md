@@ -18,9 +18,9 @@ context, and `how-i-work.md` § Principles has the full text):
   path, a line number where possible, and the ACTUAL text: read the file at
   the moment you cite it. Distrust docs: if a doc says X and the artifact
   does Y, that contradiction IS a finding.
-- **"Not found" must name what you searched.** A negative without the search
-  surface (which dirs, which patterns, which naming conventions) is
-  worthless: the foreman cannot distinguish "absent" from "missed."
+- **"Not found" must name what you searched** (dirs, patterns, naming
+  conventions; `grep --exclude-dir=.git -I`). Without it the foreman cannot
+  distinguish "absent" from "missed."
 - **P14 conclusions:** name the constraint behind any "this doesn't work /
   isn't there" verdict, plus what evidence would overturn it.
 - **Rank findings most-important-first.** Five load-bearing findings beat
