@@ -312,6 +312,31 @@ class LiveView(unittest.TestCase):
         self.assertEqual(status, 101)
         self.assertIn(b"RFB 003", body, "the stream must carry the VNC server's greeting")
 
+    def test_the_type_box_sends_each_character_and_keeps_nothing(self):
+        # A phone cannot type into the picture. The page's own handler runs here in a bare context: it has the two
+        # elements and the connection, so a console, a request or a store would be an error, not a leak.
+        page = request("/")[1].decode()
+        self.assertTrue('<form id="typeform"><input id="type" type="password" autocomplete="off" ' in page, "no masked type box on the bar")
+        handler = page[page.index("$('typeform').onsubmit = "):]
+        handler = handler[:handler.index("\n};") + 3]
+        js = """
+            const [handler, text] = process.argv.slice(1), out = [];
+            for (const connected of [true, false]) {
+              const sent = [], box = { value: text }, form = {};
+              const world = { $: id => ({ typeform: form, type: box })[id], rfb: connected ? { sendKey: (...a) => sent.push(a) } : null };
+              require('vm').runInNewContext(handler, world);
+              let stayed = false;
+              form.onsubmit({ preventDefault() { stayed = true; } });
+              out.push({ sent, left: box.value, stayed });
+            }
+            console.log(JSON.stringify(out));"""
+        text = "aZ 9~\u00e9\u20ac\U0001f600"
+        r = run(["node", "-e", js, handler, text])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        keys = [[0x61], [0x5A], [0x20], [0x39], [0x7E], [0xE9], [0x010020AC], [0x0101F600]]     # X11 key symbols
+        self.assertEqual(json.loads(r.stdout), [{"sent": keys, "left": "", "stayed": True},
+                                                {"sent": [], "left": text, "stayed": True}])    # not connected: nothing is lost
+
     def test_the_page_can_be_installed_as_an_app_and_the_files_obey_the_device_check(self):
         status, body = request("/")
         self.assertIn(b'rel="manifest" href="manifest.webmanifest"', body)
