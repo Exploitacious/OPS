@@ -309,10 +309,9 @@ class RestStopTest(unittest.TestCase):
         self.assertIn("also do the docs", out)
         self.assertIn("Does any of these change the mission, the finish line, the list or a hold?", out)
         self.assertIn("card reviewed --through m-2", out)
-        self.assertIn("Put this line in your reply to the Operator:\nMission: ship it | Done when: merged | Open: 2 (1 waiting on you)", out)
-        self.assertEqual([c[0] for c in self.card_calls()], ["init", "check", "messages", "show"])
+        self.assertNotIn("Put this line in your reply to the Operator:", out)
+        self.assertEqual([c[0] for c in self.card_calls()], ["init", "check", "messages"])
         self.assertIn(["messages", "--unreviewed", "--json"], self.card_calls())
-        self.assertIn(["show", "--line"], self.card_calls())
 
     def test_prep_names_a_side_quest_and_keeps_the_previous_draft(self):
         cards = self.state / "cards"

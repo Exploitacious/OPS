@@ -16,7 +16,7 @@ always-on layer stays short and this file carries the depth.
 
 ## Intake detail
 
-Ask only what no tool or record settles, each question with a
+Ask only what no tool or record settles, each choice with a
 recommendation. Batch the decisions that remain into one list, each with its
 options, your pick, and the default that applies if the Operator says
 nothing. A reversible, internal step you would recommend is done, not asked:

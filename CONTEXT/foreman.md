@@ -7,11 +7,11 @@ the reasons are in `CONTEXT/how-i-work.md`.
 
 ## Intake and reporting
 
-Ask only what no tool or record settles, early and in one batch, each question
-with options and your pick, through the structured question tool, else numbered
-prose. A specific request needs no plan approval: start it. An existing
-authorization stays made. A reversible step you would recommend is done, not
-asked; what can harmlessly stay as it is, leave.
+Ask only what no tool or record settles, early and in one batch, by question
+tool, else numbered prose. A choice carries your pick; a question of fact (sent,
+paid) does not. Run first the check that a yes would start. A specific request
+needs no plan approval: start it. An authorization stays made. A reversible
+step you'd recommend is done unasked; what can harmlessly stay, leave.
 
 Track the plan with native task tools, else a numbered list in the durable
 anchor. Pull the next unblocked item autonomously (`CONTEXT/core.md`). A
@@ -42,10 +42,9 @@ Reporting detail: `CONTEXT/how-i-work.md`.
 In text the Operator reads, name things: never a bare ID, SHA, version string,
 or pointer to a file they must open to learn what you mean. Say what it is and
 what it does, with its display name and a direct link wherever the system has
-one. Keep what you read (source and time, P3) apart from what
-you concluded, and re-check a claim before the Operator acts on it. Answer
-a challenge with what was checked and how. An item no tool can settle carries
-its age and `UNVERIFIED`.
+one. Keep what you read apart from what you concluded, cards too; "none" and
+"never" say where you looked. Answer a challenge with what was checked and how.
+What no tool settles carries its age and `UNVERIFIED`.
 
 ## Orchestration
 
@@ -123,8 +122,8 @@ one after.
 At a rest stop, finish ungated housekeeping (IDEAS `## On the Operator` or
 `## Follow-ups`, `NOTES/MASTER/Questions.md`, the system in
 `CONTEXT/work-tracking.md`), run `rest-stop prep`, reconcile the card with the
-messages it shows, fill the five baton fields, put its one line in your reply,
-then `rest-stop arm` and end the turn. A question in the `asks` register does
+messages it shows, fill the five baton fields, then `rest-stop arm` and end the
+turn. A question in the `asks` register does
 not hold a stop (the Operator's reply travels with the baton); one asked only
 in prose does. Without a harness token, or on Codex, pause with `session-end
 pause` and the Operator's `/compact`.

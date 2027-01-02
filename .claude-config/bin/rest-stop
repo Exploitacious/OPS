@@ -12,7 +12,7 @@ command is the routine (.claude-config/bin/README.md, "rest-stop").
 
 prep shows the messages the Operator typed since the card's review cursor, writes the baton skeleton
 to the DRAFT path ($RUNDIR/baton-draft-<key>.txt, which never matches resume-*.txt, so the
-context-watch.sh interlock stays live), and prints the one line for the Operator. It never touches
+context-watch.sh interlock stays live). It never touches
 resume-<key>.txt and exits 0.
 
 arm checks the draft and the thread and refuses (exit 3, one line per reason, nothing armed)
@@ -455,10 +455,6 @@ def cmd_prep(tid, p):
     out.append("Fill NOW (what you were doing and the single next step), EXPECT (what you should see when you "
                "check, and what to do if not) and IN FLIGHT (what will wake this thread, with ids). "
                "Then run `rest-stop arm --confirm-arming \"...\"`. The draft is good for 30 minutes from %s." % stamp)
-    rc, o, e = card("show", "--line")
-    out.append("")
-    out.append("Put this line in your reply to the Operator:")
-    out.append(o.strip() if rc == 0 and o.strip() else "(card show --line failed, exit %d: %s)" % (rc, one(e or o)))
     print("\n".join(out))
     return 0
 

@@ -181,8 +181,8 @@ external writing. Dramatic wording in this layer has triggered model handoffs.
 
 An id in a reply or note (ticket, document, device, PR) carries its name and a
 link, the record URL a tool returned, never a guessed one. A row that changes
-money or a client record says which of its values were read from the system,
-with which tool, and which were inferred. Client-facing and published writing
+money or a client record, or a draft for a client, says what was read, with
+which tool, and what was inferred. Client-facing and published writing
 gets the AI-tells catalog, `CONTEXT/ai-tells.md`. Writing as a person or on
 their behalf follows that person's own voice file; the Operator's is
 `CONTEXT/voice.md`. This writing style is the template's default; each copy's
